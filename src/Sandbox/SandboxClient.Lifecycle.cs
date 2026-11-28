@@ -457,7 +457,12 @@ public sealed partial class SandboxClient
             dto.SourceMode switch
             {
                 null or { ValueKind: JsonValueKind.Null } => null,
-                { ValueKind: JsonValueKind.String } mode => mode.GetString(),
+                { ValueKind: JsonValueKind.String } mode => TryDecodeString(mode)
+                    ?? throw new SandboxException(
+                        SandboxErrorKind.Protocol,
+                        $"Sandbox gateway returned an undecodable 'sourceMode' for {operation}.",
+                        statusCode
+                    ),
                 _ => throw new SandboxException(
                     SandboxErrorKind.Protocol,
                     $"Sandbox gateway returned a non-string 'sourceMode' for {operation}.",

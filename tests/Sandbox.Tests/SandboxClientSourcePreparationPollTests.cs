@@ -114,6 +114,11 @@ public sealed class SandboxClientSourcePreparationPollTests
     [InlineData("""{"status":"\uD800"}""")]
     [InlineData("""{"status":"preparing","operationId":"\uD800"}""")]
     [InlineData($$"""{"status":"preparing","operationId":"{{RestoredOperationId}}","operationId":"{{OperationId}}"}""")]
+    // An escaped lone surrogate in a property name: each row trips a different name lookup (status, the receipt, its
+    // sources) before any value is checked.
+    [InlineData($$"""{"status":"preparing","operationId":"{{RestoredOperationId}}","\uD800\uD800":1}""")]
+    [InlineData("""{"sourceReceipt":{"sources":[]},"\uD800\uD800\uD800":1,"sourceVersion":"v-1","status":"ready"}""")]
+    [InlineData("""{"status":"ready","sourceVersion":"v-1","sourceReceipt":{"sources":[],"\uD800\uD800":1}}""")]
     public async Task PrepareSourcesAsync_AcceptedThenMalformedPoll_IsProtocolWithOperationId(string body)
     {
         var (client, handler) = TestSupport.CreateBorrowedClient(clock: new ScriptedClock());
@@ -418,6 +423,12 @@ public sealed class SandboxClientSourcePreparationPollTests
         thrown.OperationId.Should().Be(OperationId);
         InnerChain(thrown).Should().ContainItemsAssignableTo<IOException>("the broken read stays the root cause");
         thrown.Message.Should().NotContain("SECRET");
+        thrown
+            .Message.Should()
+            .Be(
+                $"The connection to the sandbox gateway failed during 'api/v1/apps/self/plugins/prepare/{OperationId}?app_id=app-1'.",
+                "the configured server address is left out of the message"
+            );
         handler.Requests.Select(request => request.Method).Should().Equal(HttpMethod.Post, HttpMethod.Get);
     }
 
@@ -572,6 +583,7 @@ public sealed class SandboxClientSourcePreparationPollTests
     [InlineData($$"""{"operationId":"{{OperationId}}"}""")]
     [InlineData($$"""{"status":"done","operationId":"{{OperationId}}"}""")]
     [InlineData($$"""{"status":"\uD800","operationId":"{{OperationId}}"}""")]
+    [InlineData($$"""{"status":"preparing","operationId":"{{OperationId}}","\uD800\uD800":1}""")]
     public async Task PrepareSourcesAsync_AcceptedReplyWithInvalidStatus_KeepsItsOperationIdForResume(string accepted)
     {
         var (client, handler) = TestSupport.CreateBorrowedClient(clock: new ScriptedClock());
@@ -664,6 +676,89 @@ public sealed class SandboxClientSourcePreparationPollTests
             .Requests.Select(request => (request.Method, request.Uri.AbsolutePath))
             .Should()
             .Equal((HttpMethod.Post, Path), (HttpMethod.Get, $"{Path}/{OperationId}"));
+    }
+
+    [Fact]
+    public async Task PrepareSourcesAsync_AcceptedReplyWithAnUndecodableName_PollsItsOperationId()
+    {
+        // A name that cannot be decoded (an escaped lone surrogate) is never "operationId", so the id beside it is
+        // still the handle. Placed first, it is not on the path of the status lookup either.
+        var (client, handler) = TestSupport.CreateBorrowedClient(clock: new ScriptedClock());
+        handler.OnJson(
+            HttpMethod.Post,
+            Path,
+            $$"""{"\uD800\uD800":1,"status":"preparing","operationId":"{{OperationId}}"}""",
+            HttpStatusCode.Accepted
+        );
+        handler.OnJson(HttpMethod.Get, $"{Path}/{OperationId}", Ready);
+        using var outstanding = new CancellationTokenSource();
+
+        var prepared = await client
+            .PrepareSourcesAsync(new SandboxSourcePreparationRequest(["team"]), outstanding.Token)
+            .WithinAsync("the prepare polling the accepted id", outstanding);
+
+        prepared.OperationId.Should().Be(OperationId);
+        handler
+            .Requests.Select(request => (request.Method, request.Uri.AbsolutePath))
+            .Should()
+            .Equal((HttpMethod.Post, Path), (HttpMethod.Get, $"{Path}/{OperationId}"));
+    }
+
+    [Theory]
+    [InlineData("""{"error":"x","code":403,"error_code":"\uD800"}""")]
+    [InlineData("""{"error":"x","code":403,"error_code":"marketplace_access_denied","\uD800\uD800":1}""")]
+    public async Task PrepareSourcesAsync_AcceptedThenForbiddenWithAnUnreadableCode_IsCodelessAuthorizationWithOperationId(
+        string body
+    )
+    {
+        var (client, handler) = TestSupport.CreateBorrowedClient(clock: new ScriptedClock());
+        handler.OnJson(HttpMethod.Post, Path, Preparing, HttpStatusCode.Accepted);
+        handler.OnJson(HttpMethod.Get, $"{Path}/{OperationId}", body, HttpStatusCode.Forbidden);
+        using var outstanding = new CancellationTokenSource();
+
+        var thrown = await PrepareAndCatchAsync(client, outstanding.Token)
+            .WithinAsync("the prepare failing on the poll's 403", outstanding);
+
+        thrown.Kind.Should().Be(SandboxErrorKind.Authorization);
+        thrown.StatusCode.Should().Be(403);
+        thrown.ErrorCode.Should().BeNull("a code that cannot be read is no code");
+        thrown.OperationId.Should().Be(OperationId);
+        thrown.Message.Should().Be("Sandbox gateway returned 403 for preparing sandbox sources.");
+        handler.Requests.Select(request => request.Method).Should().Equal(HttpMethod.Post, HttpMethod.Get);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BothPreparationEntryPoints_MaxWaitAboveTheTimerLimit_ThrowWithoutSending(bool resume)
+    {
+        var (client, handler) = TestSupport.CreateBorrowedClient(clock: new ScriptedClock());
+        var tooLong = SandboxSourcePreparationRequest.MaxWaitLimit + TimeSpan.FromMilliseconds(1);
+
+        var act = resume
+            ? () => client.ResumeSourcePreparationAsync(OperationId, tooLong)
+            : (Func<Task>)(
+                () => client.PrepareSourcesAsync(new SandboxSourcePreparationRequest(["team"]) { MaxWait = tooLong })
+            );
+
+        (await act.Should().ThrowAsync<ArgumentOutOfRangeException>())
+            .Which.ParamName.Should()
+            .Be(resume ? "maxWait" : "request");
+        handler.Requests.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task PrepareSourcesAsync_MaxWaitAtTheTimerLimit_IsAccepted()
+    {
+        var (client, handler) = TestSupport.CreateBorrowedClient(clock: new ScriptedClock());
+        handler.OnJson(HttpMethod.Post, Path, Ready);
+
+        var prepared = await client.PrepareSourcesAsync(
+            new SandboxSourcePreparationRequest(["team"]) { MaxWait = SandboxSourcePreparationRequest.MaxWaitLimit }
+        );
+
+        prepared.Status.Should().Be(SandboxSourcePreparationStatus.Ready);
+        handler.Requests.Should().ContainSingle();
     }
 
     [Fact]

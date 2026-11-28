@@ -51,9 +51,12 @@ public sealed partial class SandboxClient
             throw new ArgumentException("A plugin selection cannot contain a null reference.", nameof(request));
         }
 
-        if (request.MaxWait <= TimeSpan.Zero)
+        if (request.MaxWait <= TimeSpan.Zero || request.MaxWait > SandboxSourcePreparationRequest.MaxWaitLimit)
         {
-            throw new ArgumentOutOfRangeException(nameof(request), "MaxWait must be positive.");
+            throw new ArgumentOutOfRangeException(
+                nameof(request),
+                "MaxWait must be positive and at most uint.MaxValue - 1 milliseconds (about 49.7 days)."
+            );
         }
 
         var body = new PrepareSourcesWireRequest(
@@ -85,7 +88,8 @@ public sealed partial class SandboxClient
     /// <param name="operationId">A saved operation id: a non-empty GUID in its <c>D</c> form.</param>
     /// <param name="maxWait">
     /// The longest to wait for a <c>preparing</c> operation; <see langword="null"/> is the
-    /// <see cref="SandboxSourcePreparationRequest.MaxWait"/> default (5 minutes).
+    /// <see cref="SandboxSourcePreparationRequest.MaxWait"/> default (5 minutes). Positive and at most
+    /// <c>uint.MaxValue - 1</c> milliseconds (about 49.7 days).
     /// </param>
     /// <param name="ct">Cancels the wait; surfaces as <see cref="OperationCanceledException"/>.</param>
     /// <remarks>
@@ -109,9 +113,12 @@ public sealed partial class SandboxClient
         }
 
         var wait = maxWait ?? SandboxSourcePreparationRequest.DefaultMaxWait;
-        if (wait <= TimeSpan.Zero)
+        if (wait <= TimeSpan.Zero || wait > SandboxSourcePreparationRequest.MaxWaitLimit)
         {
-            throw new ArgumentOutOfRangeException(nameof(maxWait), "maxWait must be positive.");
+            throw new ArgumentOutOfRangeException(
+                nameof(maxWait),
+                "maxWait must be positive and at most uint.MaxValue - 1 milliseconds (about 49.7 days)."
+            );
         }
 
         return await RunSourcePreparationAsync(
@@ -296,7 +303,7 @@ public sealed partial class SandboxClient
         string? offered = null;
         foreach (var member in reply.EnumerateObject())
         {
-            if (!member.NameEquals("operationId"))
+            if (!NameEquals(member, "operationId"))
             {
                 continue;
             }
@@ -355,7 +362,8 @@ public sealed partial class SandboxClient
         // A ready reply always carries its receipt. A gateway without a marketplace store answers unversioned with
         // only its capabilities and recipe (preparation.rs unversioned_reply), so there the receipt may be absent.
         var hasReceipt =
-            reply.TryGetProperty("sourceReceipt", out var receipt) && receipt.ValueKind != JsonValueKind.Null;
+            TryGetMember(reply, "sourceReceipt", status, SourcePreparationOperation, out var receipt)
+            && receipt.ValueKind != JsonValueKind.Null;
         if (hasReceipt ? receipt.ValueKind != JsonValueKind.Object : ready)
         {
             throw new SandboxException(
@@ -389,7 +397,7 @@ public sealed partial class SandboxClient
     {
         if (
             receipt.ValueKind != JsonValueKind.Object
-            || !receipt.TryGetProperty("sources", out var sources)
+            || !TryGetMember(receipt, "sources", status, operation, out var sources)
             || sources.ValueKind != JsonValueKind.Array
         )
         {
@@ -447,6 +455,51 @@ public sealed partial class SandboxClient
     }
 
     /// <summary>
+    /// <see cref="JsonElement.TryGetProperty(string, out JsonElement)"/> on an object, with an undecodable member name
+    /// (an escaped lone surrogate such as <c>"\uD800\uD800"</c>, which System.Text.Json may have to unescape while it
+    /// compares names, and then throws <see cref="InvalidOperationException"/>) reported as
+    /// <see cref="SandboxErrorKind.Protocol"/>.
+    /// </summary>
+    private static bool TryGetMember(
+        JsonElement element,
+        string name,
+        int status,
+        string operation,
+        out JsonElement value
+    )
+    {
+        try
+        {
+            return element.TryGetProperty(name, out value);
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new SandboxException(
+                SandboxErrorKind.Protocol,
+                $"Sandbox gateway returned an undecodable property name while {operation}.",
+                status,
+                ex
+            );
+        }
+    }
+
+    /// <summary>
+    /// <see cref="JsonProperty.NameEquals(string)"/>, with an undecodable member name (see <see cref="TryGetMember"/>)
+    /// read as no match: such a name is never <paramref name="name"/>.
+    /// </summary>
+    private static bool NameEquals(JsonProperty member, string name)
+    {
+        try
+        {
+            return member.NameEquals(name);
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
     /// A string field, or null when absent or JSON null. A non-object, a non-string or an undecodable string is a
     /// protocol error.
     /// </summary>
@@ -466,7 +519,7 @@ public sealed partial class SandboxClient
             );
         }
 
-        if (!element.TryGetProperty(name, out var value))
+        if (!TryGetMember(element, name, status, operation, out var value))
         {
             return null;
         }

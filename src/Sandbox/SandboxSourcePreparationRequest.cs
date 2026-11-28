@@ -31,11 +31,15 @@ public sealed class SandboxSourcePreparationRequest
 
     /// <summary>
     /// The longest <see cref="SandboxClient.PrepareSourcesAsync"/> waits for a <c>preparing</c> operation, submission
-    /// and polling together. Default 5 minutes. Each HTTP call is also bounded by the transport timeout.
+    /// and polling together. Default 5 minutes; positive and at most <c>uint.MaxValue - 1</c> milliseconds (about
+    /// 49.7 days), the longest a timer can measure. Each HTTP call is also bounded by the transport timeout.
     /// </summary>
     public TimeSpan MaxWait { get; init; } = DefaultMaxWait;
 
     internal static readonly TimeSpan DefaultMaxWait = TimeSpan.FromMinutes(5);
+
+    /// <summary>The longest wait a timer can measure (<c>uint.MaxValue - 1</c> ms, about 49.7 days).</summary>
+    internal static readonly TimeSpan MaxWaitLimit = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
 
     public SandboxSourcePreparationRequest(
         IReadOnlyList<string>? marketplaces = null,

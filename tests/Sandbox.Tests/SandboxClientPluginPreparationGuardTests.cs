@@ -473,6 +473,13 @@ public sealed class SandboxClientPluginPreparationGuardTests
     [InlineData(""" "webhook":{"url":"","auth_header_set":true} """)]
     [InlineData(""" "partition":[null] """)]
     [InlineData(""" "pluginResolution":{"supported":true,"effective":[null]} """)]
+    // Escaped lone surrogates: an undecodable value, then undecodable names in the receipt, a receipt entry and a
+    // revision, each placed where the SDK's lookup of a field it needs has to decode it.
+    [InlineData(""" "sourceMode":"\uD800" """)]
+    [InlineData(""" "sourceVersion":"\uD800" """)]
+    [InlineData(""" "sourceReceipt":{"sources":[],"\uD800\uD800":1} """)]
+    [InlineData(""" "sourceReceipt":{"sources":[{"kind":"marketplace","marketplace":"team","\uD800\uD800":1}]} """)]
+    [InlineData(""" "resolvedMarketplaceRevisions":[{"marketplace":"team","commit":"abc","\uD800\uD800":1}] """)]
     public async Task CreateAsync_MalformedSourceEcho_DeletesSandboxAndThrows(string field)
     {
         var (client, handler) = TestSupport.CreateBorrowedClient();
@@ -789,6 +796,8 @@ public sealed class SandboxClientPluginPreparationGuardTests
     [InlineData(""" "sourceMode":42 """)]
     [InlineData(""" "sourceMode":{"mode":"exact"} """)]
     [InlineData(""" "sourceVersion":42 """)]
+    [InlineData(""" "sourceMode":"\uD800" """)]
+    [InlineData(""" "sourceReceipt":{"sources":[],"\uD800\uD800":1} """)]
     public async Task GetAsync_MalformedSourceEcho_IsProtocol(string field)
     {
         var (client, handler) = TestSupport.CreateBorrowedClient();
@@ -803,5 +812,58 @@ public sealed class SandboxClientPluginPreparationGuardTests
         var act = () => client.GetAsync("sess-1");
 
         (await act.Should().ThrowAsync<SandboxException>()).Which.Kind.Should().Be(SandboxErrorKind.Protocol);
+        handler.Requests.Should().ContainSingle("a GET deletes nothing");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CreateAsync_RejectedEchoWhileTheCallerCancels_StillDeletesAndKeepsTheRejection(
+        bool deleteForbidden
+    )
+    {
+        var (client, handler) = TestSupport.CreateBorrowedClient();
+        using var cts = new CancellationTokenSource();
+        handler.OnJson(HttpMethod.Post, "/api/v1/sandboxes", EchoWith(""" "sourceMode":42 """));
+        handler.On(
+            request => request.Method == HttpMethod.Delete,
+            _ =>
+            {
+                // The caller gives up while the cleanup is in flight; the cleanup does not.
+                cts.Cancel();
+                return deleteForbidden
+                    ? new HttpResponseMessage(HttpStatusCode.Forbidden)
+                    {
+                        Content = new StringContent(
+                            """{"error":"x","code":403,"error_code":"\uD800"}""",
+                            Encoding.UTF8,
+                            "application/json"
+                        ),
+                    }
+                    : new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+        );
+
+        var thrown = (
+            await Record.ExceptionAsync(() => client.CreateAsync(new SandboxCreateRequest("ws", ["team"]), cts.Token))
+        )
+            .Should()
+            .BeOfType<SandboxException>()
+            .Subject;
+
+        cts.IsCancellationRequested.Should().BeTrue();
+        if (!deleteForbidden)
+        {
+            thrown.Kind.Should().Be(SandboxErrorKind.Protocol);
+            thrown.Message.Should().Contain("non-string 'sourceMode'");
+            handler.Requests.Select(request => request.Method).Should().Equal(HttpMethod.Post, HttpMethod.Delete);
+            return;
+        }
+
+        var (echoRejection, deleteFailure) = AssertBothCauses(thrown, handler);
+        echoRejection.Message.Should().Contain("non-string 'sourceMode'");
+        deleteFailure.Kind.Should().Be(SandboxErrorKind.Authorization);
+        deleteFailure.StatusCode.Should().Be(403);
+        deleteFailure.ErrorCode.Should().BeNull();
     }
 }

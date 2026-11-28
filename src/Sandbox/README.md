@@ -91,8 +91,7 @@ read-only). That sync covers:
   It follows the gateway's `next_cursor` across pages and returns every row the gateway could read,
   oldest first (the gateway skips rows it cannot read); a row the gateway sends but the client cannot
   parse fails the whole call with `SandboxErrorKind.Protocol`. Paging needs a gateway with commit `0ba1746` (gateway #285),
-  which is in no tagged release yet (newest `v0.1.22`); an older gateway sends no `next_cursor`, so the
-  call makes one request, as before.
+  which is not in `v0.1.22`; an older gateway sends no `next_cursor`, so the call makes one request, as before.
 - **Per-agent state:** `ListAgentsAsync`, `DeleteAgentAsync`. See [Per-agent state](#per-agent-state).
 - **Command execution:** `ExecuteAsync(sessionId, command)` — run a non-interactive native command
   (an executable plus argv, no shell) in the sandbox via the gateway's direct operations API and get
@@ -583,9 +582,9 @@ var row = await client.RegisterAppMarketplaceAsync(
   under the host's control.
 - The old `RegisterAppMarketplaceAsync(alias, url, gitRef, ct)` is unchanged and sends no `connectionId`.
 - A blank `Url` on the registration throws `ArgumentException` with `ParamName` `registration`.
-- `SandboxAppMarketplace`, `SandboxAppMarketplaceRegistration` and `SandboxSourceReceiptEntry` print their
-  repository URL (and connection id, and `LastError`) as `[REDACTED]` in `ToString()`. The properties keep the
-  real values: log them only where a private URL may appear.
+- `ToString()` prints as `[REDACTED]` the repository URL and `LastError` of a `SandboxAppMarketplace`, the URL and
+  connection id of a `SandboxAppMarketplaceRegistration`, and the URL of a `SandboxSourceReceiptEntry`. The
+  properties keep the real values: log them only where a private URL may appear.
 
 A minimal host integration. The broker is the host's own endpoint; the gateway operator configures it
 separately, and the SDK only carries the opaque connection id:
@@ -628,7 +627,8 @@ Errors:
 | `503 marketplace_broker_unavailable` | `Unavailable` | `marketplace_broker_unavailable` |
 
 For a `403` the SDK reads at most 4 KiB of the body plus one overflow probe byte, and keeps only an allowlisted
-`error_code`; a longer body keeps none. The free-text
+`error_code`; a longer body keeps none, and so does an `error_code` or member name the SDK cannot decode (an
+escaped lone surrogate such as `"\uD800"`). The free-text
 `error`, URLs and anything else in the body are dropped. A denied private registration is never retried
 anonymously. An invalid `connectionId` throws `ArgumentException` before any request is sent.
 
@@ -678,16 +678,20 @@ var info = await client.CreateAsync(
   `GET .../prepare/{operationId}` on the configured gateway only; the `Location` header is never followed.
   Polling backs off from 100 ms to 2 s. It stops at `MaxWait` (`TransportTimeout`, with `OperationId`) or on
   caller cancellation (`OperationCanceledException`). Set `MaxWait` per call to fit your own budget (for
-  example 15 s inside a chat turn).
+  example 15 s inside a chat turn). `MaxWait`, and the `maxWait` of `ResumeSourcePreparationAsync`, must be
+  positive and at most `uint.MaxValue - 1` milliseconds (about 49.7 days, the longest a timer measures); otherwise
+  `ArgumentOutOfRangeException` (`ParamName` `request` or `maxWait`) before any request.
 - Once the gateway has named an operation, every `SandboxException` carries it as `OperationId`: a timeout, a
   network failure, a malformed reply and an error status alike. `ResumeSourcePreparationAsync(operationId,
   maxWait?, ct)` picks it up: it sends no POST, starts with `GET .../prepare/{operationId}` on the same app-bound
   client, follows a restored operation id, and returns or throws like `PrepareSourcesAsync`. Another app's id
   reads as `404 preparation_not_found`. This includes a `Protocol` failure from a malformed `202`: an accepted first
   reply keeps its `operationId` as the handle when that id is valid, even if its status is not. The id is valid
-  only as one readable GUID string in `D` form. A missing, null, empty, undecodable or invalid id leaves no handle
-  (`Protocol`, `OperationId` null, no GET). So do two `operationId` members whose text differs. Repeated members
-  with the same text read as that id.
+  only as one readable GUID string in `D` form. A missing, null, empty, undecodable or invalid id leaves no handle,
+  and so do two `operationId` members whose text differs. Such a reply without an `error_code` is `Protocol`, with
+  `OperationId` null and no GET; a `failed` reply's `error_code` still sets its kind. Repeated members with the same
+  text read as that id. A member name the SDK cannot decode is never read as `operationId`; where the SDK looks a
+  field up and meets one, the reply is malformed (`Protocol`).
 - The result: `Status` (`Ready` or `Unversioned`), `OperationId`, `SourceVersion`, `ErrorCode`, `Sources`
   (`Kind`, `Marketplace`, `Plugin`, `Url`, `RepoKey`, `Subdir`, `Sha`) and `RawSourceReceipt`. `Unversioned`
   (a mutable operator marketplace, or a gateway without a marketplace store) has no version: `ErrorCode` is
@@ -706,7 +710,9 @@ var info = await client.CreateAsync(
   no) `sourceVersion`, or with a malformed response field the SDK validates (a field of the wrong JSON type, a
   malformed `sourceReceipt` or `resolvedMarketplaceRevisions`, a null inventory item, an incomplete image report),
   is deleted and throws `Protocol`. That holds for an optional field too, once it is present and malformed (for
-  example `"sourceMode":42`). The optional `mcp` acknowledgment is an exception: an omitted, null or uninterpretable block
+  example `"sourceMode":42`). An undecodable string (an escaped lone surrogate, for example
+  `"sourceVersion":"\uD800"` or `"sourceMode":"\uD800"`) is malformed too, and so is an undecodable property name
+  that the SDK meets while it looks up a receipt or revision field. The optional `mcp` acknowledgment is an exception: an omitted, null or uninterpretable block
   maps to `Mcp == null` and preserves the session. An unreadable `session_id` deletes nothing, since there is no id
   to delete. If that delete fails too, the `Protocol` message names the session id and its `InnerException` is an
   `AggregateException` holding both the rejection and the delete failure. `ExpectedSourceVersion` and

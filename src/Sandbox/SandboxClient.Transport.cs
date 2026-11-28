@@ -307,7 +307,7 @@ public sealed partial class SandboxClient
             response?.Dispose();
             throw new SandboxException(
                 SandboxErrorKind.TransportTimeout,
-                $"The connection to the sandbox gateway at '{_options.ServerAddress}' failed during '{relativeUri}'.",
+                $"The connection to the sandbox gateway failed during '{relativeUri}'.",
                 statusCode: null,
                 ex
             );
@@ -461,14 +461,7 @@ public sealed partial class SandboxClient
             }
 
             using var document = JsonDocument.Parse(body);
-            return
-                document.RootElement.ValueKind == JsonValueKind.Object
-                && document.RootElement.TryGetProperty("error_code", out var code)
-                && code.ValueKind == JsonValueKind.String
-                && code.GetString() is { } value
-                && S_allowedForbiddenCodes.Contains(value)
-                ? value
-                : null;
+            return ReadAllowedForbiddenCode(document.RootElement);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -482,6 +475,30 @@ public sealed partial class SandboxClient
                         or IOException
                         or SandboxException { IsDirectReadCapExceeded: true }
             )
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// The allowlisted <c>error_code</c> of a parsed <c>403</c> body, or <see langword="null"/>. An undecodable code or
+    /// member name (an escaped lone surrogate, for which System.Text.Json throws <see cref="InvalidOperationException"/>)
+    /// is no code, like a malformed body.
+    /// </summary>
+    private static string? ReadAllowedForbiddenCode(JsonElement root)
+    {
+        try
+        {
+            return
+                root.ValueKind == JsonValueKind.Object
+                && root.TryGetProperty("error_code", out var code)
+                && code.ValueKind == JsonValueKind.String
+                && code.GetString() is { } value
+                && S_allowedForbiddenCodes.Contains(value)
+                ? value
+                : null;
+        }
+        catch (InvalidOperationException)
         {
             return null;
         }

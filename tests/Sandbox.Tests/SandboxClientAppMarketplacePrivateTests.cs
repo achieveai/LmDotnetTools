@@ -224,7 +224,7 @@ public sealed class SandboxClientAppMarketplacePrivateTests
             .Subject;
 
     [Fact]
-    public async Task RegisterAppMarketplaceAsync_ChunkedOversizedForbiddenBody_ReadsAtMostCapPlusOneByte()
+    public async Task RegisterAppMarketplaceAsync_ChunkedOversizedForbiddenBody_ReadsTheCapPlusOneProbeByte()
     {
         var body = Encoding.UTF8.GetBytes(
             "{\"error_code\":\"marketplace_access_denied\",\"pad\":\"" + new string('x', 64 * 1024) + "\"}"
@@ -237,8 +237,34 @@ public sealed class SandboxClientAppMarketplacePrivateTests
 
         thrown.Kind.Should().Be(SandboxErrorKind.Authorization);
         thrown.ErrorCode.Should().BeNull();
-        stream.BytesRead.Should().BeLessThanOrEqualTo(SandboxClient.MaxForbiddenBodyBytes + 1);
+        stream
+            .BytesRead.Should()
+            .Be(
+                SandboxClient.MaxForbiddenBodyBytes + 1,
+                "the cap is read in full, then one probe byte proves it is over"
+            );
         handler.Requests.Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task RegisterAppMarketplaceAsync_ForbiddenBodyOneByteOverTheCap_StaysCodeless()
+    {
+        // The same body as the exactly-the-cap test below, one pad byte longer: only the probe byte tells them apart.
+        const string prefix = "{\"error_code\":\"marketplace_access_denied\",\"pad\":\"";
+        const string suffix = "\"}";
+        var body = Encoding.UTF8.GetBytes(
+            prefix + new string('x', SandboxClient.MaxForbiddenBodyBytes + 1 - prefix.Length - suffix.Length) + suffix
+        );
+        body.Should().HaveCount(SandboxClient.MaxForbiddenBodyBytes + 1);
+        var stream = new ScriptedBodyStream(body, chunkSize: 700);
+        var (client, handler) = TestSupport.CreateBorrowedClient();
+        RespondForbidden(handler, stream);
+
+        var thrown = await RegisterPrivateAndCatchAsync(client);
+
+        thrown.Kind.Should().Be(SandboxErrorKind.Authorization);
+        thrown.ErrorCode.Should().BeNull();
+        stream.BytesRead.Should().Be(SandboxClient.MaxForbiddenBodyBytes + 1);
     }
 
     [Fact]
