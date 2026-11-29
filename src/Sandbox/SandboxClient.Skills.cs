@@ -50,6 +50,7 @@ public sealed partial class SandboxClient
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or NotSupportedException)
         {
+            ct.ThrowIfCancellationRequested(); // A cancel as the body ends is the caller's, not a malformed reply.
             // InvalidOperationException / NotSupportedException: ReadAsStringAsync cannot decode the body's charset
             // (unknown, or disabled such as UTF-7), so there is no readable version.
             return null;
@@ -187,6 +188,7 @@ public sealed partial class SandboxClient
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or NotSupportedException)
         {
+            ct.ThrowIfCancellationRequested(); // A cancel as the body ends is the caller's, not a malformed reply.
             throw new SandboxException(
                 SandboxErrorKind.Protocol,
                 $"Sandbox gateway returned a malformed skill catalog for {operation}.",

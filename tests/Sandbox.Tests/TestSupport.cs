@@ -1,5 +1,7 @@
 using System.Net;
+using System.Net.Http.Headers;
 using System.Net.Sockets;
+using System.Text;
 
 namespace AchieveAi.LmDotnetTools.Sandbox.Tests;
 
@@ -80,5 +82,13 @@ internal static class TestSupport
         );
         var client = new SandboxClient(options, httpClient);
         return (client, handler, serverAddress);
+    }
+
+    /// <summary>A 200 carrying <paramref name="json"/> whose Content-Type names <paramref name="charset"/>.</summary>
+    public static HttpResponseMessage WithCharset(string json, string charset)
+    {
+        var content = new ByteArrayContent(Encoding.UTF8.GetBytes(json));
+        content.Headers.ContentType = MediaTypeHeaderValue.Parse($"application/json; charset={charset}");
+        return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
     }
 }

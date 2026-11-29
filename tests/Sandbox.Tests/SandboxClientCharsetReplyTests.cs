@@ -15,25 +15,12 @@ namespace AchieveAi.LmDotnetTools.Sandbox.Tests;
 public sealed class SandboxClientCharsetReplyTests
 {
     private const string SessionId = "sess-1";
+    private const string OperationId = "op-1";
 
     public static TheoryData<string, string, Type> Rows()
     {
         var rows = new TheoryData<string, string, Type>();
-        foreach (
-            var call in new[]
-            {
-                "list-sandboxes",
-                "agents",
-                "mcp-servers",
-                "skills",
-                "preview",
-                "discovered",
-                "backup-snapshots",
-                "command-submit",
-                "write-file",
-                "list-directory",
-            }
-        )
+        foreach (var call in Calls())
         {
             rows.Add(call, "x-bogus", typeof(InvalidOperationException));
             rows.Add(call, "utf-7", typeof(NotSupportedException));
@@ -51,14 +38,12 @@ public sealed class SandboxClientCharsetReplyTests
     )
     {
         var (client, handler) = TestSupport.CreateBorrowedClient();
-        var (method, isTarget, act) = Call(client, call);
-        handler.On(request => request.Method == method && isTarget(request.RequestUri!), _ => InCharset(charset));
-        // The workspace mount lookup that file and command calls make first is answered normally.
-        handler.OnJson(
-            HttpMethod.Get,
-            $"/sandboxes/{SessionId}",
-            """{"session_id":"sess-1","container_id":null,"volumes":{"workspace":{"container_path":"/workspace","read_only":false,"id":7}}}"""
+        var (method, isTarget, operationId, act) = Call(client, call, CancellationToken.None);
+        handler.On(
+            request => request.Method == method && isTarget(request.RequestUri!),
+            _ => TestSupport.WithCharset("{}", charset)
         );
+        AnswerTheWorkspaceMount(handler);
 
         var thrown = (await act.Should().ThrowAsync<SandboxException>()).Which;
 
@@ -66,6 +51,8 @@ public sealed class SandboxClientCharsetReplyTests
         thrown.StatusCode.Should().Be(200);
         thrown.Message.Should().Contain("malformed");
         thrown.InnerException.Should().BeOfType(decoderCause);
+        // A submitted command may already run on the gateway: its id is the caller's only handle to it.
+        thrown.OperationId.Should().Be(operationId);
         handler
             .Requests.Should()
             .Contain(request => request.Method == method && isTarget(request.Uri), "the unreadable reply was read");
@@ -78,66 +65,126 @@ public sealed class SandboxClientCharsetReplyTests
     {
         var (client, handler) = TestSupport.CreateBorrowedClient();
         handler.On(
-            request => request.RequestUri!.AbsolutePath == "/",
-            _ => InCharset(charset, """{"version":"0.1.23"}""")
+            request => request.Method == HttpMethod.Get && request.RequestUri!.AbsolutePath == "/",
+            _ => TestSupport.WithCharset("""{"version":"0.1.23"}""", charset)
         );
 
         var version = await client.GetGatewayVersionAsync();
 
         version.Should().BeNull();
+        handler
+            .Requests.Should()
+            .ContainSingle(request => request.Method == HttpMethod.Get && request.Uri.AbsolutePath == "/");
     }
 
-    private static (HttpMethod Method, Func<Uri, bool> IsTarget, Func<Task> Act) Call(
+    public static TheoryData<string> Calls() =>
+        [
+            "list-sandboxes",
+            "agents",
+            "mcp-servers",
+            "skills",
+            "preview",
+            "discovered",
+            "backup-snapshots",
+            "command-submit",
+            "write-file",
+            "list-directory",
+        ];
+
+    [Theory]
+    [MemberData(nameof(Calls))]
+    public async Task A_call_cancelled_as_its_unreadable_reply_ends_is_cancelled_not_Protocol(string call)
+    {
+        var (client, handler) = TestSupport.CreateBorrowedClient();
+        using var cts = new CancellationTokenSource();
+        var (method, isTarget, _, act) = Call(client, call, cts.Token);
+        handler.On(request => request.Method == method && isTarget(request.RequestUri!), _ => CancelAtEnd(cts));
+        AnswerTheWorkspaceMount(handler);
+
+        await act.Should().ThrowAsync<OperationCanceledException>();
+    }
+
+    [Fact]
+    public async Task A_version_probe_cancelled_as_its_unreadable_reply_ends_is_cancelled_not_null()
+    {
+        var (client, handler) = TestSupport.CreateBorrowedClient();
+        using var cts = new CancellationTokenSource();
+        handler.On(
+            request => request.Method == HttpMethod.Get && request.RequestUri!.AbsolutePath == "/",
+            _ => CancelAtEnd(cts)
+        );
+
+        var act = () => client.GetGatewayVersionAsync(cts.Token);
+
+        await act.Should().ThrowAsync<OperationCanceledException>();
+    }
+
+    private static (HttpMethod Method, Func<Uri, bool> IsTarget, string? OperationId, Func<Task> Act) Call(
         SandboxClient client,
-        string call
+        string call,
+        CancellationToken ct
     ) =>
         call switch
         {
             "list-sandboxes" => (
                 HttpMethod.Get,
                 uri => uri.AbsolutePath == "/api/v1/sandboxes",
-                () => client.ListAsync()
+                null,
+                () => client.ListAsync(ct: ct)
             ),
             "agents" => (
                 HttpMethod.Get,
                 Ends($"/sandboxes/{SessionId}/agents"),
-                () => client.ListAgentsAsync(SessionId)
+                null,
+                () => client.ListAgentsAsync(SessionId, ct)
             ),
             "mcp-servers" => (
                 HttpMethod.Get,
                 Ends($"/sandboxes/{SessionId}/mcp-servers"),
-                () => client.GetMcpServersAsync(SessionId)
+                null,
+                () => client.GetMcpServersAsync(SessionId, ct)
             ),
             "skills" => (
                 HttpMethod.Get,
                 Ends($"/sandboxes/{SessionId}/skills"),
-                () => client.GetSkillsAsync(SessionId)
+                null,
+                () => client.GetSkillsAsync(SessionId, ct: ct)
             ),
-            "preview" => (HttpMethod.Get, Ends("/marketplaces/preview"), () => client.PreviewMarketplacesAsync()),
+            "preview" => (
+                HttpMethod.Get,
+                Ends("/marketplaces/preview"),
+                null,
+                () => client.PreviewMarketplacesAsync(ct: ct)
+            ),
             "discovered" => (
                 HttpMethod.Get,
                 Ends($"/sandboxes/{SessionId}/discovered"),
-                () => client.ListDiscoveredAsync(SessionId, agentId: null)
+                null,
+                () => client.ListDiscoveredAsync(SessionId, agentId: null, ct: ct)
             ),
             "backup-snapshots" => (
                 HttpMethod.Get,
                 Ends("/backup/snapshots"),
-                () => client.ListBackupSnapshotsAsync("ws", partitionProperties: null)
+                null,
+                () => client.ListBackupSnapshotsAsync("ws", partitionProperties: null, ct: ct)
             ),
             "command-submit" => (
                 HttpMethod.Post,
                 Ends($"/sandboxes/{SessionId}/operations"),
-                () => client.ExecuteAsync(SessionId, new SandboxCommand(["echo", "hi"], operationId: "op-1"))
+                OperationId,
+                () => client.ExecuteAsync(SessionId, new SandboxCommand(["echo", "hi"], operationId: OperationId), ct)
             ),
             "write-file" => (
                 HttpMethod.Put,
                 uri => uri.AbsolutePath.Contains($"/sandboxes/{SessionId}/files/", StringComparison.Ordinal),
-                () => client.WriteFileBytesAsync(SessionId, "a.txt", [1, 2, 3])
+                null,
+                () => client.WriteFileBytesAsync(SessionId, "a.txt", [1, 2, 3], ct: ct)
             ),
             "list-directory" => (
                 HttpMethod.Get,
                 uri => uri.AbsolutePath.Contains($"/sandboxes/{SessionId}/directories/", StringComparison.Ordinal),
-                () => client.ListDirectoryEntriesAsync(SessionId, ".")
+                null,
+                () => client.ListDirectoryEntriesAsync(SessionId, ".", ct: ct)
             ),
             _ => throw new ArgumentOutOfRangeException(nameof(call), call, null),
         };
@@ -145,10 +192,24 @@ public sealed class SandboxClientCharsetReplyTests
     private static Func<Uri, bool> Ends(string suffix) =>
         uri => uri.AbsolutePath.EndsWith(suffix, StringComparison.Ordinal);
 
-    private static HttpResponseMessage InCharset(string charset, string body = "{}")
+    /// <summary>The workspace mount lookup that file and command calls make first, answered normally.</summary>
+    private static void AnswerTheWorkspaceMount(FakeGatewayHandler handler) =>
+        handler.OnJson(
+            HttpMethod.Get,
+            $"/sandboxes/{SessionId}",
+            """{"session_id":"sess-1","container_id":null,"volumes":{"workspace":{"container_path":"/workspace","read_only":false,"id":7}}}"""
+        );
+
+    /// <summary>A 200 in the unknown <c>x-bogus</c> charset that cancels <paramref name="cts"/> as its body ends.</summary>
+    private static HttpResponseMessage CancelAtEnd(CancellationTokenSource cts)
     {
-        var content = new ByteArrayContent(Encoding.UTF8.GetBytes(body));
-        content.Headers.ContentType = MediaTypeHeaderValue.Parse($"application/json; charset={charset}");
+        var content = new StreamContent(
+            new ScriptedBodyStream(Encoding.UTF8.GetBytes("""{"version":"0.1.23"}"""), chunkSize: 4096)
+            {
+                OnEnd = cts.Cancel,
+            }
+        );
+        content.Headers.ContentType = MediaTypeHeaderValue.Parse("application/json; charset=x-bogus");
         return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
     }
 }

@@ -7,13 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- **Sandbox: a success reply in an unreadable charset is `Protocol` everywhere (#1026).** A Content-Type charset the
-  runtime cannot decode (unknown, such as `x-bogus`, which throws `InvalidOperationException`; or disabled, such as
-  UTF-7, which throws `NotSupportedException`) now gives `SandboxException` `Protocol` ("malformed") with the decoder's
-  exception as the inner exception, instead of escaping raw. Covers `ListAsync`, `ListAgentsAsync`,
+- **Sandbox: unreadable charsets in the REST replies listed below now map to `Protocol` (#1026).** A Content-Type
+  charset the runtime cannot decode (unknown, such as `x-bogus`, which throws `InvalidOperationException`; or disabled,
+  such as UTF-7, which throws `NotSupportedException`) now gives `SandboxException` `Protocol` ("malformed") with the
+  decoder's exception as the inner exception, instead of escaping raw. Covers `ListAsync`, `ListAgentsAsync`,
   `GetMcpServersAsync`, `GetSkillsAsync`, `PreviewMarketplacesAsync`, `ListDiscoveredAsync`, the backup calls, command
-  submit, and the file write and directory list reads. `GetGatewayVersionAsync` returns null for such a reply, as for
-  one that is not JSON. The gateway submodule pin moves to v0.1.23 (`cab783d6`), the release contract CI runs.
+  submit (the error keeps its `OperationId`), and the file write and directory list reads. A caller cancel that lands
+  as such a reply ends is `OperationCanceledException`, not `Protocol`. `GetGatewayVersionAsync` returns null for such
+  a reply, as for one that is not JSON. The gateway submodule pin moves to v0.1.23 (`cab783d6`), the release contract
+  CI runs.
 - **Sandbox: private app marketplaces and source preparation (#1004, #1005).** `RegisterAppMarketplaceAsync(alias,
   SandboxAppMarketplaceRegistration)` sends an opaque `connectionId`; the old `(alias, url, gitRef, ct)` overload is
   unchanged. `PrepareSourcesAsync` captures a selection's exact commits, `ResumeSourcePreparationAsync` resumes a saved

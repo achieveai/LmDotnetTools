@@ -283,6 +283,7 @@ public sealed partial class SandboxClient
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or NotSupportedException)
         {
+            ct.ThrowIfCancellationRequested(); // A cancel as the body ends is the caller's, not a malformed reply.
             throw new SandboxException(
                 SandboxErrorKind.Protocol,
                 $"Sandbox gateway returned a malformed write response for '{displayPath}'.",
@@ -540,6 +541,7 @@ public sealed partial class SandboxClient
             }
             catch (Exception ex) when (ex is JsonException or InvalidOperationException or NotSupportedException)
             {
+                ct.ThrowIfCancellationRequested(); // A cancel as the body ends is the caller's, not a malformed reply.
                 throw new SandboxException(
                     SandboxErrorKind.Protocol,
                     $"Sandbox gateway returned a malformed directory listing for {operation}.",

@@ -229,6 +229,7 @@ public sealed class SandboxClientSkillTiersTests
     [InlineData("""{"name":"gateway"}""", null, false)]
     [InlineData("[]", null, false)]
     [InlineData("not json", null, false)]
+    [InlineData("""{"version":"\uD800"}""", null, false)]
     public async Task GetGatewayVersionAsync_ReadsTheVersion_AndUnknownCountsAsOlder(
         string body,
         string? expected,
