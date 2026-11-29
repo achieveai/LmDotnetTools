@@ -634,6 +634,22 @@ public sealed class SandboxClientSourcePreparationPollTests
         $$"""{"status":"preparing","operationId":"{{OperationId}}","operationId":"2276472B-0B6E-4DB9-8C50-0CB8C93B07AA"}""",
         HttpStatusCode.Accepted
     )]
+    // An unreadable name beside a status, with no usable id: written before the status (off the lookup path, which
+    // reads members from the last one back) and after it (on that path).
+    [InlineData("""{"\uD800\uD800":1,"status":"preparing"}""", HttpStatusCode.Accepted)]
+    [InlineData("""{"\uD800\uD800":1,"status":"preparing","operationId":"not-a-guid"}""", HttpStatusCode.Accepted)]
+    [InlineData("""{"status":"preparing","\uD800\uD800":1}""", HttpStatusCode.Accepted)]
+    [InlineData("""{"status":"preparing","operationId":"not-a-guid","\uD800\uD800":1}""", HttpStatusCode.Accepted)]
+    // Conflicting ids fail before error_code is read, so a failed status never sets the kind here.
+    [InlineData(
+        $$"""{"status":"failed","error_code":"preparation_expired","operationId":"{{OperationId}}","operationId":"{{RestoredOperationId}}"}""",
+        HttpStatusCode.Accepted
+    )]
+    // An unreadable name is never an operationId, so it neither hides nor settles the conflict around it.
+    [InlineData(
+        $$"""{"status":"preparing","operationId":"{{OperationId}}","\uD800\uD800":1,"operationId":"{{RestoredOperationId}}"}""",
+        HttpStatusCode.Accepted
+    )]
     public async Task PrepareSourcesAsync_InvalidInitialReplyWithoutAValidAcceptedId_HasNoHandle(
         string reply,
         HttpStatusCode status
@@ -706,8 +722,14 @@ public sealed class SandboxClientSourcePreparationPollTests
 
     [Theory]
     [InlineData("""{"error":"x","code":403,"error_code":"\uD800"}""")]
+    // The lookup reads members from the last one back, so a trailing unreadable name is met before error_code.
     [InlineData("""{"error":"x","code":403,"error_code":"marketplace_access_denied","\uD800\uD800":1}""")]
-    public async Task PrepareSourcesAsync_AcceptedThenForbiddenWithAnUnreadableCode_IsCodelessAuthorizationWithOperationId(
+    [InlineData("""["marketplace_access_denied"]""")]
+    [InlineData("\"marketplace_access_denied\"")]
+    [InlineData("""{"error":"marketplace_access_denied","code":403}""")]
+    [InlineData("""{"error":"x","code":403,"error_code":42}""")]
+    [InlineData("""{"error":"x","code":403,"error_code":["marketplace_access_denied"]}""")]
+    public async Task PrepareSourcesAsync_AcceptedThenForbiddenWithoutAReadableCode_IsCodelessAuthorizationWithOperationId(
         string body
     )
     {
@@ -727,13 +749,58 @@ public sealed class SandboxClientSourcePreparationPollTests
         handler.Requests.Select(request => request.Method).Should().Equal(HttpMethod.Post, HttpMethod.Get);
     }
 
+    [Fact]
+    public async Task PrepareSourcesAsync_AcceptedThenForbiddenWithAnUnreadableNameBeforeTheCode_KeepsTheCode()
+    {
+        // The code lookup reads members from the last one back and stops at error_code, so a leading unreadable name
+        // is never reached.
+        var (client, handler) = TestSupport.CreateBorrowedClient(clock: new ScriptedClock());
+        handler.OnJson(HttpMethod.Post, Path, Preparing, HttpStatusCode.Accepted);
+        handler.OnJson(
+            HttpMethod.Get,
+            $"{Path}/{OperationId}",
+            """{"\uD800\uD800":1,"error":"x","code":403,"error_code":"marketplace_access_denied"}""",
+            HttpStatusCode.Forbidden
+        );
+        using var outstanding = new CancellationTokenSource();
+
+        var thrown = await PrepareAndCatchAsync(client, outstanding.Token)
+            .WithinAsync("the prepare failing on the poll's 403", outstanding);
+
+        thrown.Kind.Should().Be(SandboxErrorKind.Authorization);
+        thrown.ErrorCode.Should().Be("marketplace_access_denied");
+        thrown.OperationId.Should().Be(OperationId);
+    }
+
+    [Theory]
+    [InlineData($$"""{"status":"failed","error_code":"preparation_expired","operationId":"not-a-guid"}""")]
+    [InlineData($$"""{"status":"failed","error_code":"preparation_expired"}""")]
+    public async Task PrepareSourcesAsync_AcceptedFailedReplyWithoutAUsableId_TakesItsCodesKind(string reply)
+    {
+        // A single unusable (or absent) id is no handle, but it does not stop the failed status from being read.
+        var (client, handler) = TestSupport.CreateBorrowedClient(clock: new ScriptedClock());
+        handler.OnJson(HttpMethod.Post, Path, reply, HttpStatusCode.Accepted);
+        using var outstanding = new CancellationTokenSource();
+
+        var thrown = await PrepareAndCatchAsync(client, outstanding.Token)
+            .WithinAsync("the prepare failing on its failed first reply", outstanding);
+
+        thrown.Kind.Should().Be(SandboxErrorKind.Conflict);
+        thrown.ErrorCode.Should().Be("preparation_expired");
+        thrown.OperationId.Should().BeNull();
+        handler.Requests.Should().ContainSingle().Which.Method.Should().Be(HttpMethod.Post);
+    }
+
+    /// <summary>The longest wait a .NET timer measures, <c>uint.MaxValue - 1</c> ms, written out rather than read from the SDK.</summary>
+    private static readonly TimeSpan S_longestTimerWait = TimeSpan.FromMilliseconds(uint.MaxValue - 1L);
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task BothPreparationEntryPoints_MaxWaitAboveTheTimerLimit_ThrowWithoutSending(bool resume)
+    public async Task BothPreparationEntryPoints_MaxWaitOneMillisecondPastTheTimerLimit_ThrowWithoutSending(bool resume)
     {
         var (client, handler) = TestSupport.CreateBorrowedClient(clock: new ScriptedClock());
-        var tooLong = SandboxSourcePreparationRequest.MaxWaitLimit + TimeSpan.FromMilliseconds(1);
+        var tooLong = S_longestTimerWait + TimeSpan.FromMilliseconds(1);
 
         var act = resume
             ? () => client.ResumeSourcePreparationAsync(OperationId, tooLong)
@@ -747,18 +814,164 @@ public sealed class SandboxClientSourcePreparationPollTests
         handler.Requests.Should().BeEmpty();
     }
 
-    [Fact]
-    public async Task PrepareSourcesAsync_MaxWaitAtTheTimerLimit_IsAccepted()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BothPreparationEntryPoints_MaxWaitAtTheTimerLimit_IsAccepted(bool resume)
     {
         var (client, handler) = TestSupport.CreateBorrowedClient(clock: new ScriptedClock());
         handler.OnJson(HttpMethod.Post, Path, Ready);
+        handler.OnJson(HttpMethod.Get, $"{Path}/{OperationId}", Ready);
 
-        var prepared = await client.PrepareSourcesAsync(
-            new SandboxSourcePreparationRequest(["team"]) { MaxWait = SandboxSourcePreparationRequest.MaxWaitLimit }
-        );
+        var prepared = resume
+            ? await client.ResumeSourcePreparationAsync(OperationId, S_longestTimerWait)
+            : await client.PrepareSourcesAsync(
+                new SandboxSourcePreparationRequest(["team"]) { MaxWait = S_longestTimerWait }
+            );
 
         prepared.Status.Should().Be(SandboxSourcePreparationStatus.Ready);
-        handler.Requests.Should().ContainSingle();
+        handler.Requests.Should().ContainSingle().Which.Method.Should().Be(resume ? HttpMethod.Get : HttpMethod.Post);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public async Task PrepareSourcesAsync_NonPositiveMaxWait_ThrowsWithoutSending(int milliseconds)
+    {
+        var (client, handler) = TestSupport.CreateBorrowedClient(clock: new ScriptedClock());
+
+        var act = () =>
+            client.PrepareSourcesAsync(
+                new SandboxSourcePreparationRequest(["team"]) { MaxWait = TimeSpan.FromMilliseconds(milliseconds) }
+            );
+
+        (await act.Should().ThrowAsync<ArgumentOutOfRangeException>()).Which.ParamName.Should().Be("request");
+        handler.Requests.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BothPreparationEntryPoints_CallerCancelsWhileTheReadyReplyIsConverted_PropagatesCancellation(
+        bool resume
+    )
+    {
+        // The ready body has been read in full and every token check on the way passed; the caller gives up while
+        // the reply is converted (here: when the SDK next reads the clock). Cancellation still wins, so a caller that
+        // stopped waiting never gets a result back.
+        var clock = new ScriptedClock();
+        var (client, handler) = TestSupport.CreateBorrowedClient(clock: clock);
+        using var cts = new CancellationTokenSource();
+        var bodyRead = false;
+        clock.OnUtcNow = () =>
+        {
+            if (Volatile.Read(ref bodyRead))
+            {
+                cts.Cancel();
+            }
+        };
+        handler.OnJson(HttpMethod.Post, Path, Preparing, HttpStatusCode.Accepted);
+        handler.On(
+            request => request.Method == HttpMethod.Get,
+            _ => ReadyThen(() => Volatile.Write(ref bodyRead, true))
+        );
+
+        var thrown = await Record
+            .ExceptionAsync(() =>
+                resume
+                    ? client.ResumeSourcePreparationAsync(OperationId, ct: cts.Token)
+                    : client.PrepareSourcesAsync(new SandboxSourcePreparationRequest(["team"]), cts.Token)
+            )
+            .WaitAsync(Watchdog.Limit);
+
+        cts.IsCancellationRequested.Should().BeTrue("the caller cancelled after the ready body was read");
+        thrown.Should().BeAssignableTo<OperationCanceledException>("caller cancellation is never a SandboxException");
+        handler
+            .Requests.Select(request => request.Method)
+            .Should()
+            .Equal(resume ? [HttpMethod.Get] : [HttpMethod.Post, HttpMethod.Get]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BothPreparationEntryPoints_MaxWaitPassesWhileTheReadyReplyIsRead_IsTransportTimeoutWithOperationId(
+        bool resume
+    )
+    {
+        // The wall clock passes MaxWait while the ready body is read, before the budget's timer has fired: the reply
+        // is not returned, and the timeout keeps the saved id so the caller can resume.
+        var clock = new ScriptedClock();
+        var (client, handler) = TestSupport.CreateBorrowedClient(transportTimeout: S_transportTimeout, clock: clock);
+        var maxWait = TimeSpan.FromMinutes(1);
+        handler.OnJson(HttpMethod.Post, Path, Preparing, HttpStatusCode.Accepted);
+        handler.On(request => request.Method == HttpMethod.Get, _ => ReadyThen(() => clock.Offset = maxWait));
+        using var outstanding = new CancellationTokenSource();
+
+        var thrown = await CatchAsync(() =>
+                resume
+                    ? client.ResumeSourcePreparationAsync(OperationId, maxWait, outstanding.Token)
+                    : client.PrepareSourcesAsync(
+                        new SandboxSourcePreparationRequest(["team"]) { MaxWait = maxWait },
+                        outstanding.Token
+                    )
+            )
+            .WithinAsync("the preparation failing at its maxWait", outstanding);
+
+        thrown.Kind.Should().Be(SandboxErrorKind.TransportTimeout);
+        thrown.Message.Should().Be($"Sandbox gateway did not finish preparing sandbox sources within {maxWait}.");
+        thrown.OperationId.Should().Be(OperationId, "the saved id lets the caller resume");
+    }
+
+    [Fact]
+    public async Task PrepareSourcesAsync_PendingPollWithALeadingUnreadableName_FollowsTheRestoredId()
+    {
+        // Placed first, the unreadable name is not on the path of the status or the operationId lookup.
+        var (client, handler) = TestSupport.CreateBorrowedClient(clock: new ScriptedClock());
+        handler.OnJson(HttpMethod.Post, Path, Preparing, HttpStatusCode.Accepted);
+        handler.OnJson(
+            HttpMethod.Get,
+            $"{Path}/{OperationId}",
+            $$"""{"\uD800\uD800":1,"status":"preparing","operationId":"{{RestoredOperationId}}"}"""
+        );
+        handler.OnJson(HttpMethod.Get, $"{Path}/{RestoredOperationId}", Ready);
+        using var outstanding = new CancellationTokenSource();
+
+        var prepared = await client
+            .PrepareSourcesAsync(new SandboxSourcePreparationRequest(["team"]), outstanding.Token)
+            .WithinAsync("the prepare following the restored id", outstanding);
+
+        prepared.OperationId.Should().Be(RestoredOperationId);
+        handler
+            .Requests.Select(request => (request.Method, request.Uri.AbsolutePath))
+            .Should()
+            .Equal(
+                (HttpMethod.Post, Path),
+                (HttpMethod.Get, $"{Path}/{OperationId}"),
+                (HttpMethod.Get, $"{Path}/{RestoredOperationId}")
+            );
+    }
+
+    [Theory]
+    [InlineData("""{"error":"x","code":400,"error_code":"unknown_marketplace","available":["team","\uD800"]}""")]
+    [InlineData(
+        """{"error":"x","code":400,"error_code":"unknown_marketplace","available":["team"],"unknown":[{"\uD800\uD800":1}]}"""
+    )]
+    public async Task PrepareSourcesAsync_AcceptedThenErrorWithAnUnreadableAlias_KeepsTheCodeAndOperationId(string body)
+    {
+        var (client, handler) = TestSupport.CreateBorrowedClient(clock: new ScriptedClock());
+        handler.OnJson(HttpMethod.Post, Path, Preparing, HttpStatusCode.Accepted);
+        handler.OnJson(HttpMethod.Get, $"{Path}/{OperationId}", body, HttpStatusCode.BadRequest);
+        using var outstanding = new CancellationTokenSource();
+
+        var thrown = await PrepareAndCatchAsync(client, outstanding.Token)
+            .WithinAsync("the prepare failing on the poll's 400", outstanding);
+
+        thrown.StatusCode.Should().Be(400);
+        thrown.ErrorCode.Should().Be("unknown_marketplace");
+        thrown.OperationId.Should().Be(OperationId);
+        thrown.AvailableMarketplaces.Should().Equal(["team"], "an alias that cannot be read is skipped");
+        handler.Requests.Select(request => request.Method).Should().Equal(HttpMethod.Post, HttpMethod.Get);
     }
 
     [Fact]
@@ -833,6 +1046,15 @@ public sealed class SandboxClientSourcePreparationPollTests
         handler.OnJson(HttpMethod.Get, $"{Path}/{RestoredOperationId}", reply);
         return (client, handler);
     }
+
+    /// <summary>A 200 carrying <see cref="Ready"/> that runs <paramref name="atEnd"/> once its body has been read in full.</summary>
+    private static HttpResponseMessage ReadyThen(Action atEnd) =>
+        new(HttpStatusCode.OK)
+        {
+            Content = new StreamContent(
+                new ScriptedBodyStream(Encoding.UTF8.GetBytes(Ready), chunkSize: 4096) { OnEnd = atEnd }
+            ),
+        };
 
     /// <summary>A 200 whose body breaks after its first bytes, as a reset connection does mid-download.</summary>
     private static HttpResponseMessage BrokenOkBody() =>

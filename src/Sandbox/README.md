@@ -627,8 +627,10 @@ Errors:
 | `503 marketplace_broker_unavailable` | `Unavailable` | `marketplace_broker_unavailable` |
 
 For a `403` the SDK reads at most 4 KiB of the body plus one overflow probe byte, and keeps only an allowlisted
-`error_code`; a longer body keeps none, and so does an `error_code` or member name the SDK cannot decode (an
-escaped lone surrogate such as `"\uD800"`). The free-text
+`error_code`; a longer body keeps none. So does an `error_code` the SDK cannot decode (an escaped lone surrogate
+such as `"\uD800"`), and so does an undecodable member name when the lookup of `error_code` reaches it. That lookup
+reads members from the last one back and stops at `error_code`, so an undecodable name after `error_code` drops the
+code and one before it does not. The free-text
 `error`, URLs and anything else in the body are dropped. A denied private registration is never retried
 anonymously. An invalid `connectionId` throws `ArgumentException` before any request is sent.
 
@@ -680,18 +682,23 @@ var info = await client.CreateAsync(
   caller cancellation (`OperationCanceledException`). Set `MaxWait` per call to fit your own budget (for
   example 15 s inside a chat turn). `MaxWait`, and the `maxWait` of `ResumeSourcePreparationAsync`, must be
   positive and at most `uint.MaxValue - 1` milliseconds (about 49.7 days, the longest a timer measures); otherwise
-  `ArgumentOutOfRangeException` (`ParamName` `request` or `maxWait`) before any request.
+  `ArgumentOutOfRangeException` (`ParamName` `request` or `maxWait`) before any request. Cancellation and `MaxWait`
+  win over a terminal reply that arrives with them: a `ready` or `unversioned` reply read after the caller cancels,
+  or once `MaxWait` has passed, is not returned (`OperationCanceledException`, or `TransportTimeout` with the
+  `OperationId` to resume).
 - Once the gateway has named an operation, every `SandboxException` carries it as `OperationId`: a timeout, a
   network failure, a malformed reply and an error status alike. `ResumeSourcePreparationAsync(operationId,
   maxWait?, ct)` picks it up: it sends no POST, starts with `GET .../prepare/{operationId}` on the same app-bound
   client, follows a restored operation id, and returns or throws like `PrepareSourcesAsync`. Another app's id
   reads as `404 preparation_not_found`. This includes a `Protocol` failure from a malformed `202`: an accepted first
   reply keeps its `operationId` as the handle when that id is valid, even if its status is not. The id is valid
-  only as one readable GUID string in `D` form. A missing, null, empty, undecodable or invalid id leaves no handle,
-  and so do two `operationId` members whose text differs. Such a reply without an `error_code` is `Protocol`, with
-  `OperationId` null and no GET; a `failed` reply's `error_code` still sets its kind. Repeated members with the same
+  only as one readable GUID string in `D` form. A missing, null, empty, undecodable or invalid id leaves no handle:
+  the reply is `Protocol`, with `OperationId` null and no GET, unless it is `failed` with an `error_code`, which then
+  sets its kind. Two `operationId` members whose text differs leave no handle either, and are `Protocol` before the
+  status or `error_code` is read, so a `failed` status does not set the kind there. Repeated members with the same
   text read as that id. A member name the SDK cannot decode is never read as `operationId`; where the SDK looks a
-  field up and meets one, the reply is malformed (`Protocol`).
+  field up and meets one, the reply is malformed (`Protocol`). A lookup reads members from the last one back and
+  stops at the field it wants, so it meets only the undecodable names that come after that field.
 - The result: `Status` (`Ready` or `Unversioned`), `OperationId`, `SourceVersion`, `ErrorCode`, `Sources`
   (`Kind`, `Marketplace`, `Plugin`, `Url`, `RepoKey`, `Subdir`, `Sha`) and `RawSourceReceipt`. `Unversioned`
   (a mutable operator marketplace, or a gateway without a marketplace store) has no version: `ErrorCode` is
@@ -712,9 +719,11 @@ var info = await client.CreateAsync(
   is deleted and throws `Protocol`. That holds for an optional field too, once it is present and malformed (for
   example `"sourceMode":42`). An undecodable string (an escaped lone surrogate, for example
   `"sourceVersion":"\uD800"` or `"sourceMode":"\uD800"`) is malformed too, and so is an undecodable property name
-  that the SDK meets while it looks up a receipt or revision field. The optional `mcp` acknowledgment is an exception: an omitted, null or uninterpretable block
-  maps to `Mcp == null` and preserves the session. An unreadable `session_id` deletes nothing, since there is no id
-  to delete. If that delete fails too, the `Protocol` message names the session id and its `InnerException` is an
+  at the top level of the reply, or one that the SDK meets while it looks up a receipt or revision field. The optional
+  `mcp` acknowledgment is an exception: an omitted, null or uninterpretable block maps to `Mcp == null` and preserves
+  the session. The `session_id` is read on its own first, and an undecodable member name is never it, so a readable
+  id beside such a name still names the sandbox that is deleted. An unreadable `session_id` (missing, null, blank,
+  not a string, or undecodable) deletes nothing, since there is no id to delete. If that delete fails too, the `Protocol` message names the session id and its `InnerException` is an
   `AggregateException` holding both the rejection and the delete failure. `ExpectedSourceVersion` and
   `ArchivePreparation` naming different versions, or a version that is blank or contains control characters, throw
   `ArgumentException` before any request.

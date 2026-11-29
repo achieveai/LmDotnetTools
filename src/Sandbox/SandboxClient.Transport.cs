@@ -600,7 +600,9 @@ public sealed partial class SandboxClient
     /// The error body's <c>available</c> field as marketplace aliases, in order, only when it is an array of
     /// strings (the unknown-alias/item 400). The unknown-plugin 400 sends <c>{marketplace, plugin}</c> refs
     /// under the same name; those are not aliases, so that 400 yields <c>null</c>, even with an empty
-    /// <c>available</c> (its <c>unknown</c> entries name a <c>plugin</c>), as does any non-string element.
+    /// <c>available</c> (its <c>unknown</c> entries name a <c>plugin</c>), as does any non-string element. An alias that
+    /// cannot be decoded (an escaped lone surrogate) is skipped, and an undecodable member name in <c>unknown</c> is
+    /// never <c>plugin</c>: the error body only enriches a failure the status already decided, so it never replaces it.
     /// </summary>
     private static IReadOnlyList<string>? ToAvailableMarketplaces(JsonElement? available, JsonElement? unknown)
     {
@@ -617,7 +619,10 @@ public sealed partial class SandboxClient
                 return null;
             }
 
-            aliases.Add(element.GetString()!);
+            if (TryDecodeString(element) is { } alias)
+            {
+                aliases.Add(alias);
+            }
         }
 
         return aliases;
@@ -627,7 +632,10 @@ public sealed partial class SandboxClient
         unknown is { ValueKind: JsonValueKind.Array } entries
         && entries
             .EnumerateArray()
-            .Any(entry => entry.ValueKind == JsonValueKind.Object && entry.TryGetProperty("plugin", out _));
+            .Any(entry =>
+                entry.ValueKind == JsonValueKind.Object
+                && entry.EnumerateObject().Any(member => NameEquals(member, "plugin"))
+            );
 
     /// <summary>
     /// Sends a session-scoped direct-API (ADR 0031) request that returns a SMALL JSON snapshot and hands

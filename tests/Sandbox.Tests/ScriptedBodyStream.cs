@@ -2,7 +2,8 @@ namespace AchieveAi.LmDotnetTools.Sandbox.Tests;
 
 /// <summary>
 /// A non-seekable body (so no Content-Length) that serves <c>content</c> in chunks, counts what it hands out, and
-/// can throw part-way (<see cref="FailAfterBytes"/>) or stall until the read's token fires (<see cref="Stall"/>).
+/// can throw part-way (<see cref="FailAfterBytes"/>), stall until the read's token fires (<see cref="Stall"/>), or run
+/// <see cref="OnEnd"/> once as it reports the end of the body.
 /// </summary>
 internal sealed class ScriptedBodyStream(byte[] content, int chunkSize) : Stream
 {
@@ -11,6 +12,11 @@ internal sealed class ScriptedBodyStream(byte[] content, int chunkSize) : Stream
     public int? FailAfterBytes { get; init; }
 
     public bool Stall { get; init; }
+
+    /// <summary>Runs once, on the read that reports the end of the body, before that read returns.</summary>
+    public Action? OnEnd { get; init; }
+
+    private bool _ended;
 
     public TaskCompletionSource ReadStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -39,6 +45,12 @@ internal sealed class ScriptedBodyStream(byte[] content, int chunkSize) : Stream
         }
 
         var count = Math.Min(Math.Min(buffer.Length, chunkSize), content.Length - BytesRead);
+        if (count == 0 && buffer.Length > 0 && !_ended)
+        {
+            _ended = true;
+            OnEnd?.Invoke();
+        }
+
         content.AsMemory(BytesRead, count).CopyTo(buffer);
         BytesRead += count;
         return count;

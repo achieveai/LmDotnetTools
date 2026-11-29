@@ -159,9 +159,7 @@ public sealed class SandboxClientAppMarketplacePrivateTests
         handler.OnJson(
             HttpMethod.Put,
             $"{Path}/team",
-            "{\"error_code\":\"marketplace_access_denied\",\"pad\":\""
-                + new string('x', SandboxClient.MaxForbiddenBodyBytes)
-                + "\"}",
+            "{\"error_code\":\"marketplace_access_denied\",\"pad\":\"" + new string('x', ForbiddenBodyCap) + "\"}",
             HttpStatusCode.Forbidden
         );
 
@@ -223,6 +221,9 @@ public sealed class SandboxClientAppMarketplacePrivateTests
             .BeOfType<SandboxException>()
             .Subject;
 
+    /// <summary>The documented 403 body cap (4 KiB), written out here rather than read from the SDK.</summary>
+    private const int ForbiddenBodyCap = 4096;
+
     [Fact]
     public async Task RegisterAppMarketplaceAsync_ChunkedOversizedForbiddenBody_ReadsTheCapPlusOneProbeByte()
     {
@@ -239,10 +240,7 @@ public sealed class SandboxClientAppMarketplacePrivateTests
         thrown.ErrorCode.Should().BeNull();
         stream
             .BytesRead.Should()
-            .Be(
-                SandboxClient.MaxForbiddenBodyBytes + 1,
-                "the cap is read in full, then one probe byte proves it is over"
-            );
+            .Be(ForbiddenBodyCap + 1, "the cap is read in full, then one probe byte proves it is over");
         handler.Requests.Should().ContainSingle();
     }
 
@@ -253,9 +251,9 @@ public sealed class SandboxClientAppMarketplacePrivateTests
         const string prefix = "{\"error_code\":\"marketplace_access_denied\",\"pad\":\"";
         const string suffix = "\"}";
         var body = Encoding.UTF8.GetBytes(
-            prefix + new string('x', SandboxClient.MaxForbiddenBodyBytes + 1 - prefix.Length - suffix.Length) + suffix
+            prefix + new string('x', ForbiddenBodyCap + 1 - prefix.Length - suffix.Length) + suffix
         );
-        body.Should().HaveCount(SandboxClient.MaxForbiddenBodyBytes + 1);
+        body.Should().HaveCount(ForbiddenBodyCap + 1);
         var stream = new ScriptedBodyStream(body, chunkSize: 700);
         var (client, handler) = TestSupport.CreateBorrowedClient();
         RespondForbidden(handler, stream);
@@ -264,7 +262,7 @@ public sealed class SandboxClientAppMarketplacePrivateTests
 
         thrown.Kind.Should().Be(SandboxErrorKind.Authorization);
         thrown.ErrorCode.Should().BeNull();
-        stream.BytesRead.Should().Be(SandboxClient.MaxForbiddenBodyBytes + 1);
+        stream.BytesRead.Should().Be(ForbiddenBodyCap + 1);
     }
 
     [Fact]
@@ -273,9 +271,9 @@ public sealed class SandboxClientAppMarketplacePrivateTests
         const string prefix = "{\"error_code\":\"marketplace_access_denied\",\"pad\":\"";
         const string suffix = "\"}";
         var body = Encoding.UTF8.GetBytes(
-            prefix + new string('x', SandboxClient.MaxForbiddenBodyBytes - prefix.Length - suffix.Length) + suffix
+            prefix + new string('x', ForbiddenBodyCap - prefix.Length - suffix.Length) + suffix
         );
-        body.Should().HaveCount(SandboxClient.MaxForbiddenBodyBytes);
+        body.Should().HaveCount(ForbiddenBodyCap);
         var (client, handler) = TestSupport.CreateBorrowedClient();
         RespondForbidden(handler, new ScriptedBodyStream(body, chunkSize: 700));
 

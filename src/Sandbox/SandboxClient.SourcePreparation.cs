@@ -146,7 +146,9 @@ public sealed partial class SandboxClient
     /// <paramref name="maxWait"/> bounds the whole call; each HTTP call is also bounded by the transport timeout. Once an
     /// operation id is known, every <see cref="SandboxException"/> leaving here carries it, including transport timeouts,
     /// network failures, malformed bodies and error statuses. Caller cancellation propagates as
-    /// <see cref="OperationCanceledException"/>.
+    /// <see cref="OperationCanceledException"/>. Both win over a terminal reply that arrives with them: one read after
+    /// the caller cancels, or once <paramref name="maxWait"/> has passed on <see cref="TransportClock"/>, is not
+    /// returned.
     /// </remarks>
     private async Task<T> RunSourcePreparationAsync<T>(
         object? submission,
@@ -159,6 +161,7 @@ public sealed partial class SandboxClient
     )
     {
         ct.ThrowIfCancellationRequested();
+        var expiresAt = TransportClock.GetUtcNow() + maxWait;
         using var budget = new CancellationTokenSource(maxWait, TransportClock);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct, budget.Token);
         var operationId = resumeOperationId;
@@ -229,7 +232,18 @@ public sealed partial class SandboxClient
 
                     if (response.StatusCode == HttpStatusCode.OK && replyStatus is "ready" or "unversioned")
                     {
-                        return complete(new PreparationReply(reply, replyStatus, status, operationId));
+                        var prepared = complete(new PreparationReply(reply, replyStatus, status, operationId));
+
+                        // A terminal reply that lands as the caller gives up, or once maxWait has passed (its timer may
+                        // not have fired yet), is not returned: cancellation propagates, and the wait times out with
+                        // the operation id, which ResumeSourcePreparationAsync reads again.
+                        if (!ct.IsCancellationRequested && TransportClock.GetUtcNow() >= expiresAt)
+                        {
+                            await budget.CancelAsync().ConfigureAwait(false);
+                        }
+
+                        deadline.Token.ThrowIfCancellationRequested();
+                        return prepared;
                     }
 
                     if (

@@ -791,22 +791,41 @@ public sealed partial class SandboxClient
         }
     }
 
-    /// <summary>Only the reply's <c>session_id</c>, typed alone so no other field can hide it.</summary>
+    /// <summary>
+    /// Only the reply's <c>session_id</c>, read alone so no other field can hide it: not even a member name that cannot
+    /// be decoded (an escaped lone surrogate), which is never <c>session_id</c>. A repeated <c>session_id</c> reads as
+    /// its last member, as the typed reply does. A non-string or undecodable id is malformed; a null, blank or absent
+    /// one is none.
+    /// </summary>
     private static string ReadSandboxSessionId(JsonElement reply, string operation, int statusCode)
     {
-        SandboxSessionIdDto? id;
-        try
+        if (reply.ValueKind == JsonValueKind.Null)
         {
-            id = reply.Deserialize<SandboxSessionIdDto>(SandboxJson.RestOptions);
+            throw NoSessionId(operation, statusCode);
         }
-        catch (JsonException)
+
+        if (reply.ValueKind != JsonValueKind.Object)
         {
             throw MalformedSandboxReply(operation, statusCode);
         }
 
-        return id?.SessionId is { } sessionId && !string.IsNullOrWhiteSpace(sessionId)
-            ? sessionId
-            : throw NoSessionId(operation, statusCode);
+        JsonElement? id = null;
+        foreach (var member in reply.EnumerateObject())
+        {
+            if (NameEquals(member, "session_id"))
+            {
+                id = member.Value;
+            }
+        }
+
+        var sessionId = id switch
+        {
+            null or { ValueKind: JsonValueKind.Null } => null,
+            { ValueKind: JsonValueKind.String } value => TryDecodeString(value)
+                ?? throw MalformedSandboxReply(operation, statusCode),
+            _ => throw MalformedSandboxReply(operation, statusCode),
+        };
+        return !string.IsNullOrWhiteSpace(sessionId) ? sessionId : throw NoSessionId(operation, statusCode);
     }
 
     private static CreateSandboxResponseDto? ToSandboxReply(JsonElement reply, string operation, int statusCode)
@@ -815,8 +834,10 @@ public sealed partial class SandboxClient
         {
             return reply.Deserialize<CreateSandboxResponseDto>(SandboxJson.RestOptions);
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
         {
+            // InvalidOperationException: a member name System.Text.Json cannot decode (an escaped lone surrogate) while
+            // it matches names to fields. On create the caller then deletes the sandbox the readable session_id names.
             throw MalformedSandboxReply(operation, statusCode);
         }
     }
