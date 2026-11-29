@@ -794,8 +794,7 @@ public sealed partial class SandboxClient
         {
             // InvalidOperationException: ReadFromJsonAsync raises it, before any parsing, when Content-Type names a
             // charset the runtime does not know. NotSupportedException: a disabled encoding such as UTF-7. The reply
-            // may well name a session id, but the SDK cannot read it, so a create has no id to delete. The cause is
-            // kept.
+            // may well name a session id that the SDK cannot read, so a create has no id to delete. The cause is kept.
             throw MalformedSandboxReply(operation, (int)response.StatusCode, ex);
         }
     }
