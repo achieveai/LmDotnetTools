@@ -33,7 +33,8 @@ public sealed partial class SandboxClient
     /// <c>preparation_capacity</c> are <see cref="SandboxErrorKind.Unavailable"/>; <c>preparation_not_found</c> and
     /// <c>baseline_not_found</c> are <see cref="SandboxErrorKind.NotFound"/>; the <c>422</c> version and snapshot codes
     /// are <see cref="SandboxErrorKind.Protocol"/>. <see cref="SandboxErrorKind.TransportTimeout"/> when
-    /// <see cref="SandboxSourcePreparationRequest.MaxWait"/> elapses (with <see cref="SandboxException.OperationId"/>).
+    /// <see cref="SandboxSourcePreparationRequest.MaxWait"/> elapses (with <see cref="SandboxException.OperationId"/> once
+    /// the gateway named one).
     /// </exception>
     public async Task<SandboxSourcePreparation> PrepareSourcesAsync(
         SandboxSourcePreparationRequest request,

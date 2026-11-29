@@ -785,8 +785,11 @@ public sealed partial class SandboxClient
                 .Content.ReadFromJsonAsync<JsonElement>(SandboxJson.RestOptions, ct)
                 .ConfigureAwait(false);
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or NotSupportedException)
         {
+            // InvalidOperationException: ReadFromJsonAsync raises it, before any parsing, when Content-Type names a
+            // charset the runtime does not know. NotSupportedException: a disabled encoding such as UTF-7. Neither
+            // reply can be read, so neither names a session id to delete.
             throw MalformedSandboxReply(operation, (int)response.StatusCode);
         }
     }

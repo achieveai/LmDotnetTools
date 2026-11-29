@@ -873,7 +873,9 @@ public sealed class SandboxClientSourcePreparationPollTests
                     _ = cts.Token.Register(() =>
                     {
                         callbackEntered.Set();
-                        callOver.Wait(Watchdog.Limit);
+                        // No timeout: releasing the link while the call still runs would let a check of the linked
+                        // token pass. The finally below always sets callOver.
+                        callOver.Wait();
                     });
                     cancelling = Task.Run(cts.Cancel);
                     callbackEntered.Wait(Watchdog.Limit).Should().BeTrue("the caller's callback holds the link back");

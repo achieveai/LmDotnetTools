@@ -641,6 +641,7 @@ public sealed class SandboxClientPluginPreparationGuardTests
     // A malformed earlier session_id is not overridden by a later readable one, which therefore names nothing to delete.
     [InlineData("""{"session_id":42,"session_id":"sess-1","container_id":"c"}""", "malformed response")]
     [InlineData("""{"session_id":"\uD800","session_id":"sess-1","container_id":"c"}""", "malformed response")]
+    [InlineData("""{"session_id":"sess-1","session_id":42,"container_id":"c"}""", "malformed response")]
     [InlineData("""{"session_id":"sess-1","session_id":null,"container_id":"c"}""", "no session id")]
     [InlineData("""{"container_id":"c","sourceVersion":42}""", "no session id")]
     [InlineData("""{"session_id":" ","sourceVersion":42}""", "no session id")]
@@ -659,6 +660,41 @@ public sealed class SandboxClientPluginPreparationGuardTests
         thrown.Message.Should().Contain(message);
         thrown.InnerException.Should().BeNull();
         handler.Requests.Should().ContainSingle("without a session id there is nothing to delete");
+    }
+
+    [Theory]
+    [InlineData("x-bogus", false)]
+    [InlineData("utf-7", false)]
+    [InlineData("x-bogus", true)]
+    [InlineData("utf-7", true)]
+    public async Task CreateAndGet_ReplyInAnUnreadableCharset_IsProtocolWithoutDeleting(string charset, bool get)
+    {
+        // x-bogus is unknown to the runtime; UTF-7 is known but disabled since .NET 5. A reply that cannot be read
+        // names no session id, so a create deletes nothing.
+        var (client, handler) = TestSupport.CreateBorrowedClient();
+        var path = get ? "/api/v1/sandboxes/sess-1" : "/api/v1/sandboxes";
+        handler.On(
+            request => request.RequestUri!.AbsolutePath == path,
+            _ =>
+            {
+                var content = new ByteArrayContent(
+                    Encoding.UTF8.GetBytes("""{"session_id":"sess-1","container_id":"c"}""")
+                );
+                content.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse(
+                    $"application/json; charset={charset}"
+                );
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+            }
+        );
+
+        var thrown = get
+            ? (await ((Func<Task>)(() => client.GetAsync("sess-1"))).Should().ThrowAsync<SandboxException>()).Which
+            : await CreateAndCatchAsync(client);
+
+        thrown.Kind.Should().Be(SandboxErrorKind.Protocol);
+        thrown.StatusCode.Should().Be(200);
+        thrown.Message.Should().Contain("malformed response");
+        handler.Requests.Should().ContainSingle("an unreadable reply names nothing to delete");
     }
 
     [Fact]

@@ -50,13 +50,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `DELETE` answers an error body with an alias the SDK cannot decode: such an alias is left out of
   `AvailableMarketplaces`, on any call. An unknown charset in a
   successful app-marketplace JSON response yields a `SandboxException` of kind `Protocol`, and a disabled encoding
-  such as UTF-7 does too; successful preparation and resume responses do the same. A create reply that names its
+  such as UTF-7 does too; successful preparation, resume, create and GET responses do the same (a create reply that
+  cannot be read names no session id, so nothing is deleted). A create reply that names its
   `session_id` but has another response field the SDK validates and rejects as malformed, even an optional one (for
   example `"sourceVersion":42`, `"sourceMode":42` or `"volumes":42`), an undecodable top-level member name
   in the reply, or that parses but fails a content check (a null inventory item, an incomplete image report, an invalid
   skills policy, webhook, partition or plugin resolution), is `Protocol`, and its sandbox is deleted first. The
   `session_id` is read on its own, and an undecodable member name is never it. Every `session_id` member must be
-  readable: a malformed earlier one is `Protocol` and deletes nothing, even beside a later readable one. The
+  readable: one malformed member is `Protocol` and deletes nothing, before or after a readable one. The
   optional `mcp` acknowledgment is deliberately tolerated: an unreadable block yields `Mcp == null` without deleting
   the session. A reply whose `session_id` is missing or unreadable deletes nothing.
 - **LmStreaming: committed conversation deletes finish after cancellation.** Once the sandbox registry

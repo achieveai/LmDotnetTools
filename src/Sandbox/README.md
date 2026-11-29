@@ -678,8 +678,8 @@ var info = await client.CreateAsync(
 
 - `PrepareSourcesAsync` POSTs `api/v1/apps/self/plugins/prepare`. On `202 preparing` it polls
   `GET .../prepare/{operationId}` on the configured gateway only; the `Location` header is never followed.
-  Polling backs off from 100 ms to 2 s. It stops at `MaxWait` (`TransportTimeout`, with `OperationId`) or on
-  caller cancellation (`OperationCanceledException`). Set `MaxWait` per call to fit your own budget (for
+  Polling backs off from 100 ms to 2 s. It stops at `MaxWait` (`TransportTimeout`, with `OperationId` once the
+  gateway named one) or on caller cancellation (`OperationCanceledException`, which carries no operation id). Set `MaxWait` per call to fit your own budget (for
   example 15 s inside a chat turn). `MaxWait`, and the `maxWait` of `ResumeSourcePreparationAsync`, must be
   positive and at most `uint.MaxValue - 1` milliseconds (about 49.7 days, the longest a timer measures); otherwise
   `ArgumentOutOfRangeException` (`ParamName` `request` or `maxWait`) before any request. Cancellation and `MaxWait`
@@ -698,9 +698,9 @@ var info = await client.CreateAsync(
   the reply is `Protocol`, with `OperationId` null and no GET, unless it is `failed` with an `error_code`, which then
   sets its kind. Two `operationId` members whose text differs leave no handle either, and are `Protocol` before the
   status or `error_code` is read, so a `failed` status does not set the kind there. Repeated members with the same
-  text read as that id. A member name the SDK cannot decode is never read as `operationId`; where the SDK looks a
-  field up and meets one, the reply is malformed (`Protocol`). A lookup reads members from the last one back and
-  stops at the field it wants, so it meets only the undecodable names that come after that field.
+  text read as that id. A member name the SDK cannot decode is never read as `operationId`; where a field lookup has
+  to decode one, the reply is malformed (`Protocol`). A lookup reads members from the last one back and stops at the
+  field it wants, so only an undecodable name after that field can make the reply `Protocol`.
 - The result: `Status` (`Ready` or `Unversioned`), `OperationId`, `SourceVersion`, `ErrorCode`, `Sources`
   (`Kind`, `Marketplace`, `Plugin`, `Url`, `RepoKey`, `Subdir`, `Sha`) and `RawSourceReceipt`. `Unversioned`
   (a mutable operator marketplace, or a gateway without a marketplace store) has no version: `ErrorCode` is
@@ -726,7 +726,7 @@ var info = await client.CreateAsync(
   the session. The `session_id` is read on its own first, and an undecodable member name is never it, so a readable
   id beside such a name still names the sandbox that is deleted. An unreadable `session_id` (missing, null, blank,
   not a string, or undecodable) deletes nothing, since there is no id to delete. Each `session_id` member is
-  checked as it is read, so a malformed earlier one deletes nothing even when a later one is readable. If that delete fails too, the `Protocol` message names the session id and its `InnerException` is an
+  checked as it is read, so one malformed member deletes nothing, before or after a readable one. If that delete fails too, the `Protocol` message names the session id and its `InnerException` is an
   `AggregateException` holding both the rejection and the delete failure. `ExpectedSourceVersion` and
   `ArchivePreparation` naming different versions, or a version that is blank or contains control characters, throw
   `ArgumentException` before any request.
