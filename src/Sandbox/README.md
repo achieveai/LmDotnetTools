@@ -628,9 +628,9 @@ Errors:
 
 For a `403` the SDK reads at most 4 KiB of the body plus one overflow probe byte, and keeps only an allowlisted
 `error_code`; a longer body keeps none. So does an `error_code` the SDK cannot decode (an escaped lone surrogate
-such as `"\uD800"`), and so does an undecodable member name when the lookup of `error_code` reaches it. That lookup
-reads members from the last one back and stops at `error_code`, so an undecodable name after `error_code` drops the
-code and one before it does not. The free-text
+such as `"\uD800"`), and so can an undecodable member name. The lookup of `error_code` reads members from the
+last one back and stops at `error_code`, so an undecodable name after `error_code` can drop the code (when the
+lookup has to decode it) and one before it never does. The free-text
 `error`, URLs and anything else in the body are dropped. A denied private registration is never retried
 anonymously. An invalid `connectionId` throws `ArgumentException` before any request is sent.
 
@@ -683,9 +683,11 @@ var info = await client.CreateAsync(
   example 15 s inside a chat turn). `MaxWait`, and the `maxWait` of `ResumeSourcePreparationAsync`, must be
   positive and at most `uint.MaxValue - 1` milliseconds (about 49.7 days, the longest a timer measures); otherwise
   `ArgumentOutOfRangeException` (`ParamName` `request` or `maxWait`) before any request. Cancellation and `MaxWait`
-  win over a terminal reply that arrives with them: a `ready` or `unversioned` reply read after the caller cancels,
-  or once `MaxWait` has passed, is not returned (`OperationCanceledException`, or `TransportTimeout` with the
-  `OperationId` to resume).
+  win over a terminal reply that arrives with them. The SDK decides once the reply's response is disposed: a
+  `ready` or `unversioned` reply is not returned when the caller's own token is cancelled by then
+  (`OperationCanceledException`), or once `MaxWait` has elapsed on `TransportClock`'s monotonic timestamp, never
+  its adjustable wall clock (`TransportTimeout`, with the `OperationId` to resume once the gateway named one; a
+  `200` first reply names none).
 - Once the gateway has named an operation, every `SandboxException` carries it as `OperationId`: a timeout, a
   network failure, a malformed reply and an error status alike. `ResumeSourcePreparationAsync(operationId,
   maxWait?, ct)` picks it up: it sends no POST, starts with `GET .../prepare/{operationId}` on the same app-bound
@@ -723,7 +725,8 @@ var info = await client.CreateAsync(
   `mcp` acknowledgment is an exception: an omitted, null or uninterpretable block maps to `Mcp == null` and preserves
   the session. The `session_id` is read on its own first, and an undecodable member name is never it, so a readable
   id beside such a name still names the sandbox that is deleted. An unreadable `session_id` (missing, null, blank,
-  not a string, or undecodable) deletes nothing, since there is no id to delete. If that delete fails too, the `Protocol` message names the session id and its `InnerException` is an
+  not a string, or undecodable) deletes nothing, since there is no id to delete. Each `session_id` member is
+  checked as it is read, so a malformed earlier one deletes nothing even when a later one is readable. If that delete fails too, the `Protocol` message names the session id and its `InnerException` is an
   `AggregateException` holding both the rejection and the delete failure. `ExpectedSourceVersion` and
   `ArchivePreparation` naming different versions, or a version that is blank or contains control characters, throw
   `ArgumentException` before any request.

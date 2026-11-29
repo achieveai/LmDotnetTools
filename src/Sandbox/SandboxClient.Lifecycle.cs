@@ -793,9 +793,10 @@ public sealed partial class SandboxClient
 
     /// <summary>
     /// Only the reply's <c>session_id</c>, read alone so no other field can hide it: not even a member name that cannot
-    /// be decoded (an escaped lone surrogate), which is never <c>session_id</c>. A repeated <c>session_id</c> reads as
-    /// its last member, as the typed reply does. A non-string or undecodable id is malformed; a null, blank or absent
-    /// one is none.
+    /// be decoded (an escaped lone surrogate), which is never <c>session_id</c>. Each <c>session_id</c> member is checked
+    /// as it is read: a non-string or undecodable one makes the reply malformed, so a later readable member never names
+    /// the sandbox to delete. When every member is readable, a repeat reads as the last one. A null, blank or absent id
+    /// is none.
     /// </summary>
     private static string ReadSandboxSessionId(JsonElement reply, string operation, int statusCode)
     {
@@ -809,22 +810,21 @@ public sealed partial class SandboxClient
             throw MalformedSandboxReply(operation, statusCode);
         }
 
-        JsonElement? id = null;
+        string? sessionId = null;
         foreach (var member in reply.EnumerateObject())
         {
             if (NameEquals(member, "session_id"))
             {
-                id = member.Value;
+                sessionId = member.Value switch
+                {
+                    { ValueKind: JsonValueKind.Null } => null,
+                    { ValueKind: JsonValueKind.String } value => TryDecodeString(value)
+                        ?? throw MalformedSandboxReply(operation, statusCode),
+                    _ => throw MalformedSandboxReply(operation, statusCode),
+                };
             }
         }
 
-        var sessionId = id switch
-        {
-            null or { ValueKind: JsonValueKind.Null } => null,
-            { ValueKind: JsonValueKind.String } value => TryDecodeString(value)
-                ?? throw MalformedSandboxReply(operation, statusCode),
-            _ => throw MalformedSandboxReply(operation, statusCode),
-        };
         return !string.IsNullOrWhiteSpace(sessionId) ? sessionId : throw NoSessionId(operation, statusCode);
     }
 

@@ -852,39 +852,51 @@ public sealed class SandboxClientSourcePreparationPollTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task BothPreparationEntryPoints_CallerCancelsWhileTheReadyReplyIsConverted_PropagatesCancellation(
+    public async Task BothPreparationEntryPoints_CallerCancelsWithItsLinkHeldBackOnceTheReadyBodyIsRead_PropagatesCancellation(
         bool resume
     )
     {
-        // The ready body has been read in full and every token check on the way passed; the caller gives up while
-        // the reply is converted (here: when the SDK next reads the clock). Cancellation still wins, so a caller that
-        // stopped waiting never gets a result back.
-        var clock = new ScriptedClock();
-        var (client, handler) = TestSupport.CreateBorrowedClient(clock: clock);
+        // The ready body has been read in full; the caller cancels, and a callback the caller registered on its own
+        // token after the SDK linked it runs first and holds the link back until the call is over. Every linked token
+        // still reads as live, so only the caller's own token shows that the caller stopped waiting.
+        var (client, handler) = TestSupport.CreateBorrowedClient(clock: new ScriptedClock());
         using var cts = new CancellationTokenSource();
-        var bodyRead = false;
-        clock.OnUtcNow = () =>
-        {
-            if (Volatile.Read(ref bodyRead))
-            {
-                cts.Cancel();
-            }
-        };
+        using var callbackEntered = new ManualResetEventSlim();
+        using var callOver = new ManualResetEventSlim();
+        Task? cancelling = null;
         handler.OnJson(HttpMethod.Post, Path, Preparing, HttpStatusCode.Accepted);
         handler.On(
             request => request.Method == HttpMethod.Get,
-            _ => ReadyThen(() => Volatile.Write(ref bodyRead, true))
+            get =>
+                ReadyThen(() =>
+                {
+                    _ = cts.Token.Register(() =>
+                    {
+                        callbackEntered.Set();
+                        callOver.Wait(Watchdog.Limit);
+                    });
+                    cancelling = Task.Run(cts.Cancel);
+                    callbackEntered.Wait(Watchdog.Limit).Should().BeTrue("the caller's callback holds the link back");
+                })
         );
 
-        var thrown = await Record
-            .ExceptionAsync(() =>
-                resume
-                    ? client.ResumeSourcePreparationAsync(OperationId, ct: cts.Token)
-                    : client.PrepareSourcesAsync(new SandboxSourcePreparationRequest(["team"]), cts.Token)
-            )
-            .WaitAsync(Watchdog.Limit);
+        Exception? thrown;
+        try
+        {
+            thrown = await Record
+                .ExceptionAsync(() =>
+                    resume
+                        ? client.ResumeSourcePreparationAsync(OperationId, ct: cts.Token)
+                        : client.PrepareSourcesAsync(new SandboxSourcePreparationRequest(["team"]), cts.Token)
+                )
+                .WaitAsync(Watchdog.Limit);
+        }
+        finally
+        {
+            callOver.Set();
+        }
 
-        cts.IsCancellationRequested.Should().BeTrue("the caller cancelled after the ready body was read");
+        await cancelling!.WaitAsync(Watchdog.Limit);
         thrown.Should().BeAssignableTo<OperationCanceledException>("caller cancellation is never a SandboxException");
         handler
             .Requests.Select(request => request.Method)
@@ -895,17 +907,75 @@ public sealed class SandboxClientSourcePreparationPollTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task BothPreparationEntryPoints_MaxWaitPassesWhileTheReadyReplyIsRead_IsTransportTimeoutWithOperationId(
+    public async Task BothPreparationEntryPoints_CallerCancelsWhileTheReadyResponseIsDisposed_PropagatesCancellation(
         bool resume
     )
     {
-        // The wall clock passes MaxWait while the ready body is read, before the budget's timer has fired: the reply
-        // is not returned, and the timeout keeps the saved id so the caller can resume.
+        // A borrowed handler's response cancels the caller as the SDK disposes it, once the reply was converted.
+        var (client, handler) = TestSupport.CreateBorrowedClient(clock: new ScriptedClock());
+        using var cts = new CancellationTokenSource();
+        handler.OnJson(HttpMethod.Post, Path, Preparing, HttpStatusCode.Accepted);
+        handler.On(request => request.Method == HttpMethod.Get, _ => new DisposeHookResponse(Ready, cts.Cancel));
+
+        var thrown = await Record
+            .ExceptionAsync(() =>
+                resume
+                    ? client.ResumeSourcePreparationAsync(OperationId, ct: cts.Token)
+                    : client.PrepareSourcesAsync(new SandboxSourcePreparationRequest(["team"]), cts.Token)
+            )
+            .WaitAsync(Watchdog.Limit);
+
+        cts.IsCancellationRequested.Should().BeTrue("the response's disposal cancelled the caller");
+        thrown.Should().BeAssignableTo<OperationCanceledException>("caller cancellation is never a SandboxException");
+        handler
+            .Requests.Select(request => request.Method)
+            .Should()
+            .Equal(resume ? [HttpMethod.Get] : [HttpMethod.Post, HttpMethod.Get]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BothPreparationEntryPoints_WallClockStepsPastMaxWaitWhileTheReadyReplyIsRead_ReturnsReady(
+        bool resume
+    )
+    {
+        // The wall clock steps forward past MaxWait (an NTP or manual adjustment) while no time has elapsed: the
+        // valid reply is returned, not discarded as a timeout.
         var clock = new ScriptedClock();
         var (client, handler) = TestSupport.CreateBorrowedClient(transportTimeout: S_transportTimeout, clock: clock);
         var maxWait = TimeSpan.FromMinutes(1);
         handler.OnJson(HttpMethod.Post, Path, Preparing, HttpStatusCode.Accepted);
-        handler.On(request => request.Method == HttpMethod.Get, _ => ReadyThen(() => clock.Offset = maxWait));
+        handler.On(request => request.Method == HttpMethod.Get, _ => ReadyThen(() => clock.Offset = maxWait * 2));
+        using var outstanding = new CancellationTokenSource();
+
+        var prepared = await (
+            resume
+                ? client.ResumeSourcePreparationAsync(OperationId, maxWait, outstanding.Token)
+                : client.PrepareSourcesAsync(
+                    new SandboxSourcePreparationRequest(["team"]) { MaxWait = maxWait },
+                    outstanding.Token
+                )
+        ).WithinAsync("the preparation returning across a wall-clock step", outstanding);
+
+        prepared.Status.Should().Be(SandboxSourcePreparationStatus.Ready);
+        prepared.OperationId.Should().Be(OperationId);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BothPreparationEntryPoints_MaxWaitElapsesWhileTheReadyReplyIsRead_IsTransportTimeoutWithOperationId(
+        bool resume
+    )
+    {
+        // MaxWait elapses while the ready body is read, before the budget's timer has fired: the reply is not
+        // returned, and the timeout keeps the saved id so the caller can resume.
+        var clock = new ScriptedClock();
+        var (client, handler) = TestSupport.CreateBorrowedClient(transportTimeout: S_transportTimeout, clock: clock);
+        var maxWait = TimeSpan.FromMinutes(1);
+        handler.OnJson(HttpMethod.Post, Path, Preparing, HttpStatusCode.Accepted);
+        handler.On(request => request.Method == HttpMethod.Get, _ => ReadyThen(() => clock.Elapsed = maxWait));
         using var outstanding = new CancellationTokenSource();
 
         var thrown = await CatchAsync(() =>
@@ -1055,6 +1125,29 @@ public sealed class SandboxClientSourcePreparationPollTests
                 new ScriptedBodyStream(Encoding.UTF8.GetBytes(Ready), chunkSize: 4096) { OnEnd = atEnd }
             ),
         };
+
+    /// <summary>A 200 carrying a JSON body that runs a hook once, as the response is disposed.</summary>
+    private sealed class DisposeHookResponse : HttpResponseMessage
+    {
+        private Action? _onDispose;
+
+        public DisposeHookResponse(string json, Action onDispose)
+            : base(HttpStatusCode.OK)
+        {
+            Content = new StringContent(json, Encoding.UTF8, "application/json");
+            _onDispose = onDispose;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                Interlocked.Exchange(ref _onDispose, null)?.Invoke();
+            }
+
+            base.Dispose(disposing);
+        }
+    }
 
     /// <summary>A 200 whose body breaks after its first bytes, as a reset connection does mid-download.</summary>
     private static HttpResponseMessage BrokenOkBody() =>

@@ -19,13 +19,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PrepareMarketplacePluginSelectionAsync` / `PrepareMarketplaceArchiveSelectionAsync` takes the kind of its
   `error_code` (for example `preparation_expired` is `Conflict`, `marketplace_access_denied` is `Authorization`);
   a `403 marketplace_access_denied` carries `ErrorCode`. Other `403`s stay code-less, and so does one whose
-  `error_code` cannot be decoded, or whose `error_code` lookup meets an undecodable member name (the lookup reads
-  members from the last one back, so only a name after `error_code` counts). Those two
+  `error_code` cannot be decoded. An undecodable member name can leave a `403` code-less too: the `error_code`
+  lookup reads members from the last one back, so a name after `error_code` can drop the code (when the lookup
+  has to decode it) and one before it never does. Those two
   selection calls also follow a restored operation id, and their errors carry
   `OperationId` once the gateway named one, including a terminal reply they reject. Every capped SDK body read takes at
   most one byte past its cap from the stream. A control-plane (REST) call whose connection breaks, before the headers
-  or while a success body streams, throws `SandboxException` `TransportTimeout`. Its message
-  names the route that failed, not the configured gateway address. The transport's
+  or while a success body streams, throws `SandboxException` `TransportTimeout`. A break while the body streams
+  (or a raw `IOException` from the transport) names the route that failed, not the configured gateway address; a
+  failure the transport reports as `HttpRequestException` (the usual one before the headers) still names the
+  gateway address. The transport's
   `IOException` is retained in the exception chain: it is the inner exception, and source preparation recovery may
   add another `SandboxException` layer (the one carrying `OperationId`) above it. A source preparation's error keeps
   its `OperationId`, including an accepted (`202`) first reply that is otherwise malformed (an unknown, missing or
@@ -39,9 +42,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   those fields is looked up (on create, the sandbox is deleted first, even when the caller cancels meanwhile). An
   escaped lone surrogate in a create reply's `sourceVersion` is `Protocol` too, and that sandbox is deleted.
   `MaxWait` and the resume `maxWait` must be positive and at most `uint.MaxValue - 1` milliseconds (about 49.7 days),
-  else `ArgumentOutOfRangeException` naming `request` or `maxWait`. A `ready` or `unversioned` reply read after the
-  caller cancels, or once `MaxWait` has passed, is not returned: cancellation propagates, and a passed `MaxWait` is
-  `TransportTimeout` with the `OperationId`. A
+  else `ArgumentOutOfRangeException` naming `request` or `maxWait`. A `ready` or `unversioned` reply is not returned when the
+  caller's own token is cancelled by the time its response is disposed, or once `MaxWait` has elapsed (measured on
+  the monotonic timestamp, so a wall-clock step does not count): cancellation propagates, and an elapsed `MaxWait`
+  is `TransportTimeout` with the `OperationId` once the gateway named one (a `200` first reply names none). A
   rejected create whose cleanup `DELETE` breaks keeps the session id and both causes, and so does one whose cleanup
   `DELETE` answers an error body with an alias the SDK cannot decode: such an alias is left out of
   `AvailableMarketplaces`, on any call. An unknown charset in a
@@ -51,7 +55,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   example `"sourceVersion":42`, `"sourceMode":42` or `"volumes":42`), an undecodable top-level member name
   in the reply, or that parses but fails a content check (a null inventory item, an incomplete image report, an invalid
   skills policy, webhook, partition or plugin resolution), is `Protocol`, and its sandbox is deleted first. The
-  `session_id` is read on its own, and an undecodable member name is never it. The
+  `session_id` is read on its own, and an undecodable member name is never it. Every `session_id` member must be
+  readable: a malformed earlier one is `Protocol` and deletes nothing, even beside a later readable one. The
   optional `mcp` acknowledgment is deliberately tolerated: an unreadable block yields `Mcp == null` without deleting
   the session. A reply whose `session_id` is missing or unreadable deletes nothing.
 - **LmStreaming: committed conversation deletes finish after cancellation.** Once the sandbox registry

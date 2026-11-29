@@ -146,9 +146,10 @@ public sealed partial class SandboxClient
     /// <paramref name="maxWait"/> bounds the whole call; each HTTP call is also bounded by the transport timeout. Once an
     /// operation id is known, every <see cref="SandboxException"/> leaving here carries it, including transport timeouts,
     /// network failures, malformed bodies and error statuses. Caller cancellation propagates as
-    /// <see cref="OperationCanceledException"/>. Both win over a terminal reply that arrives with them: one read after
-    /// the caller cancels, or once <paramref name="maxWait"/> has passed on <see cref="TransportClock"/>, is not
-    /// returned.
+    /// <see cref="OperationCanceledException"/>. Both win over a terminal reply that arrives with them: the decision is
+    /// made once the reply's response and document are disposed, and a reply is not returned when the caller's own
+    /// token is cancelled by then, or once <paramref name="maxWait"/> has elapsed on <see cref="TransportClock"/>'s
+    /// monotonic timestamp (never its adjustable wall clock).
     /// </remarks>
     private async Task<T> RunSourcePreparationAsync<T>(
         object? submission,
@@ -161,11 +162,12 @@ public sealed partial class SandboxClient
     )
     {
         ct.ThrowIfCancellationRequested();
-        var expiresAt = TransportClock.GetUtcNow() + maxWait;
+        var started = TransportClock.GetTimestamp();
         using var budget = new CancellationTokenSource(maxWait, TransportClock);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct, budget.Token);
         var operationId = resumeOperationId;
         var delay = S_sourcePreparationFirstPoll;
+        T prepared;
         try
         {
             while (true)
@@ -232,18 +234,8 @@ public sealed partial class SandboxClient
 
                     if (response.StatusCode == HttpStatusCode.OK && replyStatus is "ready" or "unversioned")
                     {
-                        var prepared = complete(new PreparationReply(reply, replyStatus, status, operationId));
-
-                        // A terminal reply that lands as the caller gives up, or once maxWait has passed (its timer may
-                        // not have fired yet), is not returned: cancellation propagates, and the wait times out with
-                        // the operation id, which ResumeSourcePreparationAsync reads again.
-                        if (!ct.IsCancellationRequested && TransportClock.GetUtcNow() >= expiresAt)
-                        {
-                            await budget.CancelAsync().ConfigureAwait(false);
-                        }
-
-                        deadline.Token.ThrowIfCancellationRequested();
-                        return prepared;
+                        prepared = complete(new PreparationReply(reply, replyStatus, status, operationId));
+                        break;
                     }
 
                     if (
@@ -267,6 +259,20 @@ public sealed partial class SandboxClient
                 await Task.Delay(delay, TransportClock, deadline.Token).ConfigureAwait(false);
                 delay = TimeSpan.FromTicks(Math.Min(delay.Ticks * 2, maxPoll.Ticks));
             }
+
+            // A terminal reply that lands as the caller gives up, or once maxWait has elapsed (its timer may not have
+            // fired yet), is not returned. This runs after the response and document are disposed, so a cancel during
+            // their disposal counts too. It reads the caller's own token, not the linked one, which a callback
+            // registered on the caller's token later than the link can hold back. Elapsed time comes from the
+            // monotonic timestamp, so a wall-clock step neither discards a valid reply nor keeps a late one.
+            ct.ThrowIfCancellationRequested();
+            if (TransportClock.GetElapsedTime(started) >= maxWait)
+            {
+                await budget.CancelAsync().ConfigureAwait(false);
+            }
+
+            budget.Token.ThrowIfCancellationRequested();
+            return prepared;
         }
         catch (OperationCanceledException ex) when (!ct.IsCancellationRequested && budget.IsCancellationRequested)
         {

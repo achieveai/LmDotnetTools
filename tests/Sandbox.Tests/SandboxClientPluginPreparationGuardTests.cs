@@ -638,6 +638,10 @@ public sealed class SandboxClientPluginPreparationGuardTests
     [Theory]
     [InlineData("""{"session_id":42,"container_id":"c"}""", "malformed response")]
     [InlineData("""{"session_id":["sess-1"],"sourceVersion":42}""", "malformed response")]
+    // A malformed earlier session_id is not overridden by a later readable one, which therefore names nothing to delete.
+    [InlineData("""{"session_id":42,"session_id":"sess-1","container_id":"c"}""", "malformed response")]
+    [InlineData("""{"session_id":"\uD800","session_id":"sess-1","container_id":"c"}""", "malformed response")]
+    [InlineData("""{"session_id":"sess-1","session_id":null,"container_id":"c"}""", "no session id")]
     [InlineData("""{"container_id":"c","sourceVersion":42}""", "no session id")]
     [InlineData("""{"session_id":" ","sourceVersion":42}""", "no session id")]
     [InlineData("null", "no session id")]
