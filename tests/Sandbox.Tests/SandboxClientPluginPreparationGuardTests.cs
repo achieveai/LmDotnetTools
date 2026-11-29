@@ -663,16 +663,23 @@ public sealed class SandboxClientPluginPreparationGuardTests
     }
 
     [Theory]
-    [InlineData("x-bogus", false)]
-    [InlineData("utf-7", false)]
-    [InlineData("x-bogus", true)]
-    [InlineData("utf-7", true)]
-    public async Task CreateAndGet_ReplyInAnUnreadableCharset_IsProtocolWithoutDeleting(string charset, bool get)
+    [InlineData("x-bogus", "create", typeof(InvalidOperationException))]
+    [InlineData("utf-7", "create", typeof(NotSupportedException))]
+    [InlineData("x-bogus", "get", typeof(InvalidOperationException))]
+    [InlineData("utf-7", "get", typeof(NotSupportedException))]
+    // The GET that resolves the workspace mount id reads its reply the same way.
+    [InlineData("x-bogus", "mount", typeof(InvalidOperationException))]
+    [InlineData("utf-7", "mount", typeof(NotSupportedException))]
+    public async Task CreateAndGet_ReplyInAnUnreadableCharset_IsProtocolWithoutDeleting(
+        string charset,
+        string call,
+        Type decoderCause
+    )
     {
-        // x-bogus is unknown to the runtime; UTF-7 is known but disabled since .NET 5. A reply that cannot be read
-        // names no session id, so a create deletes nothing.
+        // x-bogus is unknown to the runtime; UTF-7 is known but disabled since .NET 5. The reply names a session id,
+        // but the SDK cannot read it, so a create has no id to delete. The decoder's exception is kept as the cause.
         var (client, handler) = TestSupport.CreateBorrowedClient();
-        var path = get ? "/api/v1/sandboxes/sess-1" : "/api/v1/sandboxes";
+        var path = call == "create" ? "/api/v1/sandboxes" : "/api/v1/sandboxes/sess-1";
         handler.On(
             request => request.RequestUri!.AbsolutePath == path,
             _ =>
@@ -687,14 +694,19 @@ public sealed class SandboxClientPluginPreparationGuardTests
             }
         );
 
-        var thrown = get
-            ? (await ((Func<Task>)(() => client.GetAsync("sess-1"))).Should().ThrowAsync<SandboxException>()).Which
-            : await CreateAndCatchAsync(client);
+        Func<Task> act = call switch
+        {
+            "create" => () => client.CreateAsync(new SandboxCreateRequest("ws", ["team"])),
+            "get" => () => client.GetAsync("sess-1"),
+            _ => () => client.ResolveWorkspaceMountIdAsync("sess-1", CancellationToken.None),
+        };
+        var thrown = (await act.Should().ThrowAsync<SandboxException>()).Which;
 
         thrown.Kind.Should().Be(SandboxErrorKind.Protocol);
         thrown.StatusCode.Should().Be(200);
         thrown.Message.Should().Contain("malformed response");
-        handler.Requests.Should().ContainSingle("an unreadable reply names nothing to delete");
+        thrown.InnerException.Should().BeOfType(decoderCause);
+        handler.Requests.Should().ContainSingle("an unreadable reply names nothing the SDK can delete");
     }
 
     [Fact]

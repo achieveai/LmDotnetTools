@@ -698,9 +698,10 @@ var info = await client.CreateAsync(
   the reply is `Protocol`, with `OperationId` null and no GET, unless it is `failed` with an `error_code`, which then
   sets its kind. Two `operationId` members whose text differs leave no handle either, and are `Protocol` before the
   status or `error_code` is read, so a `failed` status does not set the kind there. Repeated members with the same
-  text read as that id. A member name the SDK cannot decode is never read as `operationId`; where a field lookup has
-  to decode one, the reply is malformed (`Protocol`). A lookup reads members from the last one back and stops at the
-  field it wants, so only an undecodable name after that field can make the reply `Protocol`.
+  text read as that id. A member name the SDK cannot decode is never read as `operationId`; where a field lookup in a
+  success reply has to decode one, the reply is malformed (`Protocol`); an error body keeps its status's kind (a `403`
+  stays a code-less `Authorization`). A lookup reads members from the last one back and stops at the field it wants,
+  so only an undecodable name after that field can make a success reply `Protocol`.
 - The result: `Status` (`Ready` or `Unversioned`), `OperationId`, `SourceVersion`, `ErrorCode`, `Sources`
   (`Kind`, `Marketplace`, `Plugin`, `Url`, `RepoKey`, `Subdir`, `Sha`) and `RawSourceReceipt`. `Unversioned`
   (a mutable operator marketplace, or a gateway without a marketplace store) has no version: `ErrorCode` is

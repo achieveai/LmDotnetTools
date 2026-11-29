@@ -44,9 +44,10 @@ public sealed partial class SandboxClient
             throw await MapErrorResponseAsync(response, "sandbox creation", ct).ConfigureAwait(false);
         }
 
-        // Only session_id must parse before the cleanup scope: without it there is nothing to delete. Every other field,
-        // and every content check (source and archive echoes, inventory, image report, skills, ...), is read inside it,
-        // so a create whose reply is rejected is deleted, not leaked.
+        // The reply is read as JSON first: one in an unknown charset, or that is not JSON, fails here, before any id is
+        // read, so there is no id to delete. Then only session_id must be readable before the cleanup scope. Every other
+        // field, and every content check (source and archive echoes, inventory, image report, skills, ...), is read
+        // inside it, so a create whose reply is rejected is deleted, not leaked.
         var statusCode = (int)response.StatusCode;
         var reply = await ReadSandboxReplyJsonAsync(response, "sandbox creation", ct).ConfigureAwait(false);
         var sessionId = ReadSandboxSessionId(reply, "sandbox creation", statusCode);
@@ -785,12 +786,16 @@ public sealed partial class SandboxClient
                 .Content.ReadFromJsonAsync<JsonElement>(SandboxJson.RestOptions, ct)
                 .ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is JsonException or InvalidOperationException or NotSupportedException)
+        catch (JsonException)
+        {
+            throw MalformedSandboxReply(operation, (int)response.StatusCode);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException)
         {
             // InvalidOperationException: ReadFromJsonAsync raises it, before any parsing, when Content-Type names a
-            // charset the runtime does not know. NotSupportedException: a disabled encoding such as UTF-7. Neither
-            // reply can be read, so neither names a session id to delete.
-            throw MalformedSandboxReply(operation, (int)response.StatusCode);
+            // charset the runtime does not know. NotSupportedException: a disabled encoding such as UTF-7. The reply may
+            // well name a session id, but the SDK cannot read it, so a create has no id to delete. The cause is kept.
+            throw MalformedSandboxReply(operation, (int)response.StatusCode, ex);
         }
     }
 
@@ -845,8 +850,13 @@ public sealed partial class SandboxClient
         }
     }
 
-    private static SandboxException MalformedSandboxReply(string operation, int statusCode) =>
-        new(SandboxErrorKind.Protocol, $"Sandbox gateway returned a malformed response for {operation}.", statusCode);
+    private static SandboxException MalformedSandboxReply(string operation, int statusCode, Exception? inner = null) =>
+        new(
+            SandboxErrorKind.Protocol,
+            $"Sandbox gateway returned a malformed response for {operation}.",
+            statusCode,
+            inner
+        );
 
     private static SandboxException NoSessionId(string operation, int statusCode) =>
         new(
