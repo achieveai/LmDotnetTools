@@ -51,7 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `AvailableMarketplaces`, on any call. An unknown charset in a
   successful app-marketplace JSON response yields a `SandboxException` of kind `Protocol`, and a disabled encoding
   such as UTF-7 does too; successful preparation, resume, create and GET responses do the same, including the GET that resolves the
-  workspace mount, and keep the decoder's exception as the inner exception. A create reply in such a charset may name a
+  workspace mount, and keep the decoder's exception in the inner chain: as the direct inner exception, except on resume
+  and on a poll once an operation id is known, where it is wrapped once more with that id. A create reply in such a charset may name a
   session id, but the SDK cannot read it, so nothing is deleted. A create reply that names its
   `session_id` but has another response field the SDK validates and rejects as malformed, even an optional one (for
   example `"sourceVersion":42`, `"sourceMode":42` or `"volumes":42`), an undecodable top-level member name

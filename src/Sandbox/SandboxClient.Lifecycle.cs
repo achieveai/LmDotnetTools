@@ -45,9 +45,9 @@ public sealed partial class SandboxClient
         }
 
         // The reply is read as JSON first: one in an unknown charset, or that is not JSON, fails here, before any id is
-        // read, so there is no id to delete. Then only session_id must be readable before the cleanup scope. Every other
-        // field, and every content check (source and archive echoes, inventory, image report, skills, ...), is read
-        // inside it, so a create whose reply is rejected is deleted, not leaked.
+        // read, so there is no id to delete. Then only session_id must be readable before the cleanup scope. Every
+        // other field, and every content check (source and archive echoes, inventory, image report, skills, ...), is
+        // read inside it, so a create whose reply is rejected is deleted, not leaked.
         var statusCode = (int)response.StatusCode;
         var reply = await ReadSandboxReplyJsonAsync(response, "sandbox creation", ct).ConfigureAwait(false);
         var sessionId = ReadSandboxSessionId(reply, "sandbox creation", statusCode);
@@ -793,8 +793,9 @@ public sealed partial class SandboxClient
         catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException)
         {
             // InvalidOperationException: ReadFromJsonAsync raises it, before any parsing, when Content-Type names a
-            // charset the runtime does not know. NotSupportedException: a disabled encoding such as UTF-7. The reply may
-            // well name a session id, but the SDK cannot read it, so a create has no id to delete. The cause is kept.
+            // charset the runtime does not know. NotSupportedException: a disabled encoding such as UTF-7. The reply
+            // may well name a session id, but the SDK cannot read it, so a create has no id to delete. The cause is
+            // kept.
             throw MalformedSandboxReply(operation, (int)response.StatusCode, ex);
         }
     }
