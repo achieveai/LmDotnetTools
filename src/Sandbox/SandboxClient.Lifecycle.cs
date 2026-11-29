@@ -44,9 +44,10 @@ public sealed partial class SandboxClient
             throw await MapErrorResponseAsync(response, "sandbox creation", ct).ConfigureAwait(false);
         }
 
-        // Only session_id must parse before the cleanup scope: without it there is nothing to delete. Every other field,
-        // and every content check (source and archive echoes, inventory, image report, skills, ...), is read inside it,
-        // so a create whose reply is rejected is deleted, not leaked.
+        // The reply is read as JSON first: one in an unknown charset, or that is not JSON, fails here, before any id is
+        // read, so there is no id to delete. Then only session_id must be readable before the cleanup scope. Every
+        // other field, and every content check (source and archive echoes, inventory, image report, skills, ...), is
+        // read inside it, so a create whose reply is rejected is deleted, not leaked.
         var statusCode = (int)response.StatusCode;
         var reply = await ReadSandboxReplyJsonAsync(response, "sandbox creation", ct).ConfigureAwait(false);
         var sessionId = ReadSandboxSessionId(reply, "sandbox creation", statusCode);
@@ -457,7 +458,12 @@ public sealed partial class SandboxClient
             dto.SourceMode switch
             {
                 null or { ValueKind: JsonValueKind.Null } => null,
-                { ValueKind: JsonValueKind.String } mode => mode.GetString(),
+                { ValueKind: JsonValueKind.String } mode => TryDecodeString(mode)
+                    ?? throw new SandboxException(
+                        SandboxErrorKind.Protocol,
+                        $"Sandbox gateway returned an undecodable 'sourceMode' for {operation}.",
+                        statusCode
+                    ),
                 _ => throw new SandboxException(
                     SandboxErrorKind.Protocol,
                     $"Sandbox gateway returned a non-string 'sourceMode' for {operation}.",
@@ -784,24 +790,50 @@ public sealed partial class SandboxClient
         {
             throw MalformedSandboxReply(operation, (int)response.StatusCode);
         }
+        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException)
+        {
+            // InvalidOperationException: ReadFromJsonAsync raises it, before any parsing, when Content-Type names a
+            // charset the runtime does not know. NotSupportedException: a disabled encoding such as UTF-7. The reply
+            // may well name a session id that the SDK cannot read, so a create has no id to delete. The cause is kept.
+            throw MalformedSandboxReply(operation, (int)response.StatusCode, ex);
+        }
     }
 
-    /// <summary>Only the reply's <c>session_id</c>, typed alone so no other field can hide it.</summary>
+    /// <summary>
+    /// Only the reply's <c>session_id</c>, read alone so no other field can hide it: not even a member name that cannot
+    /// be decoded (an escaped lone surrogate), which is never <c>session_id</c>. Each <c>session_id</c> member is checked
+    /// as it is read: a non-string or undecodable one makes the reply malformed, so a later readable member never names
+    /// the sandbox to delete. When every member is readable, a repeat reads as the last one. A null, blank or absent id
+    /// is none.
+    /// </summary>
     private static string ReadSandboxSessionId(JsonElement reply, string operation, int statusCode)
     {
-        SandboxSessionIdDto? id;
-        try
+        if (reply.ValueKind == JsonValueKind.Null)
         {
-            id = reply.Deserialize<SandboxSessionIdDto>(SandboxJson.RestOptions);
+            throw NoSessionId(operation, statusCode);
         }
-        catch (JsonException)
+
+        if (reply.ValueKind != JsonValueKind.Object)
         {
             throw MalformedSandboxReply(operation, statusCode);
         }
 
-        return id?.SessionId is { } sessionId && !string.IsNullOrWhiteSpace(sessionId)
-            ? sessionId
-            : throw NoSessionId(operation, statusCode);
+        string? sessionId = null;
+        foreach (var member in reply.EnumerateObject())
+        {
+            if (NameEquals(member, "session_id"))
+            {
+                sessionId = member.Value switch
+                {
+                    { ValueKind: JsonValueKind.Null } => null,
+                    { ValueKind: JsonValueKind.String } value => TryDecodeString(value)
+                        ?? throw MalformedSandboxReply(operation, statusCode),
+                    _ => throw MalformedSandboxReply(operation, statusCode),
+                };
+            }
+        }
+
+        return !string.IsNullOrWhiteSpace(sessionId) ? sessionId : throw NoSessionId(operation, statusCode);
     }
 
     private static CreateSandboxResponseDto? ToSandboxReply(JsonElement reply, string operation, int statusCode)
@@ -810,14 +842,21 @@ public sealed partial class SandboxClient
         {
             return reply.Deserialize<CreateSandboxResponseDto>(SandboxJson.RestOptions);
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
         {
+            // InvalidOperationException: a member name System.Text.Json cannot decode (an escaped lone surrogate) while
+            // it matches names to fields. On create the caller then deletes the sandbox the readable session_id names.
             throw MalformedSandboxReply(operation, statusCode);
         }
     }
 
-    private static SandboxException MalformedSandboxReply(string operation, int statusCode) =>
-        new(SandboxErrorKind.Protocol, $"Sandbox gateway returned a malformed response for {operation}.", statusCode);
+    private static SandboxException MalformedSandboxReply(string operation, int statusCode, Exception? inner = null) =>
+        new(
+            SandboxErrorKind.Protocol,
+            $"Sandbox gateway returned a malformed response for {operation}.",
+            statusCode,
+            inner
+        );
 
     private static SandboxException NoSessionId(string operation, int statusCode) =>
         new(

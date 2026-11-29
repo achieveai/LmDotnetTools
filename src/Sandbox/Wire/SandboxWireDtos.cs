@@ -142,9 +142,6 @@ internal sealed record DiscoveryWebhookDto(
     [property: JsonPropertyName("auth_header")] string Auth
 );
 
-/// <summary>Only the <c>session_id</c> of a create reply, read before anything else in it can fail.</summary>
-internal sealed record SandboxSessionIdDto([property: JsonPropertyName("session_id")] string? SessionId);
-
 internal sealed record CreateSandboxResponseDto(
     [property: JsonPropertyName("session_id")] string SessionId,
     [property: JsonPropertyName("container_id")] string? ContainerId,

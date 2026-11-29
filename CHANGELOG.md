@@ -11,33 +11,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   SandboxAppMarketplaceRegistration)` sends an opaque `connectionId`; the old `(alias, url, gitRef, ct)` overload is
   unchanged. `PrepareSourcesAsync` captures a selection's exact commits, `ResumeSourcePreparationAsync` resumes a saved
   operation id with a GET (no new POST), and `SandboxCreateRequest.ExpectedSourceVersion` / `RequireFresh` guard a
-  create. Needs gateway 0.1.23 or later (PR #375). `SandboxAppMarketplace`, `SandboxAppMarketplaceRegistration` and
-  `SandboxSourceReceiptEntry` now print their repository URL (and connection id, and `LastError`) as `[REDACTED]` in
-  `ToString()`; the properties are unchanged. **Error kinds that change for existing callers:**
-  `410 source_snapshot_expired` (a create guarded by an archive preparation) is `Conflict`, was `WorkspacePurged`;
-  `429 preparation_capacity` is `Unavailable`, was `Protocol`; a `failed` status from
-  `PrepareMarketplacePluginSelectionAsync` / `PrepareMarketplaceArchiveSelectionAsync` now takes the kind of its
-  `error_code` (for example `preparation_expired` is `Conflict`, `marketplace_access_denied` is `Authorization`), was
-  always `Protocol`; a `403 marketplace_access_denied` carries `ErrorCode` (other `403`s stay code-less). Those two
-  selection calls also follow a restored operation id instead of failing with `Protocol`, and their errors carry
-  `OperationId` once the gateway named one, including a terminal reply they reject. Any SDK body read now takes at
+  create. Needs gateway 0.1.23 or later (PR #375). `ToString()` prints as `[REDACTED]` the repository URL and
+  `LastError` of a `SandboxAppMarketplace`, the URL and connection id of a `SandboxAppMarketplaceRegistration`, and the
+  URL of a `SandboxSourceReceiptEntry`; the properties are unchanged. **Error kinds:**
+  `410 source_snapshot_expired` (a create guarded by an archive preparation) is `Conflict`;
+  `429 preparation_capacity` is `Unavailable`; a `failed` status from
+  `PrepareMarketplacePluginSelectionAsync` / `PrepareMarketplaceArchiveSelectionAsync` takes the kind of its
+  `error_code` (for example `preparation_expired` is `Conflict`, `marketplace_access_denied` is `Authorization`);
+  a `403 marketplace_access_denied` carries `ErrorCode`. Other `403`s stay code-less, and so does one whose
+  `error_code` cannot be decoded. An undecodable member name can leave a `403` code-less too: the `error_code`
+  lookup reads members from the last one back, so a name after `error_code` can drop the code (when the lookup
+  has to decode it) and one before it never does. Those two
+  selection calls also follow a restored operation id, and their errors carry
+  `OperationId` once the gateway named one, including a terminal reply they reject. Every capped SDK body read takes at
   most one byte past its cap from the stream. A control-plane (REST) call whose connection breaks, before the headers
-  or while a success body streams, now throws `SandboxException` `TransportTimeout`, was a raw `IOException`. The
+  or while a success body streams, throws `SandboxException` `TransportTimeout`. A break while the body streams
+  (or a raw `IOException` from the transport) names the route that failed, not the configured gateway address; a
+  failure the transport reports as `HttpRequestException` (the usual one before the headers) still names the
+  gateway address. The transport's
   `IOException` is retained in the exception chain: it is the inner exception, and source preparation recovery may
   add another `SandboxException` layer (the one carrying `OperationId`) above it. A source preparation's error keeps
   its `OperationId`, including an accepted (`202`) first reply that is otherwise malformed (an unknown, missing or
   undecodable `status`) but names one valid `operationId`. That first reply has no handle when its id is missing,
-  null, empty, undecodable or invalid, or when two `operationId` members differ (`Protocol`, `OperationId` null, no
-  GET); repeated members with the same text read as that id. An undecodable string (an escaped lone surrogate) in
-  a preparation reply field, or in the source receipt or resolved revisions of a create or GET echo, is now
-  `Protocol`, was a raw `InvalidOperationException` (on create, the sandbox is deleted first). A
-  rejected create whose cleanup `DELETE` breaks keeps the session id and both causes. An unknown charset in a
-  successful preparation, resume, or app-marketplace JSON response now yields a `SandboxException` of kind
-  `Protocol` instead of a raw `InvalidOperationException`; a disabled encoding such as UTF-7 does too, instead of a
-  raw `NotSupportedException`. A create reply that names its `session_id` but has another response field the SDK
-  validates and rejects as malformed, even an optional one (for example `"sourceVersion":42`, `"sourceMode":42` or
-  `"volumes":42`), or that parses but fails a content check (a null inventory item, an incomplete image report, an invalid skills policy, webhook, partition or
-  plugin resolution), is still `Protocol`, and its sandbox is now deleted first; it used to be left running. The
+  null, empty, undecodable or invalid; it is then `Protocol`, with `OperationId` null and no GET, unless it is
+  `failed` with an `error_code`, which sets its kind. Two `operationId` members that differ leave no handle either,
+  and are `Protocol` before the status or `error_code` is read. Repeated
+  members with the same text read as that id, and a member name that cannot be decoded is never one. An undecodable
+  string (an escaped lone surrogate) in a preparation reply field, in `sourceMode`, or in the source receipt or
+  resolved revisions of a create or GET echo is `Protocol`, and so is an undecodable property name met while one of
+  those fields is looked up (on create, the sandbox is deleted first, even when the caller cancels meanwhile). An
+  escaped lone surrogate in a create reply's `sourceVersion` is `Protocol` too, and that sandbox is deleted.
+  `MaxWait` and the resume `maxWait` must be positive and at most `uint.MaxValue - 1` milliseconds (about 49.7 days),
+  else `ArgumentOutOfRangeException` naming `request` or `maxWait`. A `ready` or `unversioned` reply is not returned when the
+  caller's own token is cancelled by the time its response is disposed, or once `MaxWait` has elapsed (measured on
+  the monotonic timestamp, so a wall-clock step does not count): cancellation propagates, and an elapsed `MaxWait`
+  is `TransportTimeout` with the `OperationId` once the gateway named one (a `200` first reply names none). A
+  rejected create whose cleanup `DELETE` breaks keeps the session id and both causes, and so does one whose cleanup
+  `DELETE` answers an error body with an alias the SDK cannot decode: such an alias is left out of
+  `AvailableMarketplaces`, on any call. An unknown charset in a
+  successful app-marketplace JSON response yields a `SandboxException` of kind `Protocol`, and a disabled encoding
+  such as UTF-7 does too; successful preparation, resume, create and GET responses do the same, including the GET that resolves the
+  workspace mount, and keep the decoder's exception in the inner chain: as the direct inner exception, except on resume
+  and on a poll once an operation id is known, where it is wrapped once more with that id. A create reply in such a charset may name a
+  session id, but the SDK cannot read it, so nothing is deleted. A create reply that names its
+  `session_id` but has another response field the SDK validates and rejects as malformed, even an optional one (for
+  example `"sourceVersion":42`, `"sourceMode":42` or `"volumes":42`), an undecodable top-level member name
+  in the reply, or that parses but fails a content check (a null inventory item, an incomplete image report, an invalid
+  skills policy, webhook, partition or plugin resolution), is `Protocol`, and its sandbox is deleted first. The
+  `session_id` is read on its own, and an undecodable member name is never it. Every `session_id` member must be
+  readable: one malformed member is `Protocol` and deletes nothing, before or after a readable one. The
   optional `mcp` acknowledgment is deliberately tolerated: an unreadable block yields `Mcp == null` without deleting
   the session. A reply whose `session_id` is missing or unreadable deletes nothing.
 - **LmStreaming: committed conversation deletes finish after cancellation.** Once the sandbox registry
@@ -79,7 +101,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ends the walk). A repeated cursor or more than 4096 pages is `SandboxErrorKind.Protocol`. It returns every row the
   gateway could read (the gateway skips rows it cannot read); a row the gateway sends but the client cannot parse
   fails the whole call with `SandboxErrorKind.Protocol`. Paging needs a gateway with commit `0ba1746` (gateway #285),
-  which is in no tagged release yet (newest `v0.1.22`; CI pins image `0.1.21`). An older gateway sends no
+  which is not in `v0.1.22`. An older gateway sends no
   `next_cursor`, so the call makes one request, as before.
 
 - **Anthropic requests keep a screenshot's tool-result text.** When a tool result's `ContentBlocks` hold images but no

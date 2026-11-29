@@ -33,7 +33,8 @@ public sealed partial class SandboxClient
     /// <c>preparation_capacity</c> are <see cref="SandboxErrorKind.Unavailable"/>; <c>preparation_not_found</c> and
     /// <c>baseline_not_found</c> are <see cref="SandboxErrorKind.NotFound"/>; the <c>422</c> version and snapshot codes
     /// are <see cref="SandboxErrorKind.Protocol"/>. <see cref="SandboxErrorKind.TransportTimeout"/> when
-    /// <see cref="SandboxSourcePreparationRequest.MaxWait"/> elapses (with <see cref="SandboxException.OperationId"/>).
+    /// <see cref="SandboxSourcePreparationRequest.MaxWait"/> elapses (with <see cref="SandboxException.OperationId"/> once
+    /// the gateway named one).
     /// </exception>
     public async Task<SandboxSourcePreparation> PrepareSourcesAsync(
         SandboxSourcePreparationRequest request,
@@ -51,9 +52,12 @@ public sealed partial class SandboxClient
             throw new ArgumentException("A plugin selection cannot contain a null reference.", nameof(request));
         }
 
-        if (request.MaxWait <= TimeSpan.Zero)
+        if (request.MaxWait <= TimeSpan.Zero || request.MaxWait > SandboxSourcePreparationRequest.MaxWaitLimit)
         {
-            throw new ArgumentOutOfRangeException(nameof(request), "MaxWait must be positive.");
+            throw new ArgumentOutOfRangeException(
+                nameof(request),
+                "MaxWait must be positive and at most uint.MaxValue - 1 milliseconds (about 49.7 days)."
+            );
         }
 
         var body = new PrepareSourcesWireRequest(
@@ -85,7 +89,8 @@ public sealed partial class SandboxClient
     /// <param name="operationId">A saved operation id: a non-empty GUID in its <c>D</c> form.</param>
     /// <param name="maxWait">
     /// The longest to wait for a <c>preparing</c> operation; <see langword="null"/> is the
-    /// <see cref="SandboxSourcePreparationRequest.MaxWait"/> default (5 minutes).
+    /// <see cref="SandboxSourcePreparationRequest.MaxWait"/> default (5 minutes). Positive and at most
+    /// <c>uint.MaxValue - 1</c> milliseconds (about 49.7 days).
     /// </param>
     /// <param name="ct">Cancels the wait; surfaces as <see cref="OperationCanceledException"/>.</param>
     /// <remarks>
@@ -109,9 +114,12 @@ public sealed partial class SandboxClient
         }
 
         var wait = maxWait ?? SandboxSourcePreparationRequest.DefaultMaxWait;
-        if (wait <= TimeSpan.Zero)
+        if (wait <= TimeSpan.Zero || wait > SandboxSourcePreparationRequest.MaxWaitLimit)
         {
-            throw new ArgumentOutOfRangeException(nameof(maxWait), "maxWait must be positive.");
+            throw new ArgumentOutOfRangeException(
+                nameof(maxWait),
+                "maxWait must be positive and at most uint.MaxValue - 1 milliseconds (about 49.7 days)."
+            );
         }
 
         return await RunSourcePreparationAsync(
@@ -139,7 +147,10 @@ public sealed partial class SandboxClient
     /// <paramref name="maxWait"/> bounds the whole call; each HTTP call is also bounded by the transport timeout. Once an
     /// operation id is known, every <see cref="SandboxException"/> leaving here carries it, including transport timeouts,
     /// network failures, malformed bodies and error statuses. Caller cancellation propagates as
-    /// <see cref="OperationCanceledException"/>.
+    /// <see cref="OperationCanceledException"/>. Both win over a terminal reply that arrives with them: the decision is
+    /// made once the reply's response and document are disposed, and a reply is not returned when the caller's own
+    /// token is cancelled by then, or once <paramref name="maxWait"/> has elapsed on <see cref="TransportClock"/>'s
+    /// monotonic timestamp (never its adjustable wall clock).
     /// </remarks>
     private async Task<T> RunSourcePreparationAsync<T>(
         object? submission,
@@ -152,10 +163,12 @@ public sealed partial class SandboxClient
     )
     {
         ct.ThrowIfCancellationRequested();
+        var started = TransportClock.GetTimestamp();
         using var budget = new CancellationTokenSource(maxWait, TransportClock);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct, budget.Token);
         var operationId = resumeOperationId;
         var delay = S_sourcePreparationFirstPoll;
+        T prepared;
         try
         {
             while (true)
@@ -222,7 +235,8 @@ public sealed partial class SandboxClient
 
                     if (response.StatusCode == HttpStatusCode.OK && replyStatus is "ready" or "unversioned")
                     {
-                        return complete(new PreparationReply(reply, replyStatus, status, operationId));
+                        prepared = complete(new PreparationReply(reply, replyStatus, status, operationId));
+                        break;
                     }
 
                     if (
@@ -246,6 +260,20 @@ public sealed partial class SandboxClient
                 await Task.Delay(delay, TransportClock, deadline.Token).ConfigureAwait(false);
                 delay = TimeSpan.FromTicks(Math.Min(delay.Ticks * 2, maxPoll.Ticks));
             }
+
+            // A terminal reply that lands as the caller gives up, or once maxWait has elapsed (its timer may not have
+            // fired yet), is not returned. This runs after the response and document are disposed, so a cancel during
+            // their disposal counts too. It reads the caller's own token, not the linked one, which a callback
+            // registered on the caller's token later than the link can hold back. Elapsed time comes from the
+            // monotonic timestamp, so a wall-clock step neither discards a valid reply nor keeps a late one.
+            ct.ThrowIfCancellationRequested();
+            if (TransportClock.GetElapsedTime(started) >= maxWait)
+            {
+                await budget.CancelAsync().ConfigureAwait(false);
+            }
+
+            budget.Token.ThrowIfCancellationRequested();
+            return prepared;
         }
         catch (OperationCanceledException ex) when (!ct.IsCancellationRequested && budget.IsCancellationRequested)
         {
@@ -296,7 +324,7 @@ public sealed partial class SandboxClient
         string? offered = null;
         foreach (var member in reply.EnumerateObject())
         {
-            if (!member.NameEquals("operationId"))
+            if (!NameEquals(member, "operationId"))
             {
                 continue;
             }
@@ -355,7 +383,8 @@ public sealed partial class SandboxClient
         // A ready reply always carries its receipt. A gateway without a marketplace store answers unversioned with
         // only its capabilities and recipe (preparation.rs unversioned_reply), so there the receipt may be absent.
         var hasReceipt =
-            reply.TryGetProperty("sourceReceipt", out var receipt) && receipt.ValueKind != JsonValueKind.Null;
+            TryGetMember(reply, "sourceReceipt", status, SourcePreparationOperation, out var receipt)
+            && receipt.ValueKind != JsonValueKind.Null;
         if (hasReceipt ? receipt.ValueKind != JsonValueKind.Object : ready)
         {
             throw new SandboxException(
@@ -389,7 +418,7 @@ public sealed partial class SandboxClient
     {
         if (
             receipt.ValueKind != JsonValueKind.Object
-            || !receipt.TryGetProperty("sources", out var sources)
+            || !TryGetMember(receipt, "sources", status, operation, out var sources)
             || sources.ValueKind != JsonValueKind.Array
         )
         {
@@ -447,6 +476,51 @@ public sealed partial class SandboxClient
     }
 
     /// <summary>
+    /// <see cref="JsonElement.TryGetProperty(string, out JsonElement)"/> on an object, with an undecodable member name
+    /// (an escaped lone surrogate such as <c>"\uD800\uD800"</c>, which System.Text.Json may have to unescape while it
+    /// compares names, and then throws <see cref="InvalidOperationException"/>) reported as
+    /// <see cref="SandboxErrorKind.Protocol"/>.
+    /// </summary>
+    private static bool TryGetMember(
+        JsonElement element,
+        string name,
+        int status,
+        string operation,
+        out JsonElement value
+    )
+    {
+        try
+        {
+            return element.TryGetProperty(name, out value);
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new SandboxException(
+                SandboxErrorKind.Protocol,
+                $"Sandbox gateway returned an undecodable property name while {operation}.",
+                status,
+                ex
+            );
+        }
+    }
+
+    /// <summary>
+    /// <see cref="JsonProperty.NameEquals(string)"/>, with an undecodable member name (see <see cref="TryGetMember"/>)
+    /// read as no match: such a name is never <paramref name="name"/>.
+    /// </summary>
+    private static bool NameEquals(JsonProperty member, string name)
+    {
+        try
+        {
+            return member.NameEquals(name);
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
     /// A string field, or null when absent or JSON null. A non-object, a non-string or an undecodable string is a
     /// protocol error.
     /// </summary>
@@ -466,7 +540,7 @@ public sealed partial class SandboxClient
             );
         }
 
-        if (!element.TryGetProperty(name, out var value))
+        if (!TryGetMember(element, name, status, operation, out var value))
         {
             return null;
         }
