@@ -48,8 +48,10 @@ public sealed partial class SandboxClient
                 ? ParseGatewayVersion(version.GetString())
                 : null;
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or NotSupportedException)
         {
+            // InvalidOperationException / NotSupportedException: ReadAsStringAsync cannot decode the body's charset
+            // (unknown, or disabled such as UTF-7), so there is no readable version.
             return null;
         }
     }
@@ -183,7 +185,7 @@ public sealed partial class SandboxClient
                 .Content.ReadFromJsonAsync<SkillCatalogDto>(SandboxJson.RestOptions, ct)
                 .ConfigureAwait(false);
         }
-        catch (JsonException ex)
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or NotSupportedException)
         {
             throw new SandboxException(
                 SandboxErrorKind.Protocol,

@@ -447,7 +447,7 @@ public sealed partial class SandboxClient
                 .Content.ReadFromJsonAsync<OperationStatusDto>(SandboxJson.RestOptions, ct)
                 .ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is JsonException or NotSupportedException)
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or NotSupportedException)
         {
             throw new SandboxException(
                 SandboxErrorKind.Protocol,

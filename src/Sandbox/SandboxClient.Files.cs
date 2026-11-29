@@ -281,7 +281,7 @@ public sealed partial class SandboxClient
                 .Content.ReadFromJsonAsync<WriteFileResponseDto>(SandboxJson.RestOptions, ct)
                 .ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is JsonException or NotSupportedException)
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or NotSupportedException)
         {
             throw new SandboxException(
                 SandboxErrorKind.Protocol,
@@ -538,7 +538,7 @@ public sealed partial class SandboxClient
                         $"Sandbox gateway returned an empty response for {operation}."
                     );
             }
-            catch (Exception ex) when (ex is JsonException or NotSupportedException)
+            catch (Exception ex) when (ex is JsonException or InvalidOperationException or NotSupportedException)
             {
                 throw new SandboxException(
                     SandboxErrorKind.Protocol,
