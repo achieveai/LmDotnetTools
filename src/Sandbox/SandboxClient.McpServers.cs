@@ -47,8 +47,9 @@ public sealed partial class SandboxClient
                 .Content.ReadFromJsonAsync<McpServersResponseDto>(SandboxJson.RestOptions, ct)
                 .ConfigureAwait(false);
         }
-        catch (JsonException ex)
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or NotSupportedException)
         {
+            ct.ThrowIfCancellationRequested(); // A cancel as the body ends is the caller's, not a malformed reply.
             throw new SandboxException(
                 SandboxErrorKind.Protocol,
                 $"Sandbox gateway returned a malformed MCP server list for session '{sessionId}'.",

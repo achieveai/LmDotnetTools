@@ -1051,7 +1051,7 @@ public sealed class SandboxClientSourcePreparationPollTests
     {
         var (client, handler) = TestSupport.CreateBorrowedClient(clock: new ScriptedClock());
         handler.OnJson(HttpMethod.Post, Path, Preparing, HttpStatusCode.Accepted);
-        handler.On(request => request.Method == HttpMethod.Get, _ => WithCharset(Ready, "x-bogus"));
+        handler.On(request => request.Method == HttpMethod.Get, _ => TestSupport.WithCharset(Ready, "x-bogus"));
         using var outstanding = new CancellationTokenSource();
 
         var thrown = await PrepareAndCatchAsync(client, outstanding.Token)
@@ -1073,7 +1073,7 @@ public sealed class SandboxClientSourcePreparationPollTests
     {
         // x-bogus is unknown to the runtime; UTF-7 is known but disabled since .NET 5.
         var (client, handler) = TestSupport.CreateBorrowedClient(clock: new ScriptedClock());
-        handler.On(request => request.Method == HttpMethod.Get, _ => WithCharset(Ready, charset));
+        handler.On(request => request.Method == HttpMethod.Get, _ => TestSupport.WithCharset(Ready, charset));
         using var outstanding = new CancellationTokenSource();
 
         var thrown = await ResumeAndCatchAsync(client, outstanding.Token)
@@ -1086,14 +1086,6 @@ public sealed class SandboxClientSourcePreparationPollTests
         var sent = handler.Requests.Should().ContainSingle().Subject;
         sent.Method.Should().Be(HttpMethod.Get);
         sent.Uri.AbsolutePath.Should().Be($"{Path}/{OperationId}");
-    }
-
-    /// <summary>A 200 whose Content-Type names <paramref name="charset"/>.</summary>
-    private static HttpResponseMessage WithCharset(string json, string charset)
-    {
-        var content = new ByteArrayContent(Encoding.UTF8.GetBytes(json));
-        content.Headers.ContentType = MediaTypeHeaderValue.Parse($"application/json; charset={charset}");
-        return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
     }
 
     /// <summary>The inner exceptions below <paramref name="error"/>, nearest first.</summary>
