@@ -99,7 +99,8 @@
       * Missing / Empty -> fresh install. Nothing is preserved because there is nothing to preserve;
         the script WARNS that the deployed instance will have no `.env`.
       * Recognized (contains all of LmStreaming.Sample.exe, appsettings.json and
-        wwwroot/dist/index.html) -> upgrade in place, preserving your data (see below).
+        wwwroot/dist/index.html) -> upgrade in place, preserving your data (see below). History in
+        the old `conversations/` folder is preserved but not imported.
       * Unrecognized (non-empty but missing one of those markers) -> REFUSED, nothing is built and
         nothing on disk is touched. This is the guard against pointing the script at, say, your
         Documents folder.
@@ -108,6 +109,13 @@
     the build output: `.env`, `oauth-tokens/`, `conversations/`, `recordings/`, `workspaces/`,
     `logs/`, `notify-waits.db` and `conversations.db` (each with its -wal/-shm/-journal sidecars),
     `.run-state.json`.
+
+    Upgrading from a build that kept conversations in `conversations/` (the file store): this build
+    reads only `conversations.db` and never imports that folder. While the folder holds any thread,
+    the deployed instance REFUSES TO START, so old history cannot vanish unnoticed. Then either move
+    the folder aside (for example to `conversations.legacy`) to start without that history, or set
+    `LmStreaming__LegacyFileStoreAcknowledged=true` in the environment to start with the folder left
+    in place. Either way the old conversations are not shown.
 
     The swap itself is two renames on the same volume (existing -> `<dir>.backup-<utc>-<pid>`, then
     `<dir>.candidate-<utc>-<pid>` -> destination), so the destination is never partially written. If
@@ -479,10 +487,13 @@ function Invoke-GitMetadata {
 # survive a Recognized-deployment update untouched. Everything else in the staged output
 # replaces the destination's current content (deny-by-default). ".env" is the ONLY preserve
 # entry that a fresh publish never produces on its own -- it is carried over from the
-# EXISTING destination only, never from staging.
+# EXISTING destination only, never from staging. conversations.pending-questions.json is the
+# question inbox's list beside the default database: nothing can rebuild it, unlike the
+# parent-child index next to it.
 $script:DestinationPreserveList = @(
     'conversations',
     'conversations.db',
+    'conversations.pending-questions.json',
     'notify-waits.db',
     'oauth-tokens',
     'workspaces',
@@ -678,6 +689,20 @@ function Test-ProcessHoldsPath {
     $targetProcessName = [System.IO.Path]::GetFileNameWithoutExtension($resolvedTarget)
     $processes = & $ProcessEnumerationDelegate
     foreach ($process in $processes) {
+        # Name prefilter, BEFORE `.Path`. Reading `.Path` costs a process open and a module walk per
+        # process; over every process on a busy box (1,200+ here) that took 11-25 s per checkpoint, so
+        # a Recognized deploy's three checkpoints overran the test harness's 90 s budget under load.
+        # ProcessName comes from the same snapshot Get-Process already took, so it is effectively free.
+        # Skipping a differently named process loses nothing: ProcessName and the image path both come
+        # from the image the process was created from, and neither changes when that file is later
+        # renamed or replaced. So a process whose path is our executable is always named after it.
+        # Only a name we could not read falls through to the path check (test doubles carry Path alone).
+        $candidateName = $null
+        try { $candidateName = $process.ProcessName } catch { $candidateName = $null }
+        if ($candidateName -and -not $candidateName.Equals($targetProcessName, [System.StringComparison]::OrdinalIgnoreCase)) {
+            continue
+        }
+
         $candidatePath = $null
         try {
             $candidatePath = $process.Path
@@ -688,10 +713,9 @@ function Test-ProcessHoldsPath {
         }
 
         if (-not $candidatePath) {
-            # Indeterminate. Held only if this is plausibly an instance of OUR executable.
-            $candidateName = $null
-            try { $candidateName = $process.ProcessName } catch { $candidateName = $null }
-            if ($candidateName -and $candidateName.Equals($targetProcessName, [System.StringComparison]::OrdinalIgnoreCase)) {
+            # Indeterminate. Held only if this is plausibly an instance of OUR executable -- and any
+            # readable name reaching this point already matched the prefilter above.
+            if ($candidateName) {
                 return $true
             }
             continue

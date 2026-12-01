@@ -386,6 +386,7 @@ internal sealed class S2SReviewAgent
         }
 
         var threadId = await _client
+            // Unattended: nobody can answer AskUserQuestion or see NotifyClient, so the conversation gets neither.
             .ProvisionAsync(
                 _workspaceId,
                 _providerId,
@@ -393,9 +394,12 @@ internal sealed class S2SReviewAgent
                 _systemPrompt,
                 _subAgentModelId,
                 _reasoningEffort,
+                _workingDirectoryRelPath,
+                disableClientTools: true,
+                readOnlyEgress: false,
+                dedicatedSandbox: false,
                 ct,
-                _env,
-                _workingDirectoryRelPath
+                _env
             )
             .ConfigureAwait(false);
         _threadId = threadId;

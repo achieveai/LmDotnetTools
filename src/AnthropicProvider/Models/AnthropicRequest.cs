@@ -179,9 +179,16 @@ public record AnthropicRequest
             switch (message)
             {
                 case CompositeMessage compositeMsg:
-                    var (primaryMessage, secondaryMessage) = AddCompositeMessage(compositeMsg);
-                    anthropicMessages.Add(primaryMessage);
-                    if (secondaryMessage != null)
+                    var (primaryMessage, secondaryMessage) = AddCompositeMessage(compositeMsg, logger);
+
+                    // A composite of a usage row and an aggregate whose calls all lost their results leaves an
+                    // empty assistant turn, which Anthropic rejects.
+                    if (primaryMessage.Content.Count > 0)
+                    {
+                        anthropicMessages.Add(primaryMessage);
+                    }
+
+                    if (secondaryMessage is { Content.Count: > 0 })
                     {
                         anthropicMessages.Add(secondaryMessage);
                     }
@@ -193,7 +200,8 @@ public record AnthropicRequest
 
                     foreach (
                         var (toolCallContent, toolResultContent) in ToolCallAggregateMessageToAnthropicMessage(
-                            aggregateMsg
+                            aggregateMsg,
+                            logger
                         )
                     )
                     {
@@ -201,8 +209,13 @@ public record AnthropicRequest
                         userContents.Add(toolResultContent);
                     }
 
-                    anthropicMessages.Add(new AnthropicMessage { Role = "assistant", Content = assistantContents });
-                    anthropicMessages.Add(new AnthropicMessage { Role = "user", Content = userContents });
+                    // Every call left out for want of its result leaves nothing to send.
+                    if (assistantContents.Count > 0)
+                    {
+                        anthropicMessages.Add(new AnthropicMessage { Role = "assistant", Content = assistantContents });
+                        anthropicMessages.Add(new AnthropicMessage { Role = "user", Content = userContents });
+                    }
+
                     break;
                 default:
                     // Regular message handling for other message types
@@ -244,6 +257,13 @@ public record AnthropicRequest
         // This happens when server tool use, server tool result, and text content from a single assistant
         // turn arrive as separate IMessage objects.
         anthropicMessages = MergeConsecutiveSameRoleMessages(anthropicMessages);
+        if (DropUnmatchedToolResults(anthropicMessages, deduplicatedMessages, logger))
+        {
+            // A user turn that held nothing but such results is gone; join the turns around it again.
+            anthropicMessages = MergeConsecutiveSameRoleMessages([
+                .. anthropicMessages.Where(m => m.Content.Count > 0),
+            ]);
+        }
 
         // Extract the Thinking property from ExtraProperties if present
         AnthropicThinking? thinking = null;
@@ -293,16 +313,17 @@ public record AnthropicRequest
         };
 
         // Apply prompt caching if enabled
-        if (options?.PromptCaching == PromptCachingMode.Auto)
+        if (options?.PromptCaching is PromptCachingMode.Auto or PromptCachingMode.AutoOneHour)
         {
-            request = PromptCachingStrategy.Apply(request);
+            request = PromptCachingStrategy.Apply(request, options.PromptCaching == PromptCachingMode.AutoOneHour);
         }
 
         return request;
     }
 
     private static (AnthropicMessage primaryMessage, AnthropicMessage? secondaryMessage) AddCompositeMessage(
-        CompositeMessage compositeMsg
+        CompositeMessage compositeMsg,
+        ILogger? logger
     )
     {
         var role = compositeMsg.Role switch
@@ -326,7 +347,10 @@ public record AnthropicRequest
 
                 secondaryMessage ??= new AnthropicMessage { Role = "user" };
                 foreach (
-                    var (toolCallContent, toolResultContent) in ToolCallAggregateMessageToAnthropicMessage(aggregateMsg)
+                    var (toolCallContent, toolResultContent) in ToolCallAggregateMessageToAnthropicMessage(
+                        aggregateMsg,
+                        logger
+                    )
                 )
                 {
                     primaryMessage.Content.Add(toolCallContent);
@@ -343,6 +367,7 @@ public record AnthropicRequest
                 // and require a matching tool_result in the next user turn.
                 secondaryMessage ??= new AnthropicMessage { Role = "user" };
                 var serverToolResultBlocks = ToAnthropicToolResultContentBlocks(
+                    toolCallResultMsg.Result,
                     toolCallResultMsg.ContentBlocks,
                     toolCallResultMsg.IsError
                 );
@@ -405,6 +430,10 @@ public record AnthropicRequest
                     },
                 }
             );
+        }
+        else if (message is ReasoningMessage { EncryptedOrigin: not null })
+        {
+            // A Responses blob is not an Anthropic signature. Sending it would be rejected.
         }
         else if (message is ReasoningMessage reasoningMsg)
         {
@@ -496,6 +525,7 @@ public record AnthropicRequest
             if (!IsEmptyIdServerToolCall(singularToolResultMsg.ExecutionTarget, singularToolResultMsg.ToolCallId))
             {
                 var toolResultBlocks = ToAnthropicToolResultContentBlocks(
+                    singularToolResultMsg.Result,
                     singularToolResultMsg.ContentBlocks,
                     singularToolResultMsg.IsError
                 );
@@ -547,7 +577,11 @@ public record AnthropicRequest
             // Then add tool results
             foreach (var result in toolResultMsg.ToolCallResults)
             {
-                var toolResultBlocks = ToAnthropicToolResultContentBlocks(result.ContentBlocks, result.IsError);
+                var toolResultBlocks = ToAnthropicToolResultContentBlocks(
+                    result.Result,
+                    result.ContentBlocks,
+                    result.IsError
+                );
                 anthropicMessage.Content.Add(
                     new AnthropicContent
                     {
@@ -561,46 +595,133 @@ public record AnthropicRequest
         }
     }
 
+    /// <summary>
+    ///     Pairs each call of the aggregate with the result that answers it by <c>ToolCallId</c>, never by
+    ///     position. History can hold a generation's results out of call order, or without one of them, and
+    ///     pairing by position then sends one call's result under another call's id. A call with no result
+    ///     here, or a result with no call, is left out and logged: Anthropic rejects a <c>tool_use</c> without
+    ///     its <c>tool_result</c> and a <c>tool_result</c> without its <c>tool_use</c>.
+    ///     A local result with no <c>ToolCallId</c> is rejected: nothing in the history says which call it
+    ///     answers, and guessing by position is how one call's result was sent as another's. A call with no
+    ///     <c>ToolCallId</c> has no result that can answer it, so it is left out and logged like any other
+    ///     unanswered call; an OpenAI-compatible stream can produce one, and the loop stores it before it
+    ///     refuses to run it.
+    /// </summary>
+    /// <exception cref="ArgumentException">A local result of the aggregate has no <c>ToolCallId</c>.</exception>
     private static IEnumerable<(
         AnthropicContent toolCallContent,
         AnthropicContent toolResultContent
-    )> ToolCallAggregateMessageToAnthropicMessage(ToolsCallAggregateMessage aggregateMsg)
+    )> ToolCallAggregateMessageToAnthropicMessage(ToolsCallAggregateMessage aggregateMsg, ILogger? logger)
     {
-        // First create an assistant message with the tool calls
-        if (aggregateMsg.ToolsCallMessage.ToolCalls?.Any() == true)
+        var toolCalls = aggregateMsg.ToolsCallMessage.ToolCalls ?? [];
+        var toolResults = aggregateMsg.ToolsCallResult.ToolCallResults ?? [];
+        if (toolResults.Any(r => HasNoToolCallId(r.ExecutionTarget, r.ToolCallId)))
         {
-            foreach (
-                var (toolCall, toolResult) in aggregateMsg.ToolsCallMessage.ToolCalls.Zip(
-                    aggregateMsg.ToolsCallResult.ToolCallResults
-                )
-            )
-            {
-                if (IsEmptyIdServerToolCall(toolCall.ExecutionTarget, toolCall.ToolCallId))
-                {
-                    continue;
-                }
+            throw new ArgumentException(
+                $"A tool-call aggregate of generation '{aggregateMsg.GenerationId}' in thread "
+                    + $"'{aggregateMsg.ThreadId}' has a tool result with no ToolCallId, so it cannot be paired "
+                    + "with its call. Call ids: ["
+                    + string.Join(", ", toolCalls.Select(c => c.ToolCallId ?? "<null>"))
+                    + "]; result ids: ["
+                    + string.Join(", ", toolResults.Select(r => r.ToolCallId ?? "<null>"))
+                    + "].",
+                nameof(aggregateMsg)
+            );
+        }
 
-                var toolResultBlocks = ToAnthropicToolResultContentBlocks(toolResult.ContentBlocks, toolResult.IsError);
-                yield return (
-                    new AnthropicContent
-                    {
-                        Type =
-                            toolCall.ExecutionTarget == ExecutionTarget.ProviderServer ? "server_tool_use" : "tool_use",
-                        Id = toolCall.ToolCallId,
-                        Name = toolCall.FunctionName,
-                        Input = SafeDeserializeArgs(toolCall.FunctionArgs),
-                    },
-                    new AnthropicContent
-                    {
-                        Type = "tool_result",
-                        ToolUseId = toolCall.ToolCallId,
-                        Content = toolResultBlocks != null ? null : toolResult.Result,
-                        ToolResultContentBlocks = toolResultBlocks,
-                    }
+        var answered = new bool[toolResults.Count];
+
+        foreach (var toolCall in toolCalls)
+        {
+            if (IsEmptyIdServerToolCall(toolCall.ExecutionTarget, toolCall.ToolCallId))
+            {
+                continue;
+            }
+
+            // Checked before the result lookup: a blank id would otherwise match the blank id of a provider-server
+            // result and go out as a tool_use with no id.
+            if (string.IsNullOrWhiteSpace(toolCall.ToolCallId))
+            {
+                logger?.LogWarning(
+                    "Dropping tool_use {ToolCallId} ({FunctionName}) of generation {GenerationId} in thread {ThreadId}: it has no ToolCallId, so no result can answer it",
+                    toolCall.ToolCallId,
+                    toolCall.FunctionName,
+                    aggregateMsg.GenerationId,
+                    aggregateMsg.ThreadId
+                );
+                continue;
+            }
+
+            var resultIndex = -1;
+            for (var i = 0; i < toolResults.Count; i++)
+            {
+                if (
+                    !answered[i]
+                    && string.Equals(toolResults[i].ToolCallId, toolCall.ToolCallId, StringComparison.Ordinal)
+                )
+                {
+                    resultIndex = i;
+                    break;
+                }
+            }
+
+            if (resultIndex < 0)
+            {
+                logger?.LogWarning(
+                    "Dropping tool_use {ToolCallId} ({FunctionName}) of generation {GenerationId} in thread {ThreadId}: its result is not in the same tool-call aggregate",
+                    toolCall.ToolCallId,
+                    toolCall.FunctionName,
+                    aggregateMsg.GenerationId,
+                    aggregateMsg.ThreadId
+                );
+                continue;
+            }
+
+            answered[resultIndex] = true;
+            var toolResult = toolResults[resultIndex];
+            var toolResultBlocks = ToAnthropicToolResultContentBlocks(
+                toolResult.Result,
+                toolResult.ContentBlocks,
+                toolResult.IsError
+            );
+            yield return (
+                new AnthropicContent
+                {
+                    Type = toolCall.ExecutionTarget == ExecutionTarget.ProviderServer ? "server_tool_use" : "tool_use",
+                    Id = toolCall.ToolCallId,
+                    Name = toolCall.FunctionName,
+                    Input = SafeDeserializeArgs(toolCall.FunctionArgs),
+                },
+                new AnthropicContent
+                {
+                    Type = "tool_result",
+                    ToolUseId = toolResult.ToolCallId,
+                    Content = toolResultBlocks != null ? null : toolResult.Result,
+                    ToolResultContentBlocks = toolResultBlocks,
+                }
+            );
+        }
+
+        for (var i = 0; i < toolResults.Count; i++)
+        {
+            if (!answered[i] && !IsEmptyIdServerToolCall(toolResults[i].ExecutionTarget, toolResults[i].ToolCallId))
+            {
+                logger?.LogWarning(
+                    "Dropping tool_result {ToolCallId} of generation {GenerationId} in thread {ThreadId}: no unanswered tool_use for it in the same tool-call aggregate",
+                    toolResults[i].ToolCallId,
+                    aggregateMsg.ToolsCallResult.GenerationId ?? aggregateMsg.GenerationId,
+                    aggregateMsg.ThreadId
                 );
             }
         }
     }
+
+    /// <summary>
+    ///     A call or result with no id that is not the known empty-id server tool (see
+    ///     <see cref="IsEmptyIdServerToolCall" />).
+    /// </summary>
+    private static bool HasNoToolCallId(ExecutionTarget executionTarget, string? toolCallId) =>
+        string.IsNullOrWhiteSpace(toolCallId) && !IsEmptyIdServerToolCall(executionTarget, toolCallId);
 
     /// <summary>
     ///     A server-side (provider-executed) tool call with no id. These appear when an
@@ -736,6 +857,123 @@ public record AnthropicRequest
             }
 
             yield return messageList[i];
+        }
+    }
+
+    /// <summary>
+    ///     Anthropic accepts a <c>tool_result</c> only for a <c>tool_use</c> of the assistant turn right before
+    ///     it, and only once per <c>tool_use</c> (400 "each tool_use must have a single result"). History that
+    ///     split a generation can put a result in a later user turn, or answer one call twice; either fails
+    ///     every later request of the conversation. Such a block is dropped and logged; the first result
+    ///     for a call stays.
+    /// </summary>
+    /// <returns>True when a user turn was left with no content and must be removed.</returns>
+    private static bool DropUnmatchedToolResults(
+        List<AnthropicMessage> messages,
+        IEnumerable<IMessage> sources,
+        ILogger? logger
+    )
+    {
+        var emptied = false;
+        (string? ThreadId, Dictionary<string, string?> GenerationByCallId)? origin = null;
+        for (var i = 0; i < messages.Count; i++)
+        {
+            var message = messages[i];
+            if (message.Role != "user" || !message.Content.Any(b => b.Type == "tool_result"))
+            {
+                continue;
+            }
+
+            var offered = new HashSet<string?>();
+            if (i > 0 && messages[i - 1].Role == "assistant")
+            {
+                offered.UnionWith(
+                    messages[i - 1].Content.Where(b => b.Type is "tool_use" or "server_tool_use").Select(b => b.Id)
+                );
+            }
+
+            var answered = new HashSet<string?>();
+            _ = message.Content.RemoveAll(block =>
+            {
+                if (block.Type != "tool_result" || (offered.Contains(block.ToolUseId) && answered.Add(block.ToolUseId)))
+                {
+                    return false;
+                }
+
+                if (logger?.IsEnabled(LogLevel.Warning) == true)
+                {
+                    origin ??= FindResultOrigins(sources);
+                    logger.LogWarning(
+                        "Dropping tool_result {ToolUseId} of generation {GenerationId} in thread {ThreadId}: {Reason}",
+                        block.ToolUseId,
+                        block.ToolUseId is { } id ? origin.Value.GenerationByCallId.GetValueOrDefault(id) : null,
+                        origin.Value.ThreadId,
+                        offered.Contains(block.ToolUseId)
+                            ? "its tool_use already has a result"
+                            : "no tool_use for it in the assistant turn before it"
+                    );
+                }
+
+                return true;
+            });
+
+            emptied |= message.Content.Count == 0;
+        }
+
+        return emptied;
+    }
+
+    /// <summary>
+    ///     The thread of the history and, for each tool call id, the generation of the first message that
+    ///     carries a result for it. Tool call ids are issued per call, so every result for one id belongs to
+    ///     that call's generation. Only read to log a dropped result.
+    /// </summary>
+    private static (string? ThreadId, Dictionary<string, string?> GenerationByCallId) FindResultOrigins(
+        IEnumerable<IMessage> sources
+    )
+    {
+        string? threadId = null;
+        var generations = new Dictionary<string, string?>(StringComparer.Ordinal);
+        foreach (var source in sources)
+        {
+            Visit(source);
+        }
+
+        return (threadId, generations);
+
+        // fallbackGenerationId: the aggregate's own generation, for results built without one
+        // (FunctionCallMiddleware leaves the result message's GenerationId unset).
+        void Visit(IMessage message, string? fallbackGenerationId = null)
+        {
+            threadId ??= message.ThreadId;
+            switch (message)
+            {
+                case CompositeMessage composite:
+                    foreach (var inner in composite.Messages)
+                    {
+                        Visit(inner);
+                    }
+
+                    break;
+                case ToolsCallAggregateMessage aggregate:
+                    Visit(aggregate.ToolsCallResult, aggregate.GenerationId);
+                    break;
+                case ToolsCallResultMessage results:
+                    foreach (var result in results.ToolCallResults ?? [])
+                    {
+                        if (result.ToolCallId is { } id)
+                        {
+                            _ = generations.TryAdd(id, results.GenerationId ?? fallbackGenerationId);
+                        }
+                    }
+
+                    break;
+                case ToolCallResultMessage { ToolCallId: { } id } single:
+                    _ = generations.TryAdd(id, single.GenerationId);
+                    break;
+                default:
+                    break;
+            }
         }
     }
 
@@ -972,8 +1210,11 @@ public record AnthropicRequest
     ///     - No content blocks present
     ///     - No images in the content blocks (text-only blocks fall back to string)
     ///     - Error results (always text-only per Anthropic API convention)
+    ///     When the blocks carry no text, <paramref name="resultText"/> goes first, as the OpenAI mappers
+    ///     send it: the multi-turn loop re-attaches only a result's images, and the array replaces the string.
     /// </summary>
     private static IList<AnthropicContent>? ToAnthropicToolResultContentBlocks(
+        string? resultText,
         IList<ToolResultContentBlock>? contentBlocks,
         bool isError = false
     )
@@ -990,7 +1231,11 @@ public record AnthropicRequest
             return null;
         }
 
-        var result = new List<AnthropicContent>(contentBlocks.Count);
+        var result = new List<AnthropicContent>(contentBlocks.Count + 1);
+        if (!contentBlocks.OfType<TextToolResultBlock>().Any() && !string.IsNullOrWhiteSpace(resultText))
+        {
+            result.Add(new AnthropicContent { Type = "text", Text = resultText });
+        }
         foreach (var block in contentBlocks)
         {
             switch (block)

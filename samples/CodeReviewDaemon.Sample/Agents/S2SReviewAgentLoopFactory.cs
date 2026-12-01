@@ -183,7 +183,11 @@ internal sealed class S2SReviewAgentLoopFactory : IReviewAgentLoopFactory
             // non-supporting model can explicitly omit effort.
             reasoningEffort: reasoningEffort,
             env: _options.WorkspaceEnv,
-            workingDirectoryRelPath: reviewWorkspace.WorkingDirectoryRelPath
+            // An unbound workspace carries "" (the workspace root); the host takes the root as no working
+            // directory at all and rejects a blank one.
+            workingDirectoryRelPath: string.IsNullOrEmpty(reviewWorkspace.WorkingDirectoryRelPath)
+                ? null
+                : reviewWorkspace.WorkingDirectoryRelPath
         );
     }
 

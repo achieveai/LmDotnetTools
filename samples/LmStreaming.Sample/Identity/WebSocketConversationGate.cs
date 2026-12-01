@@ -20,7 +20,13 @@ namespace LmStreaming.Sample.Identity;
 /// it answers for an agent id that names nothing at all. Meaningless when
 /// <paramref name="Admitted"/> is false.
 /// </param>
-public sealed record SubAgentSocketAdmission(bool Admitted, bool MayReplayPersistedTranscript);
+/// <param name="MayWrite">
+/// Whether the caller may WRITE the parent, as <c>/ws</c> requires (#868). Only a writer may send the
+/// sub-agent follow-ups or have an unloaded parent rebuilt, which freezes the pooled agent's owner to the
+/// caller (#399). Without it the tab is read-only: it streams and replays, and refuses inbound frames.
+/// Meaningless when <paramref name="Admitted"/> is false.
+/// </param>
+public sealed record SubAgentSocketAdmission(bool Admitted, bool MayReplayPersistedTranscript, bool MayWrite);
 
 /// <summary>
 /// The per-conversation authorization the WebSocket transports were missing (#419): the socket
@@ -61,6 +67,9 @@ public sealed record SubAgentSocketAdmission(bool Admitted, bool MayReplayPersis
 /// </remarks>
 public sealed class WebSocketConversationGate
 {
+    /// <summary>The logged reason for refusing a deleted original; the wire answer is the unknown-thread 404.</summary>
+    private const string DeletedConversationReason = "conversation_deleted";
+
     private readonly ConversationAuthorizer _authorizer;
     private readonly IConversationStore _store;
     private readonly ILogger<WebSocketConversationGate> _logger;
@@ -119,20 +128,31 @@ public sealed class WebSocketConversationGate
         ArgumentNullException.ThrowIfNull(context);
         ArgumentException.ThrowIfNullOrWhiteSpace(threadId);
 
-        if (!_authorizer.IsEnforced)
-        {
-            return true;
-        }
-
         var metadata = await _store.LoadMetadataAsync(threadId, ct).ConfigureAwait(false);
-        var result = await _authorizer.AuthorizeAsync(threadId, metadata, action, ct).ConfigureAwait(false);
-        if (result.Allowed)
+        var result = _authorizer.IsEnforced
+            ? await _authorizer.AuthorizeAsync(threadId, metadata, action, ct).ConfigureAwait(false)
+            : null;
+        if (result is { Allowed: false })
         {
-            return true;
+            await RefuseAsync(context, threadId, result).ConfigureAwait(false);
+            return false;
         }
 
-        await RefuseAsync(context, threadId, result).ConfigureAwait(false);
-        return false;
+        // A deleted original that forks still read is kept only for them: a stale tab must not run
+        // turns in it. Refused as unknown with authorization on or off, after the authorizer so an
+        // enforced refusal costs the same work for every id.
+        if (ConversationLineage.IsDeleted(metadata))
+        {
+            await RefuseAsync(
+                    context,
+                    threadId,
+                    new ConversationAccessResult(false, DeletedConversationReason, HidesExistence: true)
+                )
+                .ConfigureAwait(false);
+            return false;
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -142,9 +162,10 @@ public sealed class WebSocketConversationGate
     /// <remarks>
     /// <para>
     /// Two independent checks, and both are needed. The FIRST is the parent conversation's own
-    /// authorization, on <see cref="AccessAction.Read"/> - the sub-agent socket is presentation-only,
-    /// it relays a child's stream and accepts no turns, so read on the parent is the right ask and
-    /// matches what <c>GET /api/conversations/{threadId}/subagents</c> already demands.
+    /// authorization, on <see cref="AccessAction.Read"/> - streaming a child is what
+    /// <c>GET /api/conversations/{threadId}/subagents</c> already allows on read. Write on the parent is
+    /// asked as well and reported as <see cref="SubAgentSocketAdmission.MayWrite"/>: follow-ups to the
+    /// child and a rebuild of the parent need it (#868).
     /// </para>
     /// <para>
     /// The SECOND is that the named child actually belongs to the named parent. Without it the first
@@ -204,20 +225,43 @@ public sealed class WebSocketConversationGate
         ArgumentException.ThrowIfNullOrWhiteSpace(parentThreadId);
         ArgumentException.ThrowIfNullOrWhiteSpace(agentId);
 
-        if (!_authorizer.IsEnforced)
+        var parentMetadata = await _store.LoadMetadataAsync(parentThreadId, ct).ConfigureAwait(false);
+        if (_authorizer.IsEnforced)
         {
-            return new SubAgentSocketAdmission(true, true);
+            var parentResult = await _authorizer
+                .AuthorizeAsync(parentThreadId, parentMetadata, AccessAction.Read, ct)
+                .ConfigureAwait(false);
+            if (!parentResult.Allowed)
+            {
+                await RefuseAsync(context, parentThreadId, parentResult).ConfigureAwait(false);
+                return new SubAgentSocketAdmission(false, false, false);
+            }
         }
 
-        var parentMetadata = await _store.LoadMetadataAsync(parentThreadId, ct).ConfigureAwait(false);
-        var parentResult = await _authorizer
-            .AuthorizeAsync(parentThreadId, parentMetadata, AccessAction.Read, ct)
-            .ConfigureAwait(false);
-        if (!parentResult.Allowed)
+        // A deleted parent that forks still read is refused as unknown, as AdmitAsync refuses it, with
+        // authorization on or off: its sub-agents must not be rebuilt or messaged (#868).
+        if (ConversationLineage.IsDeleted(parentMetadata))
         {
-            await RefuseAsync(context, parentThreadId, parentResult).ConfigureAwait(false);
-            return new SubAgentSocketAdmission(false, false);
+            await RefuseAsync(
+                    context,
+                    parentThreadId,
+                    new ConversationAccessResult(false, DeletedConversationReason, HidesExistence: true)
+                )
+                .ConfigureAwait(false);
+            return new SubAgentSocketAdmission(false, false, false);
         }
+
+        if (!_authorizer.IsEnforced)
+        {
+            return new SubAgentSocketAdmission(true, true, true);
+        }
+
+        // Read admits the tab; following up a sub-agent or rebuilding the parent takes write (#868).
+        var mayWrite = (
+            await _authorizer
+                .AuthorizeAsync(parentThreadId, parentMetadata, AccessAction.Write, ct)
+                .ConfigureAwait(false)
+        ).Allowed;
 
         var childThreadId = SubAgentThreadIds.For(parentThreadId, agentId);
         var childMetadata = await _store.LoadMetadataAsync(childThreadId, ct).ConfigureAwait(false);
@@ -226,7 +270,7 @@ public sealed class WebSocketConversationGate
             // No row means no provenance to check, NOT "nothing persisted" - a mid-run child has
             // messages and no row. Admit the handshake (refusing it would be the oracle) and withhold
             // the replay, so an unverifiable child answers exactly like one that does not exist.
-            return new SubAgentSocketAdmission(true, false);
+            return new SubAgentSocketAdmission(true, false, mayWrite);
         }
 
         var stampedParent = SubAgentProvenance.TryProject(childMetadata)?.ParentThreadId;
@@ -240,7 +284,7 @@ public sealed class WebSocketConversationGate
             );
         }
 
-        return new SubAgentSocketAdmission(true, isOwnChild);
+        return new SubAgentSocketAdmission(true, isOwnChild, mayWrite);
     }
 
     /// <summary>

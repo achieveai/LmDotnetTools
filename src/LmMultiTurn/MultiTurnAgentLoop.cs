@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Security;
 using System.Security.Cryptography;
@@ -11,6 +12,7 @@ using System.Threading.Channels;
 using AchieveAi.LmDotnetTools.LmCore.Agents;
 using AchieveAi.LmDotnetTools.LmCore.Approval;
 using AchieveAi.LmDotnetTools.LmCore.Core;
+using AchieveAi.LmDotnetTools.LmCore.Http;
 using AchieveAi.LmDotnetTools.LmCore.Messages;
 using AchieveAi.LmDotnetTools.LmCore.Middleware;
 using AchieveAi.LmDotnetTools.LmCore.Models;
@@ -55,11 +57,13 @@ namespace AchieveAi.LmDotnetTools.LmMultiTurn;
 /// </remarks>
 public sealed class MultiTurnAgentLoop
     : MultiTurnAgentBase,
+        IContextNotificationSink,
         ISubAgentContextSink,
         IActionToolSuppressingAgent,
         ISpawnSuppressingAgent,
         IManualCompactionAgent,
-        IReconfigurableAgent
+        IReconfigurableAgent,
+        IFreezableAgent
 {
     // The provider-dependent half of this loop. Replaced wholesale by Reconfigure (build-then-assign),
     // never mutated in place; the conversation-owned collaborators below it are kept across a switch.
@@ -222,6 +226,18 @@ public sealed class MultiTurnAgentLoop
         public void Dispose() => owner.ReleaseFinalReportAdmission(gate, work);
     }
 
+    // The registry's deferred-tool providers (usually none). Each is asked about every tool call before
+    // handler lookup and approval (UnwrapToolCall); replaced with the stack, like the handlers.
+    private IReadOnlyList<IDeferredToolProvider> _deferredTools;
+
+    // Image evidence is available during its run, including provider retries. History and
+    // persistence keep text only. Bound the run-local cache across parallel tool completions.
+    private readonly object _toolImagesLock = new();
+    private readonly Dictionary<string, IList<ToolResultContentBlock>> _toolImages = new(StringComparer.Ordinal);
+    private long _toolImageBytes;
+    private string? _toolImagesRunId;
+    private const long MaxToolImageBytes = 8 * 1024 * 1024;
+
     // The bare provider this loop OWNS, when a reconfiguration said so (AgentReconfiguration.
     // OwnsProviderAgent) or the host initialized OwnsProviderAgent for the one supplied at construction;
     // null for one the host keeps alive itself. Released exactly once: by the commit that supersedes it,
@@ -243,6 +259,24 @@ public sealed class MultiTurnAgentLoop
     // The owning manager admits every run, including direct input and delayed continuations,
     // before it can call the provider. Root loops have no manager admission callback.
     internal Func<string, CancellationToken, Task>? AdmitRunAsync { get; set; }
+
+    /// <summary>
+    /// Test-only: awaited at the top of every run-loop pass, after the freeze gate and before the loop
+    /// takes a delayed cause or input, so a test can hold a continuation that is owed but not started.
+    /// </summary>
+    internal Func<CancellationToken, Task>? BeforeTakingNextWorkForTest { get; set; }
+
+    /// <summary>
+    /// Test-only: awaited after the loop has taken a delayed cause and before its child run gets an id, so
+    /// a test can hold a continuation that is neither queued nor running.
+    /// </summary>
+    internal Func<CancellationToken, Task>? BeforeStartingDelayedRunForTest { get; set; }
+
+    /// <summary>
+    /// Test-only: called each time the run loop has found nothing to take and is about to wait for input,
+    /// so a test can tell the loop is idle.
+    /// </summary>
+    internal Action? WaitingForInputForTest { get; set; }
 
     /// <summary>
     /// Names of the tools that declare at least one required parameter, snapshot at construction from
@@ -331,6 +365,11 @@ public sealed class MultiTurnAgentLoop
     public ContextObservation? LatestContextObservation => Volatile.Read(ref _latestContextObservation);
 
     /// <inheritdoc />
+    /// <remarks>Each provider call rebuilds its request from this history, so the next turn sees the context.</remarks>
+    public ValueTask<bool> TryAppendContextAsync(NotifyMessage message, CancellationToken ct = default) =>
+        AppendContextToActiveRunAsync(message, ct);
+
+    /// <inheritdoc />
     /// <remarks>
     /// Delegates to <see cref="SubAgentManager.TryDeliverToRunningAsync"/>. A loop with no
     /// sub-agent manager owns no sub-agents, so every id is <see cref="SubAgentContextDeliveryResult.NotOwned"/>.
@@ -354,6 +393,10 @@ public sealed class MultiTurnAgentLoop
     // Owns the Wait/trigger lifecycle when trigger options are supplied. Null otherwise.
     private readonly TriggerRuntime? _triggerRuntime;
 
+    // True while a finished-sub-agent restore has started and not completed (#868). History recovery
+    // runs once per loop, so a start cancelled partway leaves this set and the next start retries it.
+    private bool _finishedSubAgentsRestorePending;
+
     // Resolved root delivery target for a descendant's parked AskUserQuestion (#246). Always non-null
     // after construction — see the ctor's descendantQuestionSink resolution.
     private readonly Func<NotifyMessage, CancellationToken, ValueTask> _descendantQuestionSink;
@@ -366,6 +409,9 @@ public sealed class MultiTurnAgentLoop
     // which resolved results are waiting to be run as child runs. See DelayedResultCoordinator for
     // why this is a collaborator rather than fields here.
     private readonly DelayedResultCoordinator _delayed = new();
+
+    // The turn being streamed, so the publishing middleware can note text the user has seen.
+    private TurnAttemptState? _activeTurnAttempt;
 
     // How each blocking tool call (AskUserQuestion, and later the waits) ended: settled early by the
     // loop so an interrupting input could run, or answered for real. Keyed by tool call id and kept
@@ -397,7 +443,19 @@ public sealed class MultiTurnAgentLoop
     /// <summary>Estimated tokens of the tool definitions every request carries (compaction's fixed prefix).</summary>
     internal long ToolSchemaTokens { get; private set; }
 
-    internal bool HasPendingLoopWork => PendingInputCount > 0 || !_delayed.IsEmpty || _delayed.HasPendingCauses;
+    // The contracts the current registry gives a request (rebuilt per request by the tool middleware), kept so a
+    // checkpoint hook that changed a tool can have ToolSchemaTokens re-estimated. Replaced with the stack.
+    private Func<IEnumerable<FunctionContract>> _toolContracts = () => [];
+
+    // Drained input held across Stop/Run until it reaches history: MultiTurnAgentBase.RetainInputs.
+    private int PendingWorkInputCount => PendingInputCount + RetainedInputCount;
+
+    // What a run that took no turn reports as queued: real input only. Its completion can find the
+    // loop's own wake-up still on the channel (a later result resolved while this one was being taken),
+    // and counting that would claim a run follows when none will.
+    private int PendingRealWorkInputCount => PendingRealInputCount + RetainedInputCount;
+
+    internal bool HasPendingLoopWork => PendingWorkInputCount > 0 || !_delayed.IsEmpty || _delayed.HasPendingCauses;
 
     // Guards _wakeScheduled so at most one wake sentinel is ever outstanding on the input channel.
     // The sentinel carries nothing — it exists only to break RunLoopAsync out of its wait so it can
@@ -405,12 +463,36 @@ public sealed class MultiTurnAgentLoop
     private readonly object _wakeLock = new();
     private bool _wakeScheduled;
 
+    // Freeze/unfreeze (IFreezableAgent). _frozenGate is non-null exactly while frozen; its Task completes
+    // on unfreeze. A frozen loop is quiesced WITHOUT teardown: the two continuation choke points
+    // (the turn loop in ExecuteRunTurnsAsync, and the cause-dequeue in RunLoopAsync) await this gate, so
+    // any in-flight turn settles its tool results into history first, then the loop simply stops advancing
+    // until unfrozen. This is deliberately NOT cancellation — _internalCts/LifetimeToken are untouched, so
+    // the loop task stays alive and resumable (contrast StopAsync, which tears the loop down).
+    private readonly object _freezeLock = new();
+    private TaskCompletionSource<bool>? _frozenGate;
+
     // The requesting run whose delayed continuation must retain a prior no-spawn guarantee.
     // The coordinator owns delayed-result state; this lock owns only the suppression marker.
     private readonly object _spawnSuppressionLock = new();
     private string? _spawnSuppressedRunId;
 
+    // Receipt ids of inputs folded into history while parked (TryAppendParkedInputsAsync). The
+    // delayed child run that continues the conversation delivers them, so it must also claim them:
+    // otherwise status-by-inputId reads NotStarted forever and a caller waiting on the receipt
+    // never sees its run. Lost on restart, where reconciliation settles the acceptance instead.
+    private readonly object _foldedReceiptLock = new();
+    private readonly List<string> _foldedReceiptIds = [];
+
     private const string SpawnSuppressedRunIdProperty = "spawn_suppressed_run_id";
+
+    // The error code a tool call gets back when a deferred-tool provider threw while unwrapping it.
+    private const string UnwrapFailedCode = "unwrap_failed";
+
+    // A tiered host's tool search (LmAgentInfra's CapabilityTiers.SearchToolToolName, which this project cannot
+    // reference). When the model has it, an unknown-function error says hidden tools can be found with it.
+    private const string SearchToolName = "SearchTool";
+    private const string UnlistedToolsHint = "Not every tool is listed here: find one with SearchTool.";
 
     // Automatic stream recovery is budgeted per LOGICAL INPUT, but a logical input does not always
     // fit inside one run: a turn that parks on a deferred tool call resumes in a CHILD run, and a
@@ -748,6 +830,8 @@ public sealed class MultiTurnAgentLoop
                     PublishLive = PublishToAllAsync,
                     RecordSummaryUsage = RecordCompactionUsage,
                     ToolSchemaTokens = () => ToolSchemaTokens,
+                    RefreshToolSchemaTokens = () =>
+                        ToolSchemaTokens = CompactionTokenEstimate.EstimateToolSchemas(_toolContracts()),
                     Lifecycle = Lifecycle,
                     Logger = Logger,
                 },
@@ -877,6 +961,8 @@ public sealed class MultiTurnAgentLoop
         _toolHandlers = stack.ToolHandlers;
         _functionsRequiringArgs = stack.FunctionsRequiringArgs;
         ToolSchemaTokens = stack.ToolSchemaTokens;
+        _toolContracts = stack.ToolContracts;
+        _deferredTools = stack.DeferredTools;
     }
 
     /// <summary>The provider-dependent parts a loop serves a turn with, built from one registry and one provider.</summary>
@@ -885,7 +971,9 @@ public sealed class MultiTurnAgentLoop
         IStreamingAgent AgentWithoutTools,
         IDictionary<string, ToolHandler> ToolHandlers,
         HashSet<string> FunctionsRequiringArgs,
-        long ToolSchemaTokens
+        long ToolSchemaTokens,
+        Func<IEnumerable<FunctionContract>> ToolContracts,
+        IReadOnlyList<IDeferredToolProvider> DeferredTools
     );
 
     /// <summary>
@@ -915,7 +1003,7 @@ public sealed class MultiTurnAgentLoop
 
         // Create publishing middleware that publishes to subscribers
         // Positioned BEFORE MessageUpdateJoinerMiddleware to capture streaming updates
-        var publishingMiddleware = new MessagePublishingMiddleware(PublishToAllAsync);
+        var publishingMiddleware = new MessagePublishingMiddleware(PublishAndTrackStreamedTextAsync);
 
         // Build the complete middleware stack (loop owns the pipeline)
         // Response path order: Provider -> MessageTransformation -> JsonFragment -> Publishing -> Joiner -> ToolCall
@@ -936,7 +1024,11 @@ public sealed class MultiTurnAgentLoop
             agentWithoutTools,
             finalHandlers,
             functionsRequiringArgs,
-            CompactionTokenEstimate.EstimateToolSchemas(registeredContracts)
+            // The advertised set, which is what a request carries: a contract a deferred-tool provider hides
+            // keeps its handler above but costs the request nothing. With no such provider this is Build()'s set.
+            CompactionTokenEstimate.EstimateToolSchemas(functionRegistry.BuildContracts()),
+            functionRegistry.BuildContracts,
+            [.. functionRegistry.GetProviders().OfType<IDeferredToolProvider>()]
         );
     }
 
@@ -1150,12 +1242,14 @@ public sealed class MultiTurnAgentLoop
         // build-then-assign, so a rejection here leaves the loop on the old configuration as well.
         _compaction?.Rebind(systemPrompt, options, spec.ProviderAgent);
 
-        ApplyReconfiguredConfiguration(systemPrompt, options);
+        ApplyReconfiguredConfiguration(systemPrompt, options, spec.ToolOutputSpill);
         _agent = stack.Agent;
         _agentWithoutTools = stack.AgentWithoutTools;
         _toolHandlers = stack.ToolHandlers;
         _functionsRequiringArgs = stack.FunctionsRequiringArgs;
         ToolSchemaTokens = stack.ToolSchemaTokens;
+        _toolContracts = stack.ToolContracts;
+        _deferredTools = stack.DeferredTools;
         SubAgentTools = subAgentTools;
 
         // Ownership moves with the commit, and only with it: a refusal or a build failure above never
@@ -1363,14 +1457,20 @@ public sealed class MultiTurnAgentLoop
     {
         Logger.LogDebug("MultiTurnAgentLoop run loop started");
 
-        // Ordinary input that arrived while a delayed result was still waiting for its child run.
-        // Loop-local, because only this thread ever touches it.
-        List<QueuedInput> heldInputs = [];
-
         try
         {
             while (!ct.IsCancellationRequested)
             {
+                // Freeze choke point (continuation side): while frozen, do not dequeue a delayed cause,
+                // process queued input, or start a run. A cause resolved while frozen stays in the
+                // coordinator; unfreeze stirs the loop so it drains here.
+                await WaitWhileFrozenAsync(ct);
+
+                if (BeforeTakingNextWorkForTest is { } beforeTaking)
+                {
+                    await beforeTaking(ct);
+                }
+
                 // Delayed results outrank queued input. A result that resolved after its run had
                 // already ended is carried by its own child run, and until every one of them has
                 // been carried the conversation is not in a state that can be sent anywhere: the
@@ -1389,13 +1489,14 @@ public sealed class MultiTurnAgentLoop
                 }
 
                 List<QueuedInput> realInputs;
-                if (heldInputs.Count > 0)
+                if (RetainedInputCount > 0)
                 {
-                    realInputs = heldInputs;
-                    heldInputs = [];
+                    realInputs = [.. RetainedInputs];
                 }
                 else
                 {
+                    WaitingForInputForTest?.Invoke();
+
                     // Wait for at least one input
                     if (!await InputReader.WaitToReadAsync(ct))
                     {
@@ -1422,6 +1523,8 @@ public sealed class MultiTurnAgentLoop
                     {
                         continue;
                     }
+
+                    RetainInputs(realInputs);
                 }
 
                 // A cause committed in the window between the drain above and here. Hold this input
@@ -1429,7 +1532,6 @@ public sealed class MultiTurnAgentLoop
                 // child and the one after picks these back up.
                 if (_delayed.HasPendingCauses)
                 {
-                    heldInputs = realInputs;
                     continue;
                 }
 
@@ -1471,12 +1573,8 @@ public sealed class MultiTurnAgentLoop
                         // tool_result to the provider in ONE turn. Starting a run here instead would
                         // race that child, and holding the input would show the model the placeholder
                         // on its own first — which is precisely what makes a model re-ask.
-                        if (!await TryAppendParkedInputsAsync(realInputs, ct))
-                        {
-                            // The fold declined (it only does so for a spawn-suppressing input with no
-                            // parked run to pin the guarantee to). Hold rather than drop.
-                            heldInputs = realInputs;
-                        }
+                        // A declined fold stays retained for the next pass.
+                        _ = await TryAppendParkedInputsAsync(realInputs, ct);
 
                         continue;
                     }
@@ -1504,14 +1602,7 @@ public sealed class MultiTurnAgentLoop
                     Logger.LogInformation("Run {RunId} starts with sub-agent spawning suppressed", assignment.RunId);
                 }
 
-                foreach (var input in realInputs)
-                {
-                    foreach (var msg in input.Input.Messages)
-                    {
-                        AddToHistory(msg);
-                        await PublishIfNotifyAsync(msg, ct);
-                    }
-                }
+                await AppendRetainedInputsAsync(runId: null, folded: false, ct);
 
                 await ExecuteAssignedRunAsync(assignment, isExplicitFork, spawnSuppression, ct);
             }
@@ -1570,6 +1661,11 @@ public sealed class MultiTurnAgentLoop
             var remaining = reportGate!.DeadlineUtc - DateTimeOffset.UtcNow;
             deadline.CancelAfter(remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero);
         }
+
+        lock (_toolImagesLock)
+        {
+            _toolImagesRunId = assignment.RunId;
+        }
         try
         {
             // Execute turns - poll for new input between turns
@@ -1605,7 +1701,7 @@ public sealed class MultiTurnAgentLoop
                 assignment.GenerationId,
                 wasForked: isExplicitFork,
                 forkedToRunId: isExplicitFork ? assignment.RunId : null,
-                pendingMessageCount: PendingInputCount,
+                pendingMessageCount: PendingWorkInputCount,
                 ct: ct
             );
             reportCompleted = true;
@@ -1672,7 +1768,7 @@ public sealed class MultiTurnAgentLoop
                 assignment.GenerationId,
                 wasForked: isExplicitFork,
                 forkedToRunId: isExplicitFork ? assignment.RunId : null,
-                pendingMessageCount: PendingInputCount,
+                pendingMessageCount: PendingWorkInputCount,
                 isError: true,
                 errorMessage: errorMessage,
                 // A size refusal (the fit check's or the reactive path's) names its reason for machines too.
@@ -1704,6 +1800,13 @@ public sealed class MultiTurnAgentLoop
                     _finalReportText = null;
                 }
             }
+
+            lock (_toolImagesLock)
+            {
+                _toolImages.Clear();
+                _toolImageBytes = 0;
+                _toolImagesRunId = null;
+            }
         }
     }
 
@@ -1727,22 +1830,36 @@ public sealed class MultiTurnAgentLoop
     /// </remarks>
     private async Task RunDelayedChildAsync(DelayedCause cause, CancellationToken ct)
     {
-        var causeInput = new QueuedInput(
-            new UserInput([cause.Result], InputId: null, ParentRunId: cause.RequestingRunId),
-            ReceiptId: $"delayed:{cause.ToolCallId}",
-            QueuedAt: DateTimeOffset.UtcNow,
-            Resume: null
-        );
+        RunAssignment assignment;
+        try
+        {
+            var causeInput = new QueuedInput(
+                new UserInput([cause.Result], InputId: null, ParentRunId: cause.RequestingRunId),
+                ReceiptId: $"delayed:{cause.ToolCallId}",
+                QueuedAt: DateTimeOffset.UtcNow,
+                Resume: null
+            );
 
-        var assignment = await StartRunAsync(
-            [causeInput],
-            cause.RequestingRunId,
-            ct,
-            wasForked: false,
-            runId: cause.ChildRunId,
-            causeKind: LifecycleRunCauseKinds.ToolResult,
-            causeToolCallId: cause.ToolCallId
-        );
+            if (BeforeStartingDelayedRunForTest is { } beforeStarting)
+            {
+                await beforeStarting(ct);
+            }
+
+            assignment = await StartRunAsync(
+                [causeInput],
+                cause.RequestingRunId,
+                ct,
+                wasForked: false,
+                runId: cause.ChildRunId,
+                causeKind: LifecycleRunCauseKinds.ToolResult,
+                causeToolCallId: cause.ToolCallId
+            );
+        }
+        finally
+        {
+            // The run id shows the continuation from here on (or the run never started).
+            _delayed.EndCauseAdmission();
+        }
 
         // The run row is the only thing that tells the next process this continuation has begun —
         // recovery re-queues exactly those resolutions whose named child run has no row. Talking to
@@ -1765,7 +1882,7 @@ public sealed class MultiTurnAgentLoop
             await CompleteRunAsync(
                 assignment.RunId,
                 assignment.GenerationId,
-                pendingMessageCount: 0,
+                pendingMessageCount: PendingRealWorkInputCount,
                 isError: true,
                 errorMessage: "the child run carrying this delayed tool result could not be durably "
                     + "recorded as started; it was not run, and remains recoverable",
@@ -1777,6 +1894,15 @@ public sealed class MultiTurnAgentLoop
         if (AdmitRunAsync is { } admitRun)
         {
             await admitRun(assignment.RunId, ct);
+        }
+
+        // The continuation owner is the run that hands the folded inputs to the model, so it claims
+        // their receipts: in the ledger for status-by-inputId, and in the assignment for a caller
+        // waiting on its receipt. A sibling that takes no turn leaves them for the owner.
+        if (cause.IsContinuationOwner && TakeFoldedReceiptIds() is { Count: > 0 } folded)
+        {
+            await RecordInjectedInputsAsync(assignment.RunId, folded, ct);
+            assignment = assignment with { InputIds = [.. assignment.InputIds ?? [], .. folded] };
         }
 
         await PublishToAllAsync(new RunAssignmentMessage { Assignment = assignment, ThreadId = ThreadId }, ct);
@@ -1794,7 +1920,7 @@ public sealed class MultiTurnAgentLoop
             await CompleteRunAsync(
                 assignment.RunId,
                 assignment.GenerationId,
-                pendingMessageCount: 0,
+                pendingMessageCount: PendingRealWorkInputCount,
                 outcome: LifecycleRunOutcomes.AwaitingSiblingResults,
                 ct: ct
             );
@@ -1955,9 +2081,14 @@ public sealed class MultiTurnAgentLoop
         {
             ct.ThrowIfCancellationRequested();
 
+            // Freeze choke point (turn side): the previous turn has already settled its tool tasks, so
+            // their results are in history; a freeze here captures them and stops before the next turn.
+            await WaitWhileFrozenAsync(ct);
+
             // POLL: Check for new inputs before each turn (skip resume sentinels — they're
-            // not real injected messages, they only exist to wake the channel).
-            if (TryDrainInputs(out var newInputs) && newInputs.Count > 0)
+            // not real injected messages, they only exist to wake the channel). Input held for a
+            // delayed child must be consumed before a newer batch can be injected into that child.
+            if (RetainedInputCount == 0 && TryDrainInputs(out var newInputs) && newInputs.Count > 0)
             {
                 var realNewInputs = newInputs.Where(b => b.Resume == null).ToList();
                 if (realNewInputs.Count < newInputs.Count)
@@ -1976,6 +2107,7 @@ public sealed class MultiTurnAgentLoop
 
                 if (realNewInputs.Count > 0)
                 {
+                    RetainInputs(realNewInputs);
                     if (spawnSuppression.LatchIfRequested(realNewInputs))
                     {
                         Logger.LogInformation(
@@ -2001,14 +2133,7 @@ public sealed class MultiTurnAgentLoop
                     await RecordInjectedInputsAsync(runId, injectionAssignment.InputIds!, ct);
                     MarkOrdinaryInputsAssigned(realNewInputs);
 
-                    foreach (var input in realNewInputs)
-                    {
-                        foreach (var msg in input.Input.Messages)
-                        {
-                            AddToHistory(msg);
-                            await PublishIfNotifyAsync(msg, ct);
-                        }
-                    }
+                    await AppendRetainedInputsAsync(runId: null, folded: false, ct);
 
                     Logger.LogInformation(
                         "Injected {Count} new inputs into run {RunId}, sent RunAssignment",
@@ -2282,14 +2407,15 @@ public sealed class MultiTurnAgentLoop
 
             // The wrap-up reads the same view a turn would (an active checkpoint stays in force) but
             // never runs the policy: it is not a place a compaction may start (spec 679 §5.1).
-            var messagesToSend = (_compaction?.BuildView() ?? GetMessagesWithSystemPrompt()).Concat([
-                wrapUpInstruction,
-            ]);
+            var messagesToSend = (_compaction?.BuildView() ?? GetMessagesWithSystemPrompt())
+                .Concat([wrapUpInstruction])
+                .ToList();
+            AddToolImagesToRequest(messagesToSend);
 
             IAsyncEnumerable<IMessage> stream;
             try
             {
-                stream = await GenerateTurnStreamAsync(messagesToSend, options, ct);
+                stream = await GenerateObservingRetriesAsync(messagesToSend, options, runId, wrapUpGenerationId, ct);
             }
             catch (Exception ex) when (!IsRunCancellation(ex, ct))
             {
@@ -2470,6 +2596,32 @@ public sealed class MultiTurnAgentLoop
         }
     }
 
+    private async Task AppendRetainedInputsAsync(string? runId, bool folded, CancellationToken ct)
+    {
+        // AddToHistory and Notify publication both complete synchronously: there is no
+        // cancellation checkpoint inside this sequence. Clear ownership only after it finishes.
+        foreach (var input in RetainedInputs)
+        {
+            foreach (var message in input.Input.Messages)
+            {
+                AddToHistory(message, runId);
+                var publish = PublishIfNotifyAsync(message, ct);
+                // A real await here would let a stop land mid-batch, and the retained batch would
+                // then append its first messages twice on restart.
+                Debug.Assert(publish.IsCompleted, "Notify publication must complete synchronously");
+                await publish;
+            }
+            if (folded)
+            {
+                lock (_foldedReceiptLock)
+                {
+                    _foldedReceiptIds.Add(input.ReceiptId);
+                }
+            }
+        }
+        ReleaseRetainedInputs();
+    }
+
     /// <summary>
     /// Folds inputs that arrived while the conversation is parked on an unresolved deferral into history
     /// (persisted under the deferring run so they survive a restart) and publishes any notification pills
@@ -2505,16 +2657,8 @@ public sealed class MultiTurnAgentLoop
             await PersistSuppressedRunMarkerAsync(parkRunId, ct);
         }
 
-        var count = 0;
-        foreach (var input in realInputs)
-        {
-            foreach (var msg in input.Input.Messages)
-            {
-                AddToHistory(msg, parkRunId);
-                await PublishIfNotifyAsync(msg, ct);
-                count++;
-            }
-        }
+        var count = realInputs.Sum(input => input.Input.Messages.Count);
+        await AppendRetainedInputsAsync(parkRunId, folded: true, ct);
 
         Logger.LogInformation(
             "Parked on unresolved deferral(s); folded {Count} input message(s) into history for delivery on resume.",
@@ -2522,6 +2666,16 @@ public sealed class MultiTurnAgentLoop
         );
 
         return true;
+    }
+
+    private List<string> TakeFoldedReceiptIds()
+    {
+        lock (_foldedReceiptLock)
+        {
+            var taken = _foldedReceiptIds.ToList();
+            _foldedReceiptIds.Clear();
+            return taken;
+        }
     }
 
     /// <summary>
@@ -2921,6 +3075,8 @@ public sealed class MultiTurnAgentLoop
             messagesToSend.Add(continuationInstruction);
         }
 
+        AddToolImagesToRequest(messagesToSend);
+
         // Report the discovered context this request carries, read back out of the snapshot that is
         // about to go out. This is the last point at which "what the model will receive" is both
         // knowable and settled — earlier is a guess, later is history.
@@ -2931,18 +3087,221 @@ public sealed class MultiTurnAgentLoop
         await ObserveContextAsync(runId, generationId, messagesToSend, usage: null, ct);
 
         var attempt = new TurnAttemptState(generationId);
+        Dictionary<string, ToolCallMessage> dispatched = [];
+        Volatile.Write(ref _activeTurnAttempt, attempt);
 
         try
         {
-            var stream = await GenerateTurnStreamAsync(messagesToSend, options, ct);
+            return await StreamTurnAttemptAsync(messagesToSend, options, runId, generationId, attempt, dispatched, ct);
+        }
+        catch (Exception ex)
+            when (ct.IsCancellationRequested
+                || (ex is OperationCanceledException && LifetimeToken.IsCancellationRequested)
+            )
+        {
+            await RecordStoppedTurnAsync(attempt, dispatched, runId, generationId);
+
+            // Disposal cancels the lifetime token a moment before it stops the run, and a tool can lose
+            // that race. Wait for the stop so the run ends as cancelled, not as failed.
+            if (!ct.IsCancellationRequested)
+            {
+                await Task.Delay(Timeout.Infinite, ct);
+            }
+
+            throw;
+        }
+        finally
+        {
+            Volatile.Write(ref _activeTurnAttempt, null);
+        }
+    }
+
+    /// <summary>
+    /// Publishes a streamed message, then notes any answer text so a Stop can keep what the user saw.
+    /// Noted after the publish on purpose: text that never reached a subscriber was never seen.
+    /// </summary>
+    private async ValueTask PublishAndTrackStreamedTextAsync(IMessage message, CancellationToken ct)
+    {
+        await PublishToAllAsync(message, ct);
+        if (message is TextUpdateMessage { IsThinking: false } update)
+        {
+            Volatile.Read(ref _activeTurnAttempt)?.ObserveStreamedText(update);
+        }
+    }
+
+    /// <summary>
+    /// Writes down where a stopped turn ended: an answer for every tool call that has none, then the text
+    /// the user had already seen, marked interrupted. Reasoning and half-built tool calls are not kept.
+    /// </summary>
+    /// <remarks>
+    /// Results go first because a tool call must be directly followed by its result in the next request.
+    /// Nothing here cancels a running tool. Its late result loses the claim and is dropped.
+    /// </remarks>
+    private async Task RecordStoppedTurnAsync(
+        TurnAttemptState attempt,
+        Dictionary<string, ToolCallMessage> dispatched,
+        string runId,
+        string generationId
+    )
+    {
+        List<(ToolCallMessage Call, Task Execution)> answeredByTheirTool = [];
+        foreach (var (toolCallId, toolCall) in dispatched)
+        {
+            var execution = attempt.PendingToolTasks[toolCallId];
+            if (!attempt.TryClaimToolResult(toolCallId))
+            {
+                answeredByTheirTool.Add((toolCall, execution));
+                continue;
+            }
+
+            // Nobody awaits this task after a Stop, so how it ended would otherwise go unseen.
+            _ = execution.ContinueWith(
+                t =>
+                    Logger.Log(
+                        t.IsFaulted ? LogLevel.Warning : LogLevel.Debug,
+                        t.Exception,
+                        "Tool call {ToolCallId} of stopped run {RunId} ended without a result: {TaskStatus}",
+                        toolCallId,
+                        runId,
+                        t.Status
+                    ),
+                CancellationToken.None,
+                TaskContinuationOptions.NotOnRanToCompletion | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default
+            );
+
+            await AnswerStoppedCallAsync(toolCall, runId);
+        }
+
+        // A tool that claimed its result before the Stop is writing it now. Wait for that with no time limit:
+        // the next request must not go out without this answer, and past the claim the task only writes. A
+        // stuck store therefore leaves the run "still running", which StopAsync reports, and disposal cancels it.
+        foreach (var (toolCall, execution) in answeredByTheirTool)
+        {
+            try
+            {
+                await execution;
+            }
+            catch (Exception ex)
+            {
+                Logger.Log(
+                    ex is OperationCanceledException ? LogLevel.Debug : LogLevel.Warning,
+                    ex,
+                    "Tool call {ToolCallId} of stopped run {RunId} did not finish writing its result",
+                    toolCall.ToolCallId,
+                    runId
+                );
+            }
+
+            // The Stop skipped this call because its tool held the claim, so a failed write is the Stop's to answer.
+            if (
+                !execution.IsCompletedSuccessfully
+                && !GetHistorySnapshot().OfType<ToolCallResultMessage>().Any(r => r.ToolCallId == toolCall.ToolCallId)
+            )
+            {
+                await AnswerStoppedCallAsync(toolCall, runId);
+            }
+        }
+
+        // A deferred placeholder saved above still needs its answer. Park it, as a normal end of turn would,
+        // so whatever settles it starts the run that continues. Otherwise the next input settles it and no
+        // run follows, and that input is never answered.
+        _ = _delayed.TryPark(runId, generationId, out _);
+
+        foreach (var block in attempt.OpenTextBlocks)
+        {
+            var text = block.Text.ToString();
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                continue;
+            }
+
+            await AddStoppedTurnRowAsync(
+                new TextMessage
+                {
+                    Text = text,
+                    Role = Role.Assistant,
+                    FromAgent = block.FromAgent,
+                    GenerationId = block.GenerationId ?? generationId,
+                    RunId = runId,
+                    ThreadId = ThreadId,
+                    MessageOrderIdx = block.MessageOrderIdx,
+                    IsInterrupted = true,
+                },
+                runId
+            );
+        }
+    }
+
+    /// <summary>Records and publishes the error answer for a tool call the Stop left without a result.</summary>
+    private async Task AnswerStoppedCallAsync(ToolCallMessage toolCall, string runId)
+    {
+        var stopped = BuildErrorResultMessage(
+            toolCall,
+            JsonSerializer.Serialize(
+                new
+                {
+                    error = "The user stopped this turn before this tool reported a result. It may still be "
+                        + "running, and its result will not be delivered.",
+                }
+            )
+        );
+        if (toolCall.MessageOrderIdx is { } callOrderIdx)
+        {
+            stopped = stopped with { MessageOrderIdx = callOrderIdx + 1 };
+        }
+
+        await AddStoppedTurnRowAsync(stopped, runId);
+        try
+        {
+            await PublishToAllAsync(stopped, LifetimeToken);
+        }
+        catch (OperationCanceledException)
+        {
+            Logger.LogDebug("Disposal cut off the stopped result for {ToolCallId}", toolCall.ToolCallId);
+        }
+    }
+
+    /// <summary>
+    /// Adds a row and waits for the store, because a Stop is often followed at once by disposal. If the
+    /// store fails the row still goes into memory: an unanswered tool call would break the next request.
+    /// </summary>
+    private async Task AddStoppedTurnRowAsync(IMessage message, string runId)
+    {
+        try
+        {
+            await AddDeferredToHistoryAsync(message, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Could not save a row of stopped run {RunId}", runId);
+            AddToHistory(message, runId);
+        }
+    }
+
+    /// <summary>Streams one provider attempt and waits for the tools it dispatched.</summary>
+    private async Task<TurnExecutionResult> StreamTurnAttemptAsync(
+        List<IMessage> messagesToSend,
+        GenerateReplyOptions options,
+        string runId,
+        string generationId,
+        TurnAttemptState attempt,
+        Dictionary<string, ToolCallMessage> dispatched,
+        CancellationToken ct
+    )
+    {
+        try
+        {
+            var stream = await GenerateObservingRetriesAsync(messagesToSend, options, runId, generationId, ct);
 
             await foreach (var msg in stream.WithCancellation(ct))
             {
                 // Only canonical messages enter history (they are already published by
                 // MessagePublishingMiddleware). Fragments are deltas of a value their canonical
-                // message repeats in full, so keeping them buys nothing on a normal turn — and on an
-                // interrupted one it is the difference between an attempt that left no trace and an
-                // attempt that permanently poisoned the transcript with half a sentence. Lifecycle
+                // message repeats in full, so keeping them buys nothing on a normal turn — and on a
+                // retried one it is the difference between an attempt that left no trace and an
+                // attempt that permanently poisoned the transcript with half a sentence. A Stop is the
+                // exception: RecordStoppedTurnAsync keeps that text, marked interrupted. Lifecycle
                 // observation stays unconditional so per-turn message counts are unchanged.
                 //
                 // Defense in depth, and currently unreachable: the loop-owned MessageUpdateJoiner sits
@@ -3001,8 +3360,9 @@ public sealed class MultiTurnAgentLoop
                     // This runs in parallel with LLM streaming and other tool executions.
                     // Pass the run's generationId so deferred entries are tagged consistently —
                     // toolCall.GenerationId is set by the provider/middleware and may be missing.
-                    var executionTask = ExecuteAndPublishToolCallAsync(toolCall, runId, generationId, ct);
+                    var executionTask = ExecuteAndPublishToolCallAsync(toolCall, runId, generationId, attempt, ct);
                     attempt.TrackToolTask(toolCall.ToolCallId, executionTask);
+                    dispatched[toolCall.ToolCallId] = toolCall;
                 }
             }
         }
@@ -3016,9 +3376,9 @@ public sealed class MultiTurnAgentLoop
             // discipline as an interruption applies in case a tool did start before the failure surfaced.
             try
             {
-                await attempt.SettleToolTasksAsync();
+                await attempt.SettleToolTasksAsync().WaitAsync(ct);
             }
-            catch (Exception toolFailure)
+            catch (Exception toolFailure) when (!ct.IsCancellationRequested)
             {
                 Logger.LogWarning(
                     toolFailure,
@@ -3040,9 +3400,9 @@ public sealed class MultiTurnAgentLoop
             // cannot, and the tool's failure is already published to subscribers either way.
             try
             {
-                await attempt.SettleToolTasksAsync();
+                await attempt.SettleToolTasksAsync().WaitAsync(ct);
             }
-            catch (Exception toolFailure)
+            catch (Exception toolFailure) when (!ct.IsCancellationRequested)
             {
                 Logger.LogWarning(
                     toolFailure,
@@ -3090,11 +3450,77 @@ public sealed class MultiTurnAgentLoop
         if (attempt.PendingToolTasks.Count > 0)
         {
             Logger.LogDebug("Awaiting {Count} tool call results", attempt.PendingToolTasks.Count);
-            await attempt.SettleToolTasksAsync();
+
+            // Bound to ct because a Stop no longer cancels the tools: only the wait ends.
+            await attempt.SettleToolTasksAsync().WaitAsync(ct);
         }
 
         return new TurnExecutionResult(attempt);
     }
+
+    /// <summary>
+    /// Calls the provider and returns its stream, broadcasting a transient <c>provider_retry</c> frame for
+    /// every HTTP retry the call makes (#930 P1 item 1) — so a turn stuck behind a rate limit reads as
+    /// "waiting 7 s, retry 1 of 3" instead of as a hang.
+    /// </summary>
+    /// <remarks>
+    /// The listener reaches the client's retry loop through <see cref="HttpRetryScope"/>, not through a
+    /// parameter, so no provider signature changes. It is in scope for the call itself (an agent may send
+    /// eagerly) and for each fetch from the stream (most send lazily, on the first fetch), and out of scope
+    /// while this loop handles a message — a tool's own HTTP retries are not the provider's.
+    /// </remarks>
+    private async Task<IAsyncEnumerable<IMessage>> GenerateObservingRetriesAsync(
+        IEnumerable<IMessage> messagesToSend,
+        GenerateReplyOptions options,
+        string runId,
+        string generationId,
+        CancellationToken ct
+    )
+    {
+        void OnRetry(HttpRetryNotice notice) => PublishProviderRetryFrame(notice, runId, generationId);
+
+        IAsyncEnumerable<IMessage> stream;
+        using (HttpRetryScope.Begin(OnRetry))
+        {
+            stream = await GenerateTurnStreamAsync(messagesToSend, options, ct);
+        }
+
+        return HttpRetryScope.Observe(stream, OnRetry, ct);
+    }
+
+    /// <summary>
+    /// Best-effort and non-blocking, like the usage frame: a publish fault must never fault the retry.
+    /// </summary>
+    private void PublishProviderRetryFrame(HttpRetryNotice notice, string runId, string generationId)
+    {
+        try
+        {
+            var frame = ProviderRetryMessage.FromNotice(notice) with
+            {
+                ThreadId = ThreadId,
+                RunId = runId,
+                GenerationId = generationId,
+                FromAgent = ObservationAgentId(),
+            };
+            _ = PublishToAllAsync(frame, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogDebug(ex, "Failed to publish provider retry frame for run {RunId}", runId);
+        }
+    }
+
+    /// <summary>
+    /// The caching mode of the request that answered: the one a model fallback stamped on its reply, else
+    /// the loop's own. An estimate has no reply yet, so it reads the loop's own.
+    /// </summary>
+    private PromptCachingMode AnsweredPromptCaching(UsageMessage? usage) =>
+        Enum.TryParse<PromptCachingMode>(
+            usage?.Usage.GetExtraProperty<string>(Usage.PromptCachingModeExtraProperty),
+            out var stamped
+        )
+            ? stamped
+            : DefaultOptions.PromptCaching;
 
     /// <summary>
     /// Records one context observation for the generation (#681; spec 679 §4.1–4.2): estimated from the
@@ -3133,6 +3559,7 @@ public sealed class MultiTurnAgentLoop
             var capacity = LifecycleServices.CapacityResolver?.Resolve(modelId);
             var estimated = sameGeneration ? previous!.EstimatedInputTokens : EstimateObservedTokens(request);
             long? measured = usage is null ? null : MeasuredInputTokens(usage.Usage);
+            var caching = AnsweredPromptCaching(usage);
 
             var observation = new ContextObservation
             {
@@ -3150,7 +3577,18 @@ public sealed class MultiTurnAgentLoop
                 // §5.2: the reserve is what the loop asked the model to keep for output; the catalog's
                 // ceiling stands in only when the loop set no budget of its own.
                 ReserveTokens = DefaultOptions.MaxToken ?? capacity?.MaxOutputTokens ?? 0,
-                PromptCachingEnabled = DefaultOptions.PromptCaching != PromptCachingMode.Off,
+                PromptCachingEnabled = caching != PromptCachingMode.Off,
+                // Either side at 1 hour needs a number: the projection keeps the generation's earlier
+                // value when this is null, and that estimate carries the primary's lifetime.
+                PromptCacheTtlSeconds =
+                    caching == PromptCachingMode.AutoOneHour
+                    || DefaultOptions.PromptCaching == PromptCachingMode.AutoOneHour
+                        ? (int)
+                            (
+                                _compaction?.Options.EffectiveCacheTtl(caching)
+                                ?? CompactionOptions.DefaultCacheTtl(caching)
+                            ).TotalSeconds
+                        : null,
                 // The execution view and its active checkpoint arrive with the cut (#683); until then the
                 // request is the whole canonical history.
                 RowsInView = request.Count,
@@ -3298,17 +3736,48 @@ public sealed class MultiTurnAgentLoop
     /// as each tool completes, rather than waiting for all tools to finish.
     /// For deferred handlers, the placeholder is registered with <see cref="_delayed"/>
     /// before publishing so a racing <see cref="ResolveToolCallAsync"/> always finds it.
+    /// A call a deferred-tool provider unwraps is executed, approved and reported as its target from
+    /// here on (see <see cref="UnwrapToolCall"/>).
     /// </summary>
     private async Task<ToolCallResultMessage> ExecuteAndPublishToolCallAsync(
         ToolCallMessage toolCall,
         string runId,
         string generationId,
+        TurnAttemptState attempt,
         CancellationToken ct
     )
     {
         var startedAt = Stopwatch.GetTimestamp();
-        var result = await ExecuteToolCallAsync(toolCall, runId, generationId, ct);
+        (toolCall, var answered) = UnwrapToolCall(toolCall, ct);
+        var pendingSave = new StrongBox<(ToolOutputSpillOptions Spill, ToolCallResult Full)?>();
+        var result = answered ?? await ExecuteToolCallAsync(toolCall, runId, generationId, pendingSave, ct);
         var elapsed = Stopwatch.GetElapsedTime(startedAt);
+
+        if (!attempt.TryClaimToolResult(toolCall.ToolCallId!))
+        {
+            Logger.LogInformation(
+                "Result of tool call {ToolCallId} ({FunctionName}) arrived after the Stop answered it in run {RunId}; dropping it",
+                toolCall.ToolCallId,
+                toolCall.FunctionName,
+                runId
+            );
+            return result;
+        }
+
+        // Claimed, so the Stop will not answer this call: the writes below must land even if it arrives now.
+        var writeCt = LifetimeToken;
+
+        // After the claim, so a result the Stop has already answered saves nothing, and a Stop arriving
+        // during the save cannot replace a finished result.
+        if (pendingSave.Value is { } save)
+        {
+            result = ToResultMessage(
+                toolCall,
+                ToolResultLimits.Apply(
+                    await save.Spill.ApplyAsync(save.Full, Logger, writeCt, ToolResultLimits.MaxResultBytes)
+                )
+            );
+        }
 
         // Stamp ordering onto the result so the client merge/order logic (keyed partly on
         // messageOrderIdx) does not drop it (BUG H3b). The loop publishes tool results out-of-band,
@@ -3349,10 +3818,11 @@ public sealed class MultiTurnAgentLoop
             // Persist synchronously so a webhook-triggered ReplaceMessageAsync cannot race
             // the placeholder's append. If persistence fails, unwind the reservation so a
             // future resolution doesn't find a half-applied state — the exception propagates
-            // up to the run loop and surfaces as a RunFailed.
+            // up to the run loop and surfaces as a RunFailed. After a Stop the run is already
+            // over, so RecordStoppedTurnAsync sees the failed write and answers the call instead.
             try
             {
-                await AddDeferredToHistoryAsync(result, ct);
+                await AddDeferredToHistoryAsync(result, writeCt);
             }
             catch
             {
@@ -3371,10 +3841,10 @@ public sealed class MultiTurnAgentLoop
                     GenerationId = deferredEntry.GenerationId,
                     DeferredAt = DateTimeOffset.FromUnixTimeMilliseconds(deferredAtUnixMs),
                 },
-                ct
+                writeCt
             );
 
-            await PublishToAllAsync(result, ct);
+            await PublishToAllAsync(result, writeCt);
 
             // Told AFTER history and the live publish, so a host that reacts by reading the
             // transcript finds the call it was just told about. Reported here and not from the
@@ -3392,14 +3862,13 @@ public sealed class MultiTurnAgentLoop
             return result;
         }
 
-        await PublishToolCompletedAsync(result, toolCall, runId, generationId, elapsed, wasDeferred: false, ct);
+        await PublishToolCompletedAsync(result, toolCall, runId, generationId, elapsed, wasDeferred: false, writeCt);
 
-        // Non-deferred result. Add text-only version to LLM history (captions are in the
-        // text for id:// referencing); publish full version with ContentBlocks to
-        // subscribers (for image data resolution).
+        // Keep bounded image evidence in this run's provider requests, but never history.
+        RememberToolImages(result, runId);
         var historyResult = result.ContentBlocks != null ? result with { ContentBlocks = null } : result;
-        AddToHistory(historyResult);
-        await PublishToAllAsync(result, ct);
+        AddToHistory(historyResult, runId);
+        await PublishToAllAsync(result, writeCt);
 
         Logger.LogDebug(
             "Tool result for {ToolCallId}: {ResultPreview}",
@@ -3408,6 +3877,158 @@ public sealed class MultiTurnAgentLoop
         );
 
         return result;
+    }
+
+    /// <summary>
+    /// Gives each deferred-tool provider the chance to turn <paramref name="toolCall"/> into a call of another
+    /// registered tool, BEFORE handler lookup and approval, so everything downstream (handler, approval,
+    /// argument guard, result, lifecycle, deferred entry) sees the real tool under the same ToolCallId.
+    /// </summary>
+    /// <remarks>
+    /// The model's own call is already in history and stays as it was sent. A refusal, or a provider that
+    /// throws, answers the call with an error result for the wrapper itself: nothing is looked up, approved
+    /// or run, the same as for an unknown function. With no deferred provider this returns the call as is.
+    /// </remarks>
+    /// <returns>The call to execute, and the result to use instead of executing it, if any.</returns>
+    private (ToolCallMessage Call, ToolCallResultMessage? Answered) UnwrapToolCall(
+        ToolCallMessage toolCall,
+        CancellationToken ct
+    )
+    {
+        var wrapperName = toolCall.FunctionName ?? string.Empty;
+        foreach (var deferred in _deferredTools)
+        {
+            ToolCallUnwrap? unwrap;
+            try
+            {
+                unwrap = deferred.TryUnwrap(wrapperName, toolCall.FunctionArgs ?? "{}");
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                // Same shape as a handler that throws: the model sees why its call did not run, and the run
+                // goes on. Nothing was looked up or approved.
+                Logger.LogWarning(
+                    ex,
+                    "{WrapperName} unwrap failed for {ToolCallId}; returning an error without running anything",
+                    wrapperName,
+                    toolCall.ToolCallId
+                );
+                return (
+                    toolCall,
+                    BuildErrorResultMessage(
+                        toolCall,
+                        JsonSerializer.Serialize(new { error = ex.Message }),
+                        UnwrapFailedCode
+                    )
+                );
+            }
+
+            if (unwrap is null)
+            {
+                continue;
+            }
+
+            if (unwrap.IsRefusal)
+            {
+                Logger.LogWarning(
+                    "{WrapperName} refused {ToolCallId} before approval: {ErrorCode} on thread {ThreadId}",
+                    wrapperName,
+                    toolCall.ToolCallId,
+                    unwrap.ErrorCode,
+                    ThreadId
+                );
+                return (toolCall, BuildErrorResultMessage(toolCall, unwrap.ErrorJson, unwrap.ErrorCode));
+            }
+
+            Logger.LogInformation(
+                "{WrapperName} unwrapped {ToolCallId} {ToolName} on thread {ThreadId}",
+                wrapperName,
+                toolCall.ToolCallId,
+                unwrap.FunctionName,
+                ThreadId
+            );
+            return (toolCall with { FunctionName = unwrap.FunctionName, FunctionArgs = unwrap.ArgumentsJson }, null);
+        }
+
+        return (toolCall, null);
+    }
+
+    private void RememberToolImages(ToolCallResultMessage result, string runId)
+    {
+        if (result.ToolCallId is null || result.ContentBlocks is null)
+        {
+            return;
+        }
+
+        lock (_toolImagesLock)
+        {
+            if (_toolImagesRunId != runId)
+            {
+                return;
+            }
+            List<ToolResultContentBlock> images = [];
+            foreach (var image in result.ContentBlocks.OfType<ImageToolResultBlock>())
+            {
+                var bytes = Encoding.UTF8.GetByteCount(image.Data);
+                if (
+                    bytes > 4 * 1024 * 1024
+                    || bytes > MaxToolImageBytes - _toolImageBytes
+                    || image.MimeType is not ("image/png" or "image/jpeg" or "image/webp" or "image/gif")
+                )
+                {
+                    Logger.LogWarning(
+                        "Tool image for {ToolCallId} omitted from provider request: unsupported MIME or image budget",
+                        result.ToolCallId
+                    );
+                    continue;
+                }
+                images.Add(image);
+                _toolImageBytes += bytes;
+            }
+            if (images.Count > 0)
+            {
+                _toolImages[result.ToolCallId] = images;
+            }
+        }
+    }
+
+    private void AddToolImagesToRequest(List<IMessage> messages)
+    {
+        lock (_toolImagesLock)
+        {
+            for (var i = 0; i < messages.Count; i++)
+            {
+                if (
+                    messages[i] is ToolCallResultMessage single
+                    && single.ToolCallId is { } id
+                    && _toolImages.TryGetValue(id, out var images)
+                )
+                {
+                    messages[i] = single with { ContentBlocks = images };
+                }
+                else if (messages[i] is ToolsCallResultMessage batch)
+                {
+                    messages[i] = batch with
+                    {
+                        ToolCallResults =
+                        [
+                            .. batch.ToolCallResults.Select(r =>
+                                r.ToolCallId is { } callId && _toolImages.TryGetValue(callId, out var blocks)
+                                    ? r with
+                                    {
+                                        ContentBlocks = blocks,
+                                    }
+                                    : r
+                            ),
+                        ],
+                    };
+                }
+            }
+        }
     }
 
     /// <summary>
@@ -3484,6 +4105,7 @@ public sealed class MultiTurnAgentLoop
         ToolCallMessage toolCall,
         string runId,
         string generationId,
+        StrongBox<(ToolOutputSpillOptions Spill, ToolCallResult Full)?> pendingSave,
         CancellationToken ct
     )
     {
@@ -3555,7 +4177,7 @@ public sealed class MultiTurnAgentLoop
                             {
                                 error = withdrawnText,
                                 code = withdrawnCode,
-                                available_functions = _toolHandlers.Keys.ToArray(),
+                                available_functions = AdvertisedFunctionNames(),
                             }
                         ),
                         withdrawnCode
@@ -3571,15 +4193,25 @@ public sealed class MultiTurnAgentLoop
                     string.Join(", ", _toolHandlers.Keys)
                 );
 
+                var available = AdvertisedFunctionNames();
                 return BuildErrorResultMessage(
                     toolCall,
-                    JsonSerializer.Serialize(
-                        new
-                        {
-                            error = $"Unknown function: {toolCall.FunctionName}",
-                            available_functions = _toolHandlers.Keys.ToArray(),
-                        }
-                    )
+                    available.Contains(SearchToolName, StringComparer.Ordinal)
+                        ? JsonSerializer.Serialize(
+                            new
+                            {
+                                error = $"Unknown function: {toolCall.FunctionName}",
+                                available_functions = available,
+                                hint = UnlistedToolsHint,
+                            }
+                        )
+                        : JsonSerializer.Serialize(
+                            new
+                            {
+                                error = $"Unknown function: {toolCall.FunctionName}",
+                                available_functions = available,
+                            }
+                        )
                 );
             }
 
@@ -3621,7 +4253,11 @@ public sealed class MultiTurnAgentLoop
                 );
             }
 
-            var ctx = new ToolCallContext { ToolCallId = toolCall.ToolCallId };
+            var ctx = new ToolCallContext
+            {
+                ToolCallId = toolCall.ToolCallId,
+                CanSaveLargeOutput = SpillFor(toolCall.FunctionName) != null,
+            };
 
             // Truncation guard: when the provider hits its per-turn output ceiling it stops with
             // stop_reason=max_tokens and cuts the streaming tool_use argument JSON off mid-string (or
@@ -3654,11 +4290,17 @@ public sealed class MultiTurnAgentLoop
                 );
             }
 
-            var result = await handler(prepared.Arguments.Json, ctx, ct);
+            // A call still queued here when the Stop lands has already been answered as stopped, so it
+            // must not start.
+            ct.ThrowIfCancellationRequested();
 
-            return BuildResultMessage(toolCall, result);
+            // The agent's lifetime, not the run: a Stop ends the turn but leaves a running tool alone (#930
+            // item 11). Disposal is what cancels it.
+            var result = await handler(prepared.Arguments.Json, ctx, LifetimeToken);
+
+            return BuildResultMessage(toolCall, result, pendingSave);
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested || LifetimeToken.IsCancellationRequested)
         {
             // Caller-initiated cancellation (shutdown, run abort) must propagate — converting
             // it into an LLM-visible error message would silently swallow the abort and let
@@ -3700,21 +4342,55 @@ public sealed class MultiTurnAgentLoop
         }
     }
 
-    private ToolCallResultMessage BuildResultMessage(ToolCallMessage toolCall, ToolHandlerResult result)
+    /// <summary>The save settings for <paramref name="toolName"/>, or null when its results are not saved.</summary>
+    private ToolOutputSpillOptions? SpillFor(string? toolName) =>
+        ToolOutputSpill?.AppliesTo(toolName) == true ? ToolOutputSpill : null;
+
+    /// <summary>
+    /// Builds the bounded result of a tool's own return and leaves the full text in
+    /// <paramref name="pendingSave"/> for <see cref="ExecuteAndPublishToolCallAsync"/> to save once it
+    /// holds the result claim.
+    /// </summary>
+    /// <remarks>
+    /// Saving happens only for a tool's own return. A deferred resolution is deliberately left out:
+    /// its bounded text is the fingerprint that tells a redelivery from a conflict, and a saved path
+    /// that differs per delivery would turn an identical redelivery into a conflict.
+    /// </remarks>
+    private ToolCallResultMessage BuildResultMessage(
+        ToolCallMessage toolCall,
+        ToolHandlerResult result,
+        StrongBox<(ToolOutputSpillOptions Spill, ToolCallResult Full)?> pendingSave
+    )
     {
+        // Full text first: the bound would otherwise cut it before it could be saved.
+        var spill = SpillFor(toolCall.FunctionName);
         var tcr = ToolCallResultBuilder.FromHandlerResult(
             result,
             toolCall.ToolCallId,
-            ToolResultLimits,
+            spill == null ? ToolResultLimits : ToolResultLimits.Unbounded,
             toolCall.FunctionName
         );
-        return ToolCallResultMessage.FromToolCallResult(
-            tcr,
+        if (spill != null && !tcr.IsDeferred)
+        {
+            pendingSave.Value = (spill, tcr);
+        }
+
+        return ToResultMessage(toolCall, ToolResultLimits.Apply(tcr));
+    }
+
+    private static ToolCallResultMessage ToResultMessage(ToolCallMessage toolCall, ToolCallResult result) =>
+        ToolCallResultMessage.FromToolCallResult(
+            result,
             role: Role.User,
             fromAgent: toolCall.FromAgent,
             generationId: toolCall.GenerationId
         );
-    }
+
+    /// <summary>
+    /// The tool names the model is sent, for an error that lists what it may call. Not the handler keys: a tool a
+    /// deferred-tool provider hides still has a handler, and an error must not advertise it.
+    /// </summary>
+    private string[] AdvertisedFunctionNames() => [.. _toolContracts().Select(c => c.Name)];
 
     /// <summary>
     /// Builds the error result the model gets back for a call that never ran (unknown function,
@@ -3857,8 +4533,12 @@ public sealed class MultiTurnAgentLoop
         // Canonical form first. The bounded text is what history stores and replays, so it — not
         // the raw delivery — drives the fingerprint, the identical-redelivery check and the
         // conflict decision. A byte-equal redelivery bounds to the same text and stays idempotent.
+        var delivered = result;
         var truncated = TryBoundResolution(toolCallId, ref result, ref contentBlocks, out var originalBytes);
         var fingerprint = ComputeResolutionFingerprint(result, isError);
+
+        // A resolution saved before cut JSON became an object holds the plain cut of this same delivery.
+        var legacyResult = truncated ? ToolResultLimits.BoundAsPlainText(delivered) : null;
 
         // Claim the ending BEFORE the coordinator is asked, so the two orders are symmetric: whichever
         // caller reaches the latch first decides, and the other reads that decision instead of racing
@@ -3897,6 +4577,7 @@ public sealed class MultiTurnAgentLoop
             return await ResolveUnclaimedAsync(
                 toolCallId,
                 result,
+                legacyResult,
                 isError,
                 contentBlocks,
                 truncated,
@@ -3910,10 +4591,12 @@ public sealed class MultiTurnAgentLoop
             pending!,
             toolCallId,
             result,
+            legacyResult,
             isError,
             contentBlocks,
             truncated,
             originalBytes,
+            isEarlySettle,
             ct
         );
     }
@@ -3964,10 +4647,12 @@ public sealed class MultiTurnAgentLoop
         ResolvingDeferral pending,
         string toolCallId,
         string result,
+        string? legacyResult,
         bool isError,
         IList<ToolResultContentBlock>? contentBlocks,
         bool truncated,
         int? originalBytes,
+        bool isEarlySettle,
         CancellationToken ct
     )
     {
@@ -3980,6 +4665,18 @@ public sealed class MultiTurnAgentLoop
                 pending.ChildRunId,
                 ct
             );
+
+            // A record saved before cut JSON became an object holds the fingerprint of the plain cut.
+            // The store only compares here: a call that is already resolved is never written again.
+            if (durable == DeferredResolutionOutcome.Conflict && legacyResult != null)
+            {
+                durable = await Lifecycle.TryResolveDeferredToolCallAsync(
+                    toolCallId,
+                    ComputeResolutionFingerprint(legacyResult, isError),
+                    pending.ChildRunId,
+                    ct
+                );
+            }
         }
         catch (OperationCanceledException ex) when (ct.IsCancellationRequested)
         {
@@ -4131,9 +4828,13 @@ public sealed class MultiTurnAgentLoop
 
         var cause = _delayed.CompleteResolve(pending, newMessage);
 
-        // Settled: answered, cancelled, or redirected. One call for every way a question stops
-        // waiting, because every one of them commits through CompleteResolve.
-        SettleQuestionIfPending(pending.Entry);
+        // Settled: answered or cancelled. An early settle is the one CompleteResolve that does not end
+        // the wait for the HUMAN: the question stays answerable, and its answer is redirected into the
+        // conversation later — RedirectAnswerToConversationAsync reports the settle when that lands.
+        if (!isEarlySettle)
+        {
+            SettleQuestionIfPending(pending.Entry.FunctionName, toolCallId);
+        }
 
         Logger.LogInformation(
             "Tool call {ToolCallId} resolved (was deferred for {ElapsedMs}ms)",
@@ -4357,6 +5058,7 @@ public sealed class MultiTurnAgentLoop
     private async Task<(ResolveToolCallOutcome Outcome, Exception? Failure)> ResolveUnclaimedAsync(
         string toolCallId,
         string result,
+        string? legacyResult,
         bool isError,
         IList<ToolResultContentBlock>? contentBlocks,
         bool truncated,
@@ -4381,7 +5083,7 @@ public sealed class MultiTurnAgentLoop
                         return existing;
                     }
 
-                    if (existing.Result == result && existing.IsError == isError)
+                    if ((existing.Result == result || existing.Result == legacyResult) && existing.IsError == isError)
                     {
                         noOp = true;
                         return existing;
@@ -4461,10 +5163,12 @@ public sealed class MultiTurnAgentLoop
             pending!,
             toolCallId,
             result,
+            legacyResult,
             isError,
             contentBlocks,
             truncated,
             originalBytes,
+            isEarlySettle,
             ct
         );
     }
@@ -4571,6 +5275,10 @@ public sealed class MultiTurnAgentLoop
             "Tool call {ToolCallId} was settled early; its answer was injected into the conversation instead",
             toolCallId
         );
+
+        // The human's wait ends here, not at the early settle: until this turn existed the question was
+        // still answerable, and the host kept showing it.
+        SettleQuestionIfPending(ToolNameOf(toolCallId), toolCallId);
         return (ResolveToolCallOutcome.Resolved, null);
     }
 
@@ -4696,11 +5404,11 @@ public sealed class MultiTurnAgentLoop
     /// Tells the host's <see cref="IPendingQuestionObserver"/> that an <c>AskUserQuestion</c> has
     /// stopped waiting. Same guards as <see cref="RaiseQuestionIfPending"/>.
     /// </summary>
-    private void SettleQuestionIfPending(DeferredEntry entry)
+    private void SettleQuestionIfPending(string? functionName, string toolCallId)
     {
         if (
             _pendingQuestionObserver is not { } observer
-            || !string.Equals(entry.FunctionName, AskUserQuestionToolProvider.ToolName, StringComparison.Ordinal)
+            || !string.Equals(functionName, AskUserQuestionToolProvider.ToolName, StringComparison.Ordinal)
         )
         {
             return;
@@ -4708,13 +5416,23 @@ public sealed class MultiTurnAgentLoop
 
         try
         {
-            observer.OnQuestionSettled(ThreadId, entry.ToolCallId);
+            observer.OnQuestionSettled(ThreadId, toolCallId);
         }
         catch (Exception ex)
         {
-            Logger.LogWarning(ex, "Pending-question observer threw settling tool call {ToolCallId}", entry.ToolCallId);
+            Logger.LogWarning(ex, "Pending-question observer threw settling tool call {ToolCallId}", toolCallId);
         }
     }
+
+    /// <summary>
+    /// The tool <paramref name="toolCallId"/> called, read from history. Only needed once the call is
+    /// no longer deferred, when the deferral registry has already forgotten it.
+    /// </summary>
+    private string? ToolNameOf(string toolCallId) =>
+        GetHistorySnapshot()
+            .OfType<ToolCallMessage>()
+            .LastOrDefault(tc => string.Equals(tc.ToolCallId, toolCallId, StringComparison.Ordinal))
+            ?.FunctionName;
 
     /// <summary>
     /// Returns the set of tool calls currently deferred (awaiting external resolution).
@@ -4740,6 +5458,71 @@ public sealed class MultiTurnAgentLoop
         return Task.FromResult<IReadOnlyList<DeferredToolCallInfo>>(snapshot);
     }
 
+    /// <summary>
+    /// Whether this loop, or any sub-agent under it, holds work that only this process can finish: work
+    /// of its own (<see cref="HasOwnLiveWork"/>), or a sub-agent that is queued or running (see
+    /// <see cref="SubAgentManager.HasLiveWorkAsync"/>). Freeing the loop would lose that work, because its
+    /// runtime half is not persisted (#830). A disposed loop holds nothing.
+    /// </summary>
+    public async ValueTask<bool> HasLiveWorkAsync(CancellationToken ct = default)
+    {
+        if (IsDisposed)
+        {
+            return false;
+        }
+
+        return HasOwnLiveWork || (SubAgentManager is { } manager && await manager.HasLiveWorkAsync(ct));
+    }
+
+    /// <summary>
+    /// Whether this loop itself, not counting its sub-agents, holds work that only this process can
+    /// finish (#830): a deferred tool call (a parked <c>Wait</c>, an unanswered <c>AskUserQuestion</c>);
+    /// and, while the run loop is alive and not frozen, an armed <c>Wait</c>, whose trigger would be
+    /// cancelled with the loop, a turn it still owes (a queued input, or a resolved call's continuation),
+    /// an operator's manual compaction that is queued or running until its result is saved (no run id
+    /// marks it, #869), or a run in progress. Synchronous, so the pool can read it under its per-thread lock.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A frozen loop runs none of the latter until it is unfrozen, and the host that froze it (the review
+    /// slot reaper) is done with it. A loop whose run loop has ended (it failed) never runs them. Counting
+    /// them would keep either loaded for ever. Unloaded, it comes back running, unfrozen, and without that
+    /// owed turn, as after a host restart.
+    /// </para>
+    /// <para>
+    /// The reads follow the order work moves in: a wait delivers into the input queue or a deferred call,
+    /// a deferred call resolves into a queued continuation, and input or a continuation becomes a run. So
+    /// work that moves on between two reads is caught by the later one. A manual compaction needs no place
+    /// in that order: it reads as live from its request until its result is saved, and a run that claims
+    /// it keeps its run id throughout.
+    /// </para>
+    /// </remarks>
+    public bool HasOwnLiveWork
+    {
+        get
+        {
+            if (IsDisposed)
+            {
+                return false;
+            }
+
+            if (!_delayed.IsEmpty)
+            {
+                return true;
+            }
+
+            if (!IsRunning || IsFrozen)
+            {
+                return false;
+            }
+
+            return _triggerRuntime?.HasPendingWaits == true
+                || HasPendingLoopWork
+                || _compaction is { IsManualActive: true }
+                || CurrentRunId != null;
+        }
+    }
+
     /// <inheritdoc />
     /// <summary>
     ///     Persists a row and tells the compaction runtime the id it got, so the runtime can place the
@@ -4763,22 +5546,35 @@ public sealed class MultiTurnAgentLoop
             return Task.CompletedTask;
         }
 
-        var append = AppendPersistedAsync(persisted, ct);
-        _compaction.TrackPersisted(message, persisted.Id, append);
-        return append;
+        // A provider can repeat a call id, and the store refuses a second row under an id it already holds.
+        // Rows are saved in order, so that refusal would hold back every later row (#950). Only a deferred
+        // result is addressed by its call id afterwards, so an ordinary result gets an id of its own.
+        if (message is ToolCallResultMessage { IsDeferred: false })
+        {
+            persisted = persisted with { Id = Guid.NewGuid().ToString("N") };
+        }
+
+        _compaction.TrackPersisted(message, persisted.Id);
+        return _compaction.Saver!.Enqueue(persisted);
     }
 
-    private async Task AppendPersistedAsync(PersistedMessage persisted, CancellationToken ct)
-    {
-        try
-        {
-            await Store!.AppendMessagesAsync(ThreadId, [persisted], ct);
-        }
-        catch (Exception ex)
-        {
-            Logger.LogWarning(ex, "Failed to persist message");
-        }
-    }
+    /// <inheritdoc />
+    protected override Task AppendDeferredPlaceholderAsync(PersistedMessage persisted, CancellationToken ct) =>
+        _compaction?.Saver is { } saver
+            ? saver.SaveNowAsync(persisted, ct)
+            : base.AppendDeferredPlaceholderAsync(persisted, ct);
+
+    /// <inheritdoc />
+    protected override Task FlushPendingSavesAsync() => _compaction?.Saver?.FlushAsync() ?? Task.CompletedTask;
+
+    /// <inheritdoc />
+    /// <remarks>
+    ///     A row queued on the saver completes only once it is durable, which a refusing store can put off for
+    ///     good. A drain stops at a row that still cannot be written, so a refusing store costs a run's
+    ///     completion one more attempt instead of holding it.
+    /// </remarks>
+    protected override Task WaitForIssuedSavesAsync() =>
+        _compaction?.Saver is { } saver ? saver.DrainAsync() : base.WaitForIssuedSavesAsync();
 
     private IReadOnlyList<AgentRef> RosterForCompaction() =>
         SubAgentManager is null
@@ -4817,10 +5613,13 @@ public sealed class MultiTurnAgentLoop
     protected override async Task OnHistoryRestoredAsync(IReadOnlyList<IMessage> messages, CancellationToken ct)
     {
         // Pair the restored rows with the store's and reconcile compaction state before anything
-        // else reads the history: the view the first turn builds depends on it.
+        // else reads the history: the view the first turn builds depends on it. Pair the history as
+        // restored, not the loaded rows: restore appends a renumbered copy of a row whose stored order
+        // went backwards within its generation (rows commit out of order), identities are tracked by
+        // reference, and an unidentified copy made every compaction of the thread answer watermark_drift.
         if (_compaction is not null)
         {
-            await _compaction.TrackRestoredAsync(messages ?? [], ct);
+            await _compaction.TrackRestoredAsync(GetHistorySnapshot(), ct);
         }
 
         // Rebuild the deferred registry from persisted history. Each ToolCallResultMessage
@@ -5089,13 +5888,40 @@ public sealed class MultiTurnAgentLoop
     /// history. This is deliberately separate from the block-wait reconcile in
     /// <see cref="OnHistoryRestoredAsync"/>, which legitimately needs restored message history
     /// and therefore does not run for message-less threads.
+    /// <para>
+    /// Finished sub-agents are registered again here too (#868), so the rebuilt loop lists them and can
+    /// message them from its first run. The order against the notify waits is not load-bearing.
+    /// </para>
     /// </remarks>
     protected override async Task OnThreadRecoveredAsync(CancellationToken ct)
     {
+        await RestoreFinishedSubAgentsAsync(ct);
+
         if (_triggerRuntime != null)
         {
             await _triggerRuntime.RestoreNotifyWaitsAsync(ct);
         }
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// Retries a finished-sub-agent restore that a cancelled start left partway (#868). The restore skips
+    /// a sub-agent already registered, so the retry registers only the ones still missing.
+    /// </remarks>
+    protected override Task OnRunStartingAsync(CancellationToken ct) =>
+        _finishedSubAgentsRestorePending ? RestoreFinishedSubAgentsAsync(ct) : Task.CompletedTask;
+
+    private async Task RestoreFinishedSubAgentsAsync(CancellationToken ct)
+    {
+        if (SubAgentManager is not { } subAgents)
+        {
+            return;
+        }
+
+        // Cleared only once the restore completes, so a cancelled one is retried by the next start.
+        _finishedSubAgentsRestorePending = true;
+        _ = await subAgents.RestoreFinishedAgentsAsync(ct);
+        _finishedSubAgentsRestorePending = false;
     }
 
     /// <summary>True when this loop accepts <see cref="RequestCompactionAsync"/>: compaction mode is Compact and it has a store.</summary>
@@ -5136,6 +5962,77 @@ public sealed class MultiTurnAgentLoop
         catch (Exception ex) when (!IsRunCancellation(ex, ct))
         {
             Logger.LogWarning(ex, "Manual compaction for thread {ThreadId} failed on the idle loop", ThreadId);
+        }
+    }
+
+    /// <inheritdoc />
+    public bool IsFrozen
+    {
+        get
+        {
+            lock (_freezeLock)
+            {
+                return _frozenGate != null;
+            }
+        }
+    }
+
+    /// <inheritdoc />
+    public void Freeze()
+    {
+        lock (_freezeLock)
+        {
+            // Idempotent: a second freeze keeps the existing gate so one unfreeze releases exactly it.
+            _frozenGate ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+        Logger.LogInformation("Conversation {ThreadId} frozen", ThreadId);
+    }
+
+    /// <inheritdoc />
+    public void Unfreeze()
+    {
+        TaskCompletionSource<bool>? gate;
+        lock (_freezeLock)
+        {
+            gate = _frozenGate;
+            _frozenGate = null;
+        }
+
+        if (gate == null)
+        {
+            return; // Not frozen: no-op.
+        }
+
+        _ = gate.TrySetResult(true);
+        Logger.LogInformation("Conversation {ThreadId} unfrozen", ThreadId);
+        // A continuation (delayed cause, or an input that arrived while frozen) may be waiting with the
+        // loop parked at the freeze gate rather than on the input channel; nudge it so it drains.
+        ScheduleLoopWake();
+    }
+
+    /// <summary>
+    /// Blocks while the loop is frozen, returning as soon as it is unfrozen (or throwing if
+    /// <paramref name="ct"/> is cancelled). A no-op when not frozen. Called at the two continuation choke
+    /// points so a frozen loop captures a completing turn's tool results but does not advance.
+    /// </summary>
+    private async Task WaitWhileFrozenAsync(CancellationToken ct)
+    {
+        while (true)
+        {
+            Task gate;
+            lock (_freezeLock)
+            {
+                if (_frozenGate == null)
+                {
+                    return;
+                }
+
+                gate = _frozenGate.Task;
+            }
+
+            // Unfreeze completes the gate; ct cancels the wait. Re-loop to re-read under the lock in case
+            // a freeze/unfreeze raced between the unlock above and the await.
+            await gate.WaitAsync(ct);
         }
     }
 

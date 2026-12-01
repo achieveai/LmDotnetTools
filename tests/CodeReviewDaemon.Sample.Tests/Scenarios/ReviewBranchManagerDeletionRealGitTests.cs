@@ -8,8 +8,8 @@ using Xunit.Abstractions;
 namespace CodeReviewDaemon.Sample.Tests.Scenarios;
 
 /// <summary>
-/// <see cref="ReviewBranchManager.DeleteReviewBranchAsync"/> against REAL git, mirroring
-/// <see cref="ReviewBranchManagerRealGitTests"/>'s use of <see cref="RealGitFixture"/>. An argv matcher can
+/// <see cref="ReviewBranchManager.DeleteReviewBranchAsync"/> against REAL git, using
+/// <see cref="RealGitFixture"/>. An argv matcher can
 /// script a rejected push and a re-read that happens to disagree with it, but it cannot show the one thing
 /// this method exists for: that <c>--force-with-lease=&lt;ref&gt;:&lt;expect&gt;</c> is a genuine server-side
 /// compare-and-swap that a real <c>receive-pack</c> enforces even when the remote advances between the

@@ -35,13 +35,24 @@ internal sealed class LmStreamingS2SClient
     private readonly string? _sandboxAppId;
     private readonly string? _sandboxAppKey;
 
-    public LmStreamingS2SClient(HttpClient httpClient, string? s2sSecret, string? sandboxAppId, string? sandboxAppKey)
+    // A copy of the conversation listing shared by every client in the process. Without one, each lookup pages the
+    // host's list itself.
+    private readonly ConversationListingCache? _listing;
+
+    public LmStreamingS2SClient(
+        HttpClient httpClient,
+        string? s2sSecret,
+        string? sandboxAppId,
+        string? sandboxAppKey,
+        ConversationListingCache? listing = null
+    )
     {
         _httpClient = httpClient;
         _baseUrl = httpClient.BaseAddress?.ToString() ?? "the configured LmStreaming base URL";
         _s2sSecret = s2sSecret;
         _sandboxAppId = sandboxAppId;
         _sandboxAppKey = sandboxAppKey;
+        _listing = listing;
     }
 
     /// <summary>
@@ -63,7 +74,8 @@ internal sealed class LmStreamingS2SClient
             // Backward compatibility with hosts predating the gateway-catalog envelope.
             JsonValueKind.Array => Deserialize<List<S2SWorkspace>>(body),
             JsonValueKind.Object when document.RootElement.TryGetProperty("workspaces", out var workspaces) =>
-                workspaces.Deserialize<List<S2SWorkspace>>(JsonOptions) ?? [],
+                workspaces.Deserialize<List<S2SWorkspace>>(JsonOptions)
+                    ?? throw new JsonException("The workspace catalog contained a null workspaces list."),
             _ => throw new JsonException("The workspace response was neither an array nor a catalog envelope."),
         };
     }
@@ -78,7 +90,8 @@ internal sealed class LmStreamingS2SClient
         string name,
         string directoryRelPath,
         IReadOnlyList<string> marketplaces,
-        CancellationToken ct
+        CancellationToken ct,
+        IReadOnlyList<AchieveAi.LmDotnetTools.Sandbox.SandboxPluginRef>? pluginSelection = null
     )
     {
         var body = await SendReadAsync(
@@ -89,10 +102,49 @@ internal sealed class LmStreamingS2SClient
                 Name = name,
                 DirectoryRelPath = directoryRelPath,
                 Marketplaces = marketplaces,
+                PluginSelection = pluginSelection,
             },
             ct
         );
         return Deserialize<S2SWorkspace>(body);
+    }
+
+    public async Task<S2SWorkspace> GetWorkspaceAsync(string id, CancellationToken ct) =>
+        Deserialize<S2SWorkspace>(
+            await SendReadAsync(HttpMethod.Get, $"api/workspaces/{Uri.EscapeDataString(id)}", null, ct)
+        );
+
+    public async Task<S2SWorkspace> UpdateWorkspaceAsync(
+        S2SWorkspace workspace,
+        IReadOnlyList<string> marketplaces,
+        bool replaceSelection,
+        IReadOnlyList<AchieveAi.LmDotnetTools.Sandbox.SandboxPluginRef>? pluginSelection,
+        CancellationToken ct
+    )
+    {
+        var payload = new Dictionary<string, object?> { ["marketplaces"] = marketplaces };
+        if (replaceSelection)
+        {
+            payload["pluginSelection"] = pluginSelection;
+            payload["pluginsRevision"] =
+                workspace.PluginsRevision
+                ?? throw new ReviewHostContractException(
+                    "The host did not provide a plugin revision; no edit was sent."
+                );
+        }
+        return Deserialize<S2SWorkspace>(
+            await SendReadAsync(HttpMethod.Put, $"api/workspaces/{Uri.EscapeDataString(workspace.Id)}", payload, ct)
+        );
+    }
+
+    public async Task<JsonElement> GetMarketplaceCatalogAsync(IReadOnlyList<string>? marketplaces, CancellationToken ct)
+    {
+        var query = marketplaces is { Count: > 0 }
+            ? "?marketplaces=" + Uri.EscapeDataString(string.Join(',', marketplaces))
+            : "";
+        var body = await SendReadAsync(HttpMethod.Get, "api/marketplaces" + query, null, ct);
+        using var document = JsonDocument.Parse(body);
+        return document.RootElement.Clone();
     }
 
     /// <summary>
@@ -126,6 +178,118 @@ internal sealed class LmStreamingS2SClient
     /// that stored <c>""</c> would hand each spawn a blank model id instead of leaving it to inherit.
     /// </para>
     /// </summary>
+    public Task<string> ProvisionAsync(
+        string workspaceId,
+        string providerId,
+        string modeId,
+        string? systemPromptAppendix,
+        string? subAgentModelId,
+        string? reasoningEffort,
+        CancellationToken ct
+    ) =>
+        ProvisionAsync(
+            workspaceId,
+            providerId,
+            modeId,
+            systemPromptAppendix,
+            subAgentModelId,
+            reasoningEffort,
+            workingDirectory: null,
+            ct
+        );
+
+    /// <summary>Explicit cwd uses the host's capability-gated WorkingDirectoryRelPath contract.</summary>
+    public Task<string> ProvisionAsync(
+        string workspaceId,
+        string providerId,
+        string modeId,
+        string? systemPromptAppendix,
+        string? subAgentModelId,
+        string? reasoningEffort,
+        string? workingDirectory,
+        CancellationToken ct
+    ) =>
+        ProvisionAsync(
+            workspaceId,
+            providerId,
+            modeId,
+            systemPromptAppendix,
+            subAgentModelId,
+            reasoningEffort,
+            workingDirectory,
+            disableClientTools: false,
+            ct
+        );
+
+    /// <summary>
+    /// <paramref name="disableClientTools"/> provisions a headless conversation: nobody is attached to answer
+    /// <c>AskUserQuestion</c> or see <c>NotifyClient</c>, so the host leaves both out of the whole agent tree.
+    /// Additive like <c>subAgentModelId</c>: a host that predates the field ignores it and keeps both tools.
+    /// </summary>
+    public Task<string> ProvisionAsync(
+        string workspaceId,
+        string providerId,
+        string modeId,
+        string? systemPromptAppendix,
+        string? subAgentModelId,
+        string? reasoningEffort,
+        string? workingDirectory,
+        bool disableClientTools,
+        CancellationToken ct
+    ) =>
+        ProvisionAsync(
+            workspaceId,
+            providerId,
+            modeId,
+            systemPromptAppendix,
+            subAgentModelId,
+            reasoningEffort,
+            workingDirectory,
+            disableClientTools,
+            readOnlyEgress: false,
+            ct
+        );
+
+    /// <summary>
+    /// <paramref name="readOnlyEgress"/> asks the host for a thread whose sandbox may only read ADO and GitHub (GET
+    /// and HEAD). Unlike <c>disableClientTools</c> this is a contract, not a hint: a host that predates the field
+    /// ignores it and would give the thread full egress, and an earlier host narrowed only ADO. So a reply without
+    /// both <c>readOnlyEgressAccepted: true</c> and <c>readOnlyGitHubAccepted: true</c> deletes the thread (best
+    /// effort) and throws <see cref="ReviewHostContractException"/>.
+    /// </summary>
+    public Task<string> ProvisionAsync(
+        string workspaceId,
+        string providerId,
+        string modeId,
+        string? systemPromptAppendix,
+        string? subAgentModelId,
+        string? reasoningEffort,
+        string? workingDirectory,
+        bool disableClientTools,
+        bool readOnlyEgress,
+        CancellationToken ct
+    ) =>
+        ProvisionAsync(
+            workspaceId,
+            providerId,
+            modeId,
+            systemPromptAppendix,
+            subAgentModelId,
+            reasoningEffort,
+            workingDirectory,
+            disableClientTools,
+            readOnlyEgress,
+            dedicatedSandbox: false,
+            ct
+        );
+
+    /// <summary>
+    /// <paramref name="dedicatedSandbox"/> asks the host for a sandbox of this thread's own, jailed to
+    /// <paramref name="workingDirectory"/>: the agent can write only there and reads the rest of the workspace.
+    /// A contract like <c>readOnlyEgress</c>: a host that predates it would run the thread in the workspace's
+    /// shared sandbox, writable everywhere, so an unacknowledged reply throws after a best-effort delete of the
+    /// thread. A failed delete is swallowed, so the thread may outlive the error.
+    /// </summary>
     public async Task<string> ProvisionAsync(
         string workspaceId,
         string providerId,
@@ -133,11 +297,28 @@ internal sealed class LmStreamingS2SClient
         string? systemPromptAppendix,
         string? subAgentModelId,
         string? reasoningEffort,
+        string? workingDirectory,
+        bool disableClientTools,
+        bool readOnlyEgress,
+        bool dedicatedSandbox,
         CancellationToken ct,
-        IReadOnlyDictionary<string, string>? env = null,
-        string? workingDirectoryRelPath = null
+        IReadOnlyDictionary<string, string>? env = null
     )
     {
+        if (dedicatedSandbox && workingDirectory is null)
+        {
+            throw new ArgumentException("A dedicated sandbox needs a working directory.", nameof(workingDirectory));
+        }
+        if (workingDirectory is not null)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(workingDirectory);
+            _ = new AchieveAi.LmDotnetTools.Sandbox.SandboxCommand(["pwd"], workingDirectory);
+            await EnsureWorkingDirectoryContractAsync(ct);
+        }
+        if (dedicatedSandbox)
+        {
+            await EnsureDedicatedSandboxContractAsync(ct);
+        }
         using var response = await ExecuteAsync(
             HttpMethod.Post,
             "api/conversations",
@@ -154,7 +335,10 @@ internal sealed class LmStreamingS2SClient
                 // Values may contain secrets and are deliberately never logged. The host validates the map
                 // before persisting it and applies it only when the conversation's sandbox activates.
                 Env = env is { Count: > 0 } ? env : null,
-                WorkingDirectoryRelPath = workingDirectoryRelPath,
+                WorkingDirectoryRelPath = workingDirectory,
+                DisableClientTools = disableClientTools,
+                ReadOnlyEgress = readOnlyEgress,
+                DedicatedSandbox = dedicatedSandbox,
             },
             ct
         );
@@ -189,7 +373,23 @@ internal sealed class LmStreamingS2SClient
         _ = response.EnsureSuccessStatusCode();
         var body = await response.Content.ReadAsStringAsync(ct);
         var threadId = ReadStringProperty(body, "threadId");
-        if (reasoningEffort is not null && !ReadBoolProperty(body, "reasoningEffortAccepted"))
+        // A contract the host did not acknowledge: it predates the field and ignored it.
+        var unacknowledged =
+            reasoningEffort is not null && !ReadBoolProperty(body, "reasoningEffortAccepted")
+                ? $"The LmStreaming review host at {_baseUrl} did not acknowledge requested root reasoning effort "
+                    + $"'{reasoningEffort}'. Upgrade the review host before running this review."
+            : readOnlyEgress && !ReadBoolProperty(body, "readOnlyEgressAccepted")
+                ? $"The LmStreaming review host at {_baseUrl} did not acknowledge requested read-only egress; "
+                    + $"thread '{threadId}' was not used and its delete was attempted. Upgrade the review host first."
+            // An earlier host narrowed only ADO, so its read-only thread could still push to GitHub.
+            : readOnlyEgress && !ReadBoolProperty(body, "readOnlyGitHubAccepted")
+                ? $"The LmStreaming review host at {_baseUrl} did not acknowledge read-only GitHub egress; "
+                    + $"thread '{threadId}' was not used and its delete was attempted. Upgrade the review host first."
+            : dedicatedSandbox && !ReadBoolProperty(body, "dedicatedSandboxAccepted")
+                ? $"The LmStreaming review host at {_baseUrl} did not acknowledge a dedicated sandbox; "
+                    + $"thread '{threadId}' was not used and its delete was attempted. Upgrade the review host first."
+            : null;
+        if (unacknowledged is not null)
         {
             try
             {
@@ -202,12 +402,13 @@ internal sealed class LmStreamingS2SClient
                 // returned it to the caller.
             }
 
-            throw new ReviewHostContractException(
-                $"The LmStreaming review host at {_baseUrl} did not acknowledge requested root reasoning effort "
-                    + $"'{reasoningEffort}'. Upgrade the review host before running this review."
-            );
+            throw new ReviewHostContractException(unacknowledged);
         }
 
+        _listing?.Apply(
+            threadId,
+            _ => new(threadId, null, workspaceId, modeId, providerId, NowMs(), disableClientTools)
+        );
         return threadId;
     }
 
@@ -220,6 +421,8 @@ internal sealed class LmStreamingS2SClient
             new { Title = title, Preview = preview },
             ct
         );
+        if (title is not null)
+            _listing?.Apply(threadId, row => row is null ? null : row with { Title = title, LastUpdated = NowMs() });
     }
 
     /// <summary>
@@ -244,10 +447,12 @@ internal sealed class LmStreamingS2SClient
 
         if (response.StatusCode == HttpStatusCode.NotFound)
         {
+            _listing?.Apply(threadId, _ => null);
             return false;
         }
 
         _ = response.EnsureSuccessStatusCode();
+        _listing?.Apply(threadId, _ => null);
         return true;
     }
 
@@ -290,6 +495,8 @@ internal sealed class LmStreamingS2SClient
     /// </summary>
     public async Task EnsureHostContractAsync(
         CancellationToken ct,
+        bool requireResponsesCacheWritePricing = false,
+        string? judgeProvider = null,
         bool requireActionToolSuppression = false,
         bool requireWorkflowPublication = false,
         bool requireSandboxEnv = false,
@@ -344,6 +551,19 @@ internal sealed class LmStreamingS2SClient
         if (!ReadBoolProperty(body, "rootReasoningEffort"))
         {
             missing.Add("rootReasoningEffort");
+        }
+        if (requireResponsesCacheWritePricing && !ReadBoolProperty(body, "responsesCacheWritePricing"))
+        {
+            missing.Add("responsesCacheWritePricing");
+        }
+
+        string[]? fallbackSources = null;
+        if (
+            judgeProvider is not null
+            && !TryReadStringArrayProperty(body, "modelFallbackSourceProviders", out fallbackSources)
+        )
+        {
+            missing.Add("modelFallbackSourceProviders");
         }
 
         if (requireActionToolSuppression && !ReadBoolProperty(body, "actionToolSuppression"))
@@ -400,7 +620,121 @@ internal sealed class LmStreamingS2SClient
                     + $"Body: {body}"
             );
         }
+
+        if (judgeProvider is not null && fallbackSources!.Contains(judgeProvider, StringComparer.OrdinalIgnoreCase))
+        {
+            throw new ReviewHostContractException(
+                $"The LmStreaming review host at {_baseUrl} has an available fallback target configured for judge "
+                    + $"provider {judgeProvider}. This target may change the model used for the judgment, so the "
+                    + "judge requires it to be removed before starting. The runner stopped before sending this request."
+            );
+        }
     }
+
+    public async Task EnsureWorkingDirectoryContractAsync(CancellationToken ct)
+    {
+        using var response = await ExecuteAsync(HttpMethod.Get, "api/conversations/capabilities", body: null, ct);
+        if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed)
+        {
+            throw new ReviewHostContractException(
+                "The review host predates explicit conversation cwd. Upgrade it before provisioning; no prompt was sent."
+            );
+        }
+        _ = response.EnsureSuccessStatusCode();
+        var body = await response.Content.ReadAsStringAsync(ct);
+        if (!ReadBoolProperty(body, "conversationWorkingDirectory"))
+        {
+            throw new ReviewHostContractException(
+                "The review host does not advertise explicit conversation cwd. No conversation or prompt was created."
+            );
+        }
+    }
+
+    /// <summary>
+    /// Fails closed unless the host advertises <c>dedicatedSandbox</c>: per-thread sandboxes jailed to the
+    /// thread's working directory, and the <c>sandbox/release</c> route. Read, never probed by a send.
+    /// </summary>
+    public async Task EnsureDedicatedSandboxContractAsync(CancellationToken ct)
+    {
+        using var response = await ExecuteAsync(HttpMethod.Get, "api/conversations/capabilities", body: null, ct);
+        if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed)
+        {
+            throw new ReviewHostContractException(
+                "The review host predates dedicated sandboxes. Upgrade it before reviewing; no prompt was sent."
+            );
+        }
+        _ = response.EnsureSuccessStatusCode();
+        var body = await response.Content.ReadAsStringAsync(ct);
+        if (!ReadBoolProperty(body, "dedicatedSandbox"))
+        {
+            throw new ReviewHostContractException(
+                "The review host does not advertise dedicated sandboxes. No conversation or prompt was created."
+            );
+        }
+    }
+
+    /// <summary>
+    /// Deletes the thread's own sandbox container; its workspace files stay. With
+    /// <paramref name="workingDirectory"/> the thread's next turn is jailed there instead, and a thread that ran in
+    /// the workspace's shared sandbox becomes a dedicated one. The host refuses (409) while the thread runs.
+    /// <para>
+    /// A refusal throws <see cref="ReviewHostContractException"/> naming the status and, when it is
+    /// <c>unknown_thread</c> on a 404 or one of <see cref="KnownReleaseRefusals"/>, the host's code. The rest of the
+    /// host's body is never carried: the runner writes this error to its log, and an upstream body there is arbitrary
+    /// text from another service.
+    /// </para>
+    /// </summary>
+    public async Task ReleaseSandboxAsync(string threadId, string? workingDirectory, CancellationToken ct)
+    {
+        using var response = await ExecuteAsync(
+            HttpMethod.Post,
+            $"api/conversations/{Uri.EscapeDataString(threadId)}/sandbox/release",
+            new { WorkingDirectoryRelPath = workingDirectory },
+            ct
+        );
+        if (!response.IsSuccessStatusCode)
+        {
+            var code = TryReadStringProperty(await response.Content.ReadAsStringAsync(ct), "code");
+            if (response.StatusCode == HttpStatusCode.NotFound)
+            {
+                // The host answers a thread that does not exist, or that this caller cannot see, with its unknown_thread
+                // body, and says only that it was not found.
+                // Any other 404 is a host without this route: one that predates dedicated sandboxes.
+                throw new ReviewHostContractException(
+                    code == "unknown_thread"
+                        ? $"The review host reports the thread '{threadId}' as not found (404, unknown_thread)."
+                        : $"The review host has no sandbox release route (404 for '{threadId}'); it predates dedicated sandboxes."
+                );
+            }
+            var known = code is not null && KnownReleaseRefusals.Contains(code) ? $", {code}" : "";
+            throw new ReviewHostContractException(
+                $"The review host refused to release the sandbox of '{threadId}' ({(int)response.StatusCode}{known})."
+            );
+        }
+        // A plain release (no directory) moves nothing, so there is no directory to confirm: a 200 means the gateway
+        // deleted the thread's container, and the thread keeps its stored directory. Every dedicated thread has one,
+        // set when it was provisioned (ProvisionAsync refuses a dedicated sandbox without a working directory).
+        if (workingDirectory is not null)
+        {
+            var body = await response.Content.ReadAsStringAsync(ct);
+            if (TryReadStringProperty(body, "workingDirectoryRelPath") != workingDirectory)
+            {
+                throw new ReviewHostContractException(
+                    $"The review host did not move '{threadId}' to '{workingDirectory}'."
+                );
+            }
+        }
+    }
+
+    /// <summary>The sandbox release refusal codes the host documents; any other code is dropped from the error.</summary>
+    internal static readonly IReadOnlySet<string> KnownReleaseRefusals = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "sandbox_release_while_running",
+        "sandbox_release_failed",
+        "dedicated_sandbox_required",
+        "working_directory_invalid",
+        "dedicated_sandbox_mode_unsupported",
+    };
 
     /// <summary>
     /// Whether the host takes manual compaction requests (<c>manualCompaction</c> on
@@ -443,6 +777,51 @@ internal sealed class LmStreamingS2SClient
         _ = response.EnsureSuccessStatusCode();
         var body = await response.Content.ReadAsStringAsync(ct);
         return new S2SCompactionResult(ReadStringProperty(body, "requestId"), ReadStringProperty(body, "status"), null);
+    }
+
+    /// <summary>
+    /// Freezes (<paramref name="frozen"/> true) or unfreezes a conversation we own via
+    /// <c>POST api/conversations/{threadId}/freeze|unfreeze</c>. A frozen conversation finishes its in-flight
+    /// turn (capturing tool results) then stops advancing, so a held review slot can be reclaimed safely.
+    /// <para>
+    /// A host that does not know the thread (404) answers <see cref="S2SFreezeResult.Present"/> false — the
+    /// conversation is not running there, which for a reclaim is the same end state as frozen. An agent the
+    /// host refuses to freeze (409, e.g. a provider-owned session) is reported through
+    /// <see cref="S2SFreezeResult.Refusal"/> rather than thrown, so the caller decides.
+    /// </para>
+    /// </summary>
+    public async Task<S2SFreezeResult> SetFrozenAsync(string threadId, bool frozen, CancellationToken ct)
+    {
+        using var response = await ExecuteAsync(
+            HttpMethod.Post,
+            $"api/conversations/{Uri.EscapeDataString(threadId)}/{(frozen ? "freeze" : "unfreeze")}",
+            body: null,
+            ct
+        );
+
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            return new S2SFreezeResult(Present: false, Frozen: false, Refusal: null);
+        }
+
+        if (response.StatusCode is HttpStatusCode.Conflict or HttpStatusCode.Forbidden)
+        {
+            var refusal = await response.Content.ReadAsStringAsync(ct);
+            return new S2SFreezeResult(
+                Present: true,
+                Frozen: false,
+                // A refusal must be reported, never thrown: the body may not be the expected { error } shape
+                // (e.g. a plain text 403 page), so parse defensively and fall back to a generic reason.
+                Refusal: TryReadStringProperty(refusal, "error") ?? "refused"
+            );
+        }
+
+        _ = response.EnsureSuccessStatusCode();
+        var body = await response.Content.ReadAsStringAsync(ct);
+        using var document = JsonDocument.Parse(body);
+        var isFrozen =
+            document.RootElement.TryGetProperty("frozen", out var value) && value.ValueKind is JsonValueKind.True;
+        return new S2SFreezeResult(Present: true, Frozen: isFrozen, Refusal: null);
     }
 
     /// <summary>
@@ -579,6 +958,422 @@ internal sealed class LmStreamingS2SClient
         return active.ValueKind == JsonValueKind.False;
     }
 
+    public async Task EnsureConversationBindingAsync(
+        string threadId,
+        string workspaceId,
+        string providerId,
+        string modeId,
+        CancellationToken ct
+    )
+    {
+        var row =
+            await CurrentConversationAsync(threadId, ct)
+            ?? throw new ReviewHostContractException("Bound conversation metadata was not found; no prompt sent.");
+        if (row.Workspace != workspaceId || row.Provider != providerId || row.Mode != modeId)
+        {
+            throw new ReviewHostContractException(
+                "Bound conversation workspace/provider/mode differs; no prompt sent."
+            );
+        }
+    }
+
+    /// <summary>
+    /// Finds the most recently-updated hosted conversation whose title starts with
+    /// <paramref name="titlePrefix"/> and whose workspace/mode match, or null if none exists. The
+    /// review client stamps each PR's conversation title as <c>{repo}-{pr}-{sha}</c>
+    /// (<see cref="UpdateMetadataAsync"/>), so the host's own conversation list is the durable,
+    /// cross-run PR→conversation mapping — no separate binding store is required. Provider is NOT
+    /// matched here: a re-review may run a different model, and the caller reconciles it via
+    /// <see cref="EnsureConversationReusableAsync"/>. A headless match
+    /// (<see cref="S2SConversationMatch.ClientToolsDisabled"/>) is preferred over a newer one that is not; a
+    /// match that is not headless is still returned when no headless one exists, so the caller can see it.
+    /// </summary>
+    public async Task<S2SConversationMatch?> FindConversationByTitlePrefixAsync(
+        string titlePrefix,
+        string workspaceId,
+        string modeId,
+        CancellationToken ct
+    )
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(titlePrefix);
+        S2SConversationMatch? best = null;
+        var bestUpdated = long.MinValue;
+        foreach (var row in await ListedConversationsAsync(stopAtThread: null, ct))
+        {
+            if (
+                row.Title is null
+                || !row.Title.StartsWith(titlePrefix, StringComparison.Ordinal)
+                || row.Workspace != workspaceId
+                || row.Mode != modeId
+            )
+            {
+                continue;
+            }
+            // A headless match outranks any match that still has the question tools, whatever its age.
+            if (
+                best is null
+                || (
+                    row.ClientToolsDisabled == best.ClientToolsDisabled
+                        ? row.LastUpdated >= bestUpdated
+                        : row.ClientToolsDisabled
+                )
+            )
+            {
+                best = new S2SConversationMatch(row.ThreadId, row.Provider, row.ClientToolsDisabled);
+                bestUpdated = row.LastUpdated;
+            }
+        }
+        return best;
+    }
+
+    /// <summary>
+    /// Whether the listed conversation <paramref name="threadId"/> was provisioned headless, so it has no
+    /// <c>AskUserQuestion</c> or <c>NotifyClient</c>. Null when the listing does not contain the thread. A host
+    /// that predates the <c>clientToolsDisabled</c> field reports every conversation as not headless.
+    /// </summary>
+    public async Task<bool?> GetClientToolsDisabledAsync(string threadId, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(threadId);
+        return (await ListedConversationAsync(threadId, ct))?.ClientToolsDisabled;
+    }
+
+    /// <summary>
+    /// Switches an idle conversation's provider (model) to <paramref name="providerId"/> via
+    /// <c>POST api/conversations/{threadId}/provider</c>. The host allows this only while no run is
+    /// streaming (our re-review case — the conversation is idle between reviews) and preserves the
+    /// thread's workspace and mode.
+    /// </summary>
+    public async Task SwitchProviderAsync(string threadId, string providerId, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(threadId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(providerId);
+        await SendAsync(
+            HttpMethod.Post,
+            $"api/conversations/{Uri.EscapeDataString(threadId)}/provider",
+            new { ProviderId = providerId },
+            ct
+        );
+        _listing?.Apply(threadId, row => row is null ? null : row with { Provider = providerId });
+    }
+
+    /// <summary>
+    /// Reuse-path counterpart to <see cref="EnsureConversationBindingAsync"/>: validates that the
+    /// conversation's bound-for-life workspace and mode match, and if its provider differs from
+    /// <paramref name="providerId"/>, switches it to the current model instead of refusing. Reasoning
+    /// effort is a provision-time property with no switch endpoint, so a reused conversation simply
+    /// continues in its original effort. Never throws on a provider difference.
+    /// </summary>
+    public async Task EnsureConversationReusableAsync(
+        string threadId,
+        string workspaceId,
+        string providerId,
+        string modeId,
+        CancellationToken ct
+    )
+    {
+        var row =
+            await CurrentConversationAsync(threadId, ct)
+            ?? throw new ReviewHostContractException("Reused conversation metadata was not found; no prompt sent.");
+        if (row.Workspace != workspaceId || row.Mode != modeId)
+        {
+            throw new ReviewHostContractException("Reused conversation workspace/mode differs; no prompt sent.");
+        }
+        if (!string.Equals(row.Provider, providerId, StringComparison.Ordinal))
+        {
+            await SwitchProviderAsync(threadId, providerId, ct);
+        }
+    }
+
+    private async Task<ConversationListingCache.Row?> ListedConversationAsync(string threadId, CancellationToken ct) =>
+        (await ListedConversationsAsync(threadId, ct)).FirstOrDefault(row => row.ThreadId == threadId);
+
+    /// <summary>
+    /// <paramref name="threadId"/>'s row as the host lists it now, read past the shared copy, which then takes it.
+    /// A binding check must see the current workspace, mode and provider: another caller may have switched the
+    /// conversation since the copy was fetched, and the copy would pass a binding the host no longer has.
+    /// ReviewRunner holds its per-PR lease; MergeRunner holds its source-ref lease. Both await binding before
+    /// their own writes to the same conversation. This whole-row refresh relies on that ordering rather than
+    /// merging an overlapping own write.
+    /// </summary>
+    private async Task<ConversationListingCache.Row?> CurrentConversationAsync(string threadId, CancellationToken ct)
+    {
+        var current = (await FetchListingAsync(threadId, ct)).FirstOrDefault(row => row.ThreadId == threadId);
+        _listing?.Apply(threadId, cached => cached is null ? null : current);
+        return current;
+    }
+
+    /// <summary>
+    /// The host's conversation listing, newest first, from the shared copy when there is one. Without a copy, a
+    /// lookup for <paramref name="stopAtThread"/> stops paging at the page that holds it.
+    /// </summary>
+    private Task<IReadOnlyList<ConversationListingCache.Row>> ListedConversationsAsync(
+        string? stopAtThread,
+        CancellationToken ct
+    ) =>
+        _listing is null
+            ? FetchListingAsync(stopAtThread, ct)
+            : _listing.RowsAsync(token => FetchListingAsync(null, token), stopAtThread, ct);
+
+    // The host reads every conversation's key for each created-order page, whatever its size, so the largest page
+    // it allows costs the same per call as the smallest and needs a tenth of the calls.
+    private const int ListingPageSize = 1000;
+
+    // The newest conversations a lookup can see. Older ones are reported as not found.
+    private const int ListingWindow = 10000;
+
+    private async Task<IReadOnlyList<ConversationListingCache.Row>> FetchListingAsync(
+        string? stopAtThread,
+        CancellationToken ct
+    )
+    {
+        var listed = new List<ConversationListingCache.Row>();
+        // Pages are read by offset, so a conversation created between two page reads pushes the last row of one
+        // page onto the next and it is listed twice. One row per thread, or a write applied to the first copy
+        // leaves the second one behind.
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (var offset = 0; offset < ListingWindow; offset += ListingPageSize)
+        {
+            var body = await SendReadAsync(
+                HttpMethod.Get,
+                $"api/conversations?limit={ListingPageSize}&offset={offset}&sort=created",
+                body: null,
+                ct
+            );
+            using var document = JsonDocument.Parse(body);
+            var rows = document.RootElement;
+            if (rows.ValueKind != JsonValueKind.Array)
+            {
+                throw new ReviewHostContractException("Conversation metadata listing is invalid.");
+            }
+            foreach (var row in rows.EnumerateArray())
+            {
+                if (ListedString(row, "threadId") is not { } threadId || !seen.Add(threadId))
+                {
+                    continue;
+                }
+                listed.Add(
+                    new(
+                        threadId,
+                        ListedString(row, "title"),
+                        ListedString(row, "workspace"),
+                        ListedString(row, "mode"),
+                        ListedString(row, "provider"),
+                        row.TryGetProperty("lastUpdated", out var lu) && lu.ValueKind == JsonValueKind.Number
+                            ? lu.GetInt64()
+                            : 0,
+                        row.TryGetProperty("clientToolsDisabled", out var flag) && flag.ValueKind == JsonValueKind.True
+                    )
+                );
+                if (threadId == stopAtThread)
+                {
+                    return listed;
+                }
+            }
+            if (rows.GetArrayLength() < ListingPageSize)
+            {
+                break;
+            }
+        }
+        return listed;
+    }
+
+    private static string? ListedString(JsonElement row, string name) =>
+        row.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+    private static long NowMs() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+    public async Task<S2SRunState> GetRunStateAsync(string threadId, CancellationToken ct)
+    {
+        var body = await SendReadAsync(
+            HttpMethod.Get,
+            $"api/conversations/{Uri.EscapeDataString(threadId)}/run-state",
+            body: null,
+            ct
+        );
+        using var document = JsonDocument.Parse(body);
+        var root = document.RootElement;
+        if (
+            !root.TryGetProperty("isInProgress", out var active)
+            || active.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+        )
+        {
+            throw new ReviewHostContractException("The host omitted the global conversation run state.");
+        }
+        var run =
+            root.TryGetProperty("currentRunId", out var value) && value.ValueKind != JsonValueKind.Null
+                ? value.GetString()
+                : null;
+        return new S2SRunState(active.GetBoolean(), run);
+    }
+
+    /// <summary>
+    /// Reads the host's provider catalog (<c>GET api/providers</c>): provider id to its availability now. Ids
+    /// compare case-insensitively, as the host normalizes them.
+    /// </summary>
+    public async Task<IReadOnlyDictionary<string, bool>> GetProvidersAsync(CancellationToken ct)
+    {
+        using var document = JsonDocument.Parse(await SendReadAsync(HttpMethod.Get, "api/providers", null, ct));
+        if (
+            !document.RootElement.TryGetProperty("providers", out var providers)
+            || providers.ValueKind != JsonValueKind.Array
+        )
+        {
+            throw new JsonException("The provider catalog has no providers list.");
+        }
+
+        var catalog = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        foreach (var provider in providers.EnumerateArray())
+        {
+            if (provider.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String)
+            {
+                catalog[id.GetString()!] =
+                    !provider.TryGetProperty("available", out var available)
+                    || available.ValueKind != JsonValueKind.False;
+            }
+        }
+
+        return catalog;
+    }
+
+    /// <summary>
+    ///     Creates user chat mode <paramref name="name"/> from <paramref name="payload"/>, or replaces the one already
+    ///     named so, and returns its id. The host mints mode ids, so the name is the identity. A system mode of that
+    ///     name is refused, never edited. Both requests send <see cref="ChatModeReplacement"/>, so a replaced mode
+    ///     holds exactly what a fresh one would.
+    /// </summary>
+    public async Task<string> EnsureChatModeAsync(string name, JsonObject payload, CancellationToken ct)
+    {
+        payload = ChatModeReplacement(payload);
+        using var modes = JsonDocument.Parse(await SendReadAsync(HttpMethod.Get, "api/chat-modes", null, ct));
+        string? existing = null;
+        foreach (var mode in modes.RootElement.EnumerateArray())
+        {
+            if (!mode.TryGetProperty("name", out var named) || named.GetString() != name)
+            {
+                continue;
+            }
+            if (mode.TryGetProperty("isSystemDefined", out var system) && system.ValueKind == JsonValueKind.True)
+            {
+                throw new InvalidOperationException($"'{name}' is a system chat mode; it is never edited.");
+            }
+            existing = mode.GetProperty("id").GetString();
+            break;
+        }
+        var body = existing is null
+            ? await SendReadAsync(HttpMethod.Post, "api/chat-modes", payload, ct)
+            : await SendReadAsync(HttpMethod.Put, $"api/chat-modes/{Uri.EscapeDataString(existing)}", payload, ct);
+        using var saved = JsonDocument.Parse(body);
+        return saved.RootElement.GetProperty("id").GetString()
+            ?? throw new ReviewHostContractException("The host saved the chat mode but returned no id.");
+    }
+
+    /// <summary>
+    ///     The optional fields of the host's chat-mode body (<c>ChatModeCreateUpdate</c>). An update keeps the stored
+    ///     value of an omitted one, and a create stores null for it.
+    /// </summary>
+    internal static readonly IReadOnlyList<string> S_chatModeOptionalFields =
+    [
+        "description",
+        "enabledTools",
+        "enabledBuiltInTools",
+        "enabledCapabilityTools",
+        "subAgentPrompt",
+        "subAgentPromptPlacement",
+        "subAgentRequiredTools",
+        "subAgentReasoningEffort",
+        "subAgentModelIntelligenceByType",
+        "defaultSubAgentModelIntelligence",
+        "env",
+        "tiers",
+    ];
+
+    // Every field of the host's chat-mode body, by the name the host writes it under.
+    private static readonly IReadOnlyList<string> S_chatModeFields =
+    [
+        "name",
+        "systemPrompt",
+        .. S_chatModeOptionalFields,
+    ];
+
+    /// <summary>
+    ///     A copy of <paramref name="payload"/> with every field under the name the host writes it, and every optional
+    ///     field it omits set to an explicit null, the value a create stores for it. Sent as an update, it replaces the
+    ///     stored mode instead of merging into it.
+    /// </summary>
+    internal static JsonObject ChatModeReplacement(JsonObject payload)
+    {
+        var replacement = new JsonObject();
+        foreach (var (key, value) in payload)
+        {
+            // The host binds field names in any letter case, so "SubAgentPrompt" sets subAgentPrompt. Kept as
+            // written, the null fill below would add a second subAgentPrompt, and a run's check would compare the
+            // stored subAgentPrompt with nothing.
+            var field =
+                S_chatModeFields.FirstOrDefault(name => string.Equals(name, key, StringComparison.OrdinalIgnoreCase))
+                ?? key;
+            if (replacement.ContainsKey(field))
+            {
+                throw new ArgumentException($"The chat mode sets {field} twice, in different letter cases.");
+            }
+            replacement[field] = value?.DeepClone();
+        }
+        foreach (var field in S_chatModeOptionalFields)
+        {
+            if (!replacement.ContainsKey(field))
+            {
+                replacement[field] = null;
+            }
+        }
+        return replacement;
+    }
+
+    /// <summary>Chat mode <paramref name="modeId"/> as the host stores it (<c>GET api/chat-modes/{id}</c>).</summary>
+    public async Task<JsonObject> GetChatModeAsync(string modeId, CancellationToken ct) =>
+        JsonNode.Parse(await SendReadAsync(HttpMethod.Get, $"api/chat-modes/{Uri.EscapeDataString(modeId)}", null, ct))
+            as JsonObject
+        ?? throw new ReviewHostContractException($"The host returned no chat mode object for {modeId}.");
+
+    /// <summary>Whether the host resolves chat mode <paramref name="modeId"/> (<c>GET api/chat-modes/{id}</c>; 404 = no).</summary>
+    public async Task<bool> ModeExistsAsync(string modeId, CancellationToken ct)
+    {
+        using var response = await ExecuteAsync(
+            HttpMethod.Get,
+            $"api/chat-modes/{Uri.EscapeDataString(modeId)}",
+            body: null,
+            ct
+        );
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            return false;
+        }
+
+        _ = response.EnsureSuccessStatusCode();
+        return true;
+    }
+
+    /// <summary>
+    /// Reads the conversation-wide usage and cost aggregate (root plus every descendant) via
+    /// <c>GET api/conversations/{threadId}/usage</c>, as the host serialized it. Returns <c>null</c> when the
+    /// host answers 404: it has recorded no usage for the thread, or does not know it. Any other failure throws.
+    /// </summary>
+    public async Task<JsonElement?> GetUsageAsync(string threadId, CancellationToken ct)
+    {
+        using var response = await ExecuteAsync(
+            HttpMethod.Get,
+            $"api/conversations/{Uri.EscapeDataString(threadId)}/usage",
+            body: null,
+            ct
+        );
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+
+        _ = response.EnsureSuccessStatusCode();
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+        return document.RootElement.Clone();
+    }
+
     /// <summary>
     /// Reads the versioned recursive descendant graph (schema v1) for <paramref name="rootThreadId"/> via
     /// <c>GET api/conversations/{rootThreadId}/subagents?recursive=true</c>, for the S2S review-completion
@@ -599,12 +1394,32 @@ internal sealed class LmStreamingS2SClient
     /// </summary>
     public async Task<ReviewSubAgentTreeSnapshot> GetSubAgentTreeAsync(string rootThreadId, CancellationToken ct)
     {
-        var body = await SendReadAsync(
+        using var response = await ExecuteAsync(
             HttpMethod.Get,
             $"api/conversations/{Uri.EscapeDataString(rootThreadId)}/subagents?recursive=true",
             body: null,
             ct
         );
+        var body = await response.Content.ReadAsStringAsync(ct);
+        if (response.StatusCode == HttpStatusCode.ServiceUnavailable)
+        {
+            try
+            {
+                using var document = JsonDocument.Parse(body);
+                if (
+                    document.RootElement.ValueKind == JsonValueKind.Object
+                    && document.RootElement.TryGetProperty("code", out var code)
+                    && code.ValueKind == JsonValueKind.String
+                    && code.GetString() == "hierarchy_busy"
+                )
+                    throw new HierarchyBusyException();
+            }
+            catch (JsonException)
+            {
+                // An unrecognized error remains an HTTP failure, never a retryable empty tree.
+            }
+        }
+        _ = response.EnsureSuccessStatusCode();
         return ParseSubAgentTree(body);
     }
 
@@ -671,6 +1486,9 @@ internal sealed class LmStreamingS2SClient
         );
         return ParseAgentTranscript(body);
     }
+
+    public sealed class HierarchyBusyException()
+        : HttpRequestException("Hierarchy discovery is temporarily busy.", null, HttpStatusCode.ServiceUnavailable);
 
     // ── HTTP plumbing ────────────────────────────────────────────────────────────────────────────
 
@@ -786,10 +1604,60 @@ internal sealed class LmStreamingS2SClient
         throw new InvalidOperationException($"Server response did not contain a '{propertyName}' string. Body: {body}");
     }
 
+    /// <summary>
+    /// Like <see cref="ReadStringProperty"/> but returns null instead of throwing when the body is not JSON or
+    /// the property is missing. Used for refusal bodies, which must be surfaced, not thrown.
+    /// </summary>
+    private static string? TryReadStringProperty(string body, string propertyName)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.TryGetProperty(propertyName, out var value) && value.ValueKind == JsonValueKind.String)
+            {
+                var text = value.GetString();
+                if (!string.IsNullOrEmpty(text))
+                {
+                    return text;
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            // Non-JSON refusal body (e.g. a plain 403/409 page); caller falls back to a generic reason.
+        }
+
+        return null;
+    }
+
     private static bool ReadBoolProperty(string body, string propertyName)
     {
         using var doc = JsonDocument.Parse(body);
         return doc.RootElement.TryGetProperty(propertyName, out var value) && value.ValueKind == JsonValueKind.True;
+    }
+
+    private static bool TryReadStringArrayProperty(string body, string propertyName, out string[]? values)
+    {
+        values = null;
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (
+                !doc.RootElement.TryGetProperty(propertyName, out var value)
+                || value.ValueKind != JsonValueKind.Array
+                || value.EnumerateArray().Any(item => item.ValueKind != JsonValueKind.String)
+            )
+            {
+                return false;
+            }
+
+            values = [.. value.EnumerateArray().Select(item => item.GetString()!)];
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
     private static T Deserialize<T>(string body)
@@ -983,6 +1851,7 @@ internal sealed class LmStreamingS2SClient
         var messages = new List<ReviewAgentTranscriptEntry>(root.GetArrayLength());
         foreach (var element in root.EnumerateArray())
         {
+            var messageJson = OptionalString(element, "messageJson");
             messages.Add(
                 new ReviewAgentTranscriptEntry(
                     MessageType: OptionalString(element, "messageType") ?? string.Empty,
@@ -992,12 +1861,40 @@ internal sealed class LmStreamingS2SClient
                     && ts.ValueKind == JsonValueKind.Number
                         ? DateTimeOffset.FromUnixTimeMilliseconds(ts.GetInt64())
                         : null,
-                    Body: ExtractTranscriptBody(OptionalString(element, "messageJson"))
+                    Body: ExtractTranscriptBody(messageJson),
+                    ToolCallId: ExtractToolCallId(messageJson)
                 )
             );
         }
 
         return messages;
+    }
+
+    /// <summary>
+    /// Reads the <c>tool_call_id</c> of a tool call or tool result payload, or null when there is none or the
+    /// payload is not a JSON object. A reader that pairs calls with results treats null as unreadable.
+    /// </summary>
+    private static string? ExtractToolCallId(string? messageJson)
+    {
+        if (string.IsNullOrWhiteSpace(messageJson) || !messageJson.Contains("tool_call_id", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(messageJson);
+            return
+                doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("tool_call_id", out var id)
+                && id.ValueKind == JsonValueKind.String
+                ? id.GetString()
+                : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 
     /// <summary>
@@ -1037,12 +1934,12 @@ internal sealed class LmStreamingS2SClient
 }
 
 /// <summary>A workspace as returned by the review host's <c>api/workspaces</c> list/create endpoints.</summary>
-internal sealed record S2SWorkspace(
-    string Id,
-    string Name,
-    string DirectoryRelPath,
-    IReadOnlyList<string> Marketplaces
-);
+internal sealed record S2SWorkspace(string Id, string Name, string DirectoryRelPath, IReadOnlyList<string> Marketplaces)
+{
+    public bool IsSystemDefined { get; init; }
+    public IReadOnlyList<AchieveAi.LmDotnetTools.Sandbox.SandboxPluginRef>? PluginSelection { get; init; }
+    public int? PluginsRevision { get; init; }
+}
 
 /// <summary>
 /// A polled run status: the top-level <c>Status</c> string (one of <c>NotStarted</c>/<c>InProgress</c>/
@@ -1050,6 +1947,17 @@ internal sealed record S2SWorkspace(
 /// run is terminal (null while still running).
 /// </summary>
 internal sealed record S2SStatusResult(string Status, string? RunId, string? ResponseText);
+
+internal sealed record S2SRunState(bool IsInProgress, string? CurrentRunId);
+
+/// <summary>A hosted conversation located by title prefix: its thread id, currently-bound provider, and whether it
+/// was provisioned headless (no client tools).</summary>
+internal sealed record S2SConversationMatch(string ThreadId, string? Provider, bool ClientToolsDisabled);
+
+/// <summary>Outcome of a freeze/unfreeze call. <see cref="Present"/> is false when the host does not know the
+/// thread (not running there); <see cref="Refusal"/> is set when the host refused (e.g. a provider-owned
+/// session) instead of applying it.</summary>
+internal sealed record S2SFreezeResult(bool Present, bool Frozen, string? Refusal);
 
 /// <summary>
 /// The host's answer to a manual compaction request: an accepted request's id and status (<c>queued</c> or

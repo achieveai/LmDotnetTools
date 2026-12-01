@@ -226,37 +226,3 @@ internal sealed class KnowledgeExtractionCommitter
         return false;
     }
 }
-
-/// <summary>How an extraction attempt ended. The distinction is load-bearing: only <see cref="Failed"/>
-/// is worth retrying, and the caller cannot tell the two non-writing outcomes apart without it.</summary>
-internal enum KnowledgeExtractionOutcome
-{
-    /// <summary>An entry was written to the Knowledge Base.</summary>
-    Wrote,
-
-    /// <summary>The agent legitimately declined — the PR carried no durable knowledge. Not a failure.</summary>
-    Declined,
-
-    /// <summary>The attempt failed (unusable reply, or the write/commit/push did not land). Retryable.</summary>
-    Failed,
-}
-
-/// <summary>
-/// The outcome of an extraction attempt, plus — when it wrote — the Knowledge Base entry and the agent
-/// run id that produced it.
-/// </summary>
-internal sealed record KnowledgeExtractionResult(
-    KnowledgeExtractionOutcome Outcome,
-    string? EntryFileName = null,
-    string? RunId = null
-)
-{
-    public static KnowledgeExtractionResult Declined(string? runId) =>
-        new(KnowledgeExtractionOutcome.Declined, RunId: runId);
-
-    public static KnowledgeExtractionResult Failed(string? runId = null) =>
-        new(KnowledgeExtractionOutcome.Failed, RunId: runId);
-
-    public static KnowledgeExtractionResult Wrote(string entryFileName, string? runId) =>
-        new(KnowledgeExtractionOutcome.Wrote, entryFileName, runId);
-}

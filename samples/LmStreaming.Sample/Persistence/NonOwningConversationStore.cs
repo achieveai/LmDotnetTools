@@ -1,5 +1,7 @@
 using System.Collections.Immutable;
+using AchieveAi.LmDotnetTools.LmCore.Models;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Persistence;
+using AchieveAi.LmDotnetTools.LmMultiTurn.UsageAccounting;
 
 namespace LmStreaming.Sample.Persistence;
 
@@ -29,7 +31,13 @@ namespace LmStreaming.Sample.Persistence;
 /// store owns its own lifetime and is disposed by the host, not by any child.
 /// </para>
 /// </remarks>
-public sealed class NonOwningConversationStore : IConversationStore, IRunLedgerStore
+public sealed class NonOwningConversationStore
+    : IConversationStore,
+        IConversationListingStore,
+        IConversationRelationStore,
+        IConversationThreadIdLookupStore,
+        IConversationUsageStore,
+        IRunLedgerStore
 {
     private readonly IConversationStore _conversation;
     private readonly IRunLedgerStore? _runLedger;
@@ -97,6 +105,10 @@ public sealed class NonOwningConversationStore : IConversationStore, IRunLedgerS
         _conversation.ReplaceMessageAsync(threadId, replacement, ct);
 
     /// <inheritdoc />
+    public Task NumberLegacyMessagesAsync(string threadId, CancellationToken ct = default) =>
+        _conversation.NumberLegacyMessagesAsync(threadId, ct);
+
+    /// <inheritdoc />
     public Task<long> GetMessageWatermarkAsync(string threadId, CancellationToken ct = default) =>
         _conversation.GetMessageWatermarkAsync(threadId, ct);
 
@@ -128,19 +140,63 @@ public sealed class NonOwningConversationStore : IConversationStore, IRunLedgerS
     )
     {
         // Resolve BEFORE handing the callback to the store: `update` runs while the store holds its
-        // write lock, and the provenance supplier walks the parent's live sub-agent registry.
+        // write lock, and the provenance supplier walks the parent's live sub-agent registry. A stamp
+        // resolved this early can be outrun by a newer write that takes the lock first, so the merge
+        // inside the lock refuses one older than what that write left.
         var stamp = ResolveStamp(threadId);
-        return _conversation.UpdateMetadataAsync(threadId, existing => Stamp(update(existing), stamp), ct);
+        return _conversation.UpdateMetadataAsync(
+            threadId,
+            existing => IsOlderThan(stamp, existing) ? update(existing) : Stamp(update(existing), stamp),
+            ct
+        );
     }
 
     /// <summary>
     /// Returns the properties to stamp for <paramref name="threadId"/>, or null when this store was
-    /// created without provenance or the write targets some other thread.
+    /// created without provenance or the write targets some other thread. The stamp carries
+    /// <see cref="SubAgentProvenance.StampedAtKey"/>, taken BEFORE the supplier reads the live state:
+    /// a run admitted after this resolution started can only be seen by a later resolution, which
+    /// therefore always carries a larger value.
     /// </summary>
-    private ImmutableDictionary<string, object>? ResolveStamp(string threadId) =>
-        _provenance is not null && string.Equals(threadId, _provenanceThreadId, StringComparison.Ordinal)
-            ? _provenance()
-            : null;
+    private ImmutableDictionary<string, object>? ResolveStamp(string threadId)
+    {
+        if (_provenance is null || !string.Equals(threadId, _provenanceThreadId, StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        var stampedAt = NextStampedAt();
+        return _provenance().SetItem(SubAgentProvenance.StampedAtKey, stampedAt);
+    }
+
+    /// <summary>
+    /// True when <paramref name="existing"/> already holds a stamp resolved after <paramref name="stamp"/>.
+    /// Metadata without the key (legacy, or never stamped) never wins.
+    /// </summary>
+    private static bool IsOlderThan(ImmutableDictionary<string, object>? stamp, ThreadMetadata? existing) =>
+        stamp is not null
+        && existing is not null
+        && SubAgentProvenance.ReadStampedAt(existing) is { } persisted
+        && persisted > (long)stamp[SubAgentProvenance.StampedAtKey];
+
+    private static long _lastStampedAt;
+
+    /// <summary>
+    /// UTC ticks, strictly increasing within the process so two resolutions in the same tick still
+    /// order. Wall-clock based so the order also holds against values persisted by an earlier process.
+    /// </summary>
+    private static long NextStampedAt()
+    {
+        while (true)
+        {
+            var last = Volatile.Read(ref _lastStampedAt);
+            var next = Math.Max(last + 1, DateTimeOffset.UtcNow.UtcTicks);
+            if (Interlocked.CompareExchange(ref _lastStampedAt, next, last) == last)
+            {
+                return next;
+            }
+        }
+    }
 
     /// <summary>
     /// Merges <paramref name="stamp"/> into the metadata's property bag, overwriting same-named keys
@@ -198,6 +254,41 @@ public sealed class NonOwningConversationStore : IConversationStore, IRunLedgerS
         ConversationListOptions? options = null,
         CancellationToken ct = default
     ) => _conversation.ListThreadsAsync(scope, limit, offset, options, ct);
+
+    /// <inheritdoc />
+    public Task<IReadOnlyList<ConversationListingRow>> ListConversationRowsAsync(
+        IReadOnlySet<string> propertyKeys,
+        ConversationListScope? scope = null,
+        int limit = 50,
+        int offset = 0,
+        ConversationListOptions? options = null,
+        CancellationToken ct = default
+    ) => _conversation.ListConversationRowsAsync(propertyKeys, scope, limit, offset, options, ct);
+
+    /// <inheritdoc />
+    public Task<IReadOnlyList<string>> ListThreadIdsByPrefixAsync(string prefix, CancellationToken ct = default) =>
+        ConversationThreadIdLookup.ListThreadIdsByPrefixAsync(_conversation, prefix, ct);
+
+    // Optional-capability members use their compatibility fallback when the wrapped store lacks the
+    // capability: this wrapper always declares them, so throwing would break valid custom stores.
+    /// <inheritdoc />
+    public Task<IReadOnlyList<ConversationParentLink>> ListSubAgentParentLinksAsync(CancellationToken ct = default) =>
+        SubAgentProvenance.ListParentLinksAsync(_conversation, ct);
+
+    /// <inheritdoc />
+    public Task<IReadOnlyList<string>> ListDirectForkThreadIdsAsync(string threadId, CancellationToken ct = default) =>
+        ConversationForks.FindDirectForksAsync(_conversation, threadId, ct);
+
+    /// <inheritdoc />
+    public Task AppendUsageAsync(
+        ConversationUsageAggregate aggregate,
+        IReadOnlyList<UsageRecord> changedRecords,
+        CancellationToken ct = default
+    ) => ConversationUsageProjection.SaveAsync(_conversation, aggregate, changedRecords, ct);
+
+    /// <inheritdoc />
+    public Task<ConversationUsageSnapshot?> LoadUsageAsync(string threadId, CancellationToken ct = default) =>
+        ConversationUsageProjection.LoadSnapshotAsync(_conversation, threadId, ct);
 
     // === IRunLedgerStore ===
 

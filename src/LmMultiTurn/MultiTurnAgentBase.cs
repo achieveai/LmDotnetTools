@@ -24,7 +24,7 @@ namespace AchieveAi.LmDotnetTools.LmMultiTurn;
 /// Abstract base class for multi-turn agents providing common infrastructure for
 /// channel management, subscription handling, and lifecycle management.
 /// </summary>
-public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReportingAgent
+public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReportingAgent, IStartupReadinessAgent
 {
     #region Fields
 
@@ -95,11 +95,20 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     // guarded by _stateLock, and the arrival source is swapped before the old one is completed, so a
     // waiter that captured it under the same lock as its scan cannot miss the next write.
     private readonly List<QueuedInput> _pendingRealInputs = [];
+
+    // Real input a drain took before its writer recorded it. A write lands on the channel and is only
+    // then recorded, so the loop can drain it in between; the drain finds nothing to retire, and the
+    // record made afterwards would stay in _pendingRealInputs for good. The record step consumes the
+    // note instead. Every successful write records exactly once, so no note outlives its input.
+    // Guarded by _stateLock.
+    private readonly HashSet<QueuedInput> _drainedBeforeRecorded = new(ReferenceEqualityComparer.Instance);
     private TaskCompletionSource _inputArrival = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     // Lifecycle
     private Task? _runTask;
     private CancellationTokenSource? _internalCts;
+    private ToolOutputSpillOptions? _toolOutputSpill;
+    private TaskCompletionSource? _startupReady;
 
     // Cancelled once, at disposal. Distinct from _internalCts, which is recreated by every
     // RunAsync and cancelled by every StopAsync: work that belongs to the agent rather than to one
@@ -118,6 +127,8 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     // and run completion / disposal can await a final flush (#196).
     private UsagePersistenceWriter? _usageWriter;
     private readonly object _usageWriterLock = new();
+    private long _lastDurableUsageRevision;
+    private ConversationUsageAggregate? _aggregateOnlyUsage;
 
     // Terminal completeness stamped on the persisted usage aggregate (#196). InProgress while the loop is
     // live; advanced to Complete on a clean terminal flush, or Partial when the run faulted so some incurred
@@ -125,6 +136,10 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     // time so the terminal flush persists the terminal state. Merged monotonically by
     // ConversationUsageProjection.MaxCompleteness, so a stale InProgress write can never regress it.
     private UsageCompleteness _usageCompleteness = UsageCompleteness.InProgress;
+
+    // Row saves AddToHistory has issued that have not finished. Run completion waits for those already
+    // issued, so a reader acting on the completion finds the run's transcript in the store. Locked on itself.
+    private readonly HashSet<Task> _issuedSaves = [];
     private volatile bool _isDisposed;
 
     // The single teardown every DisposeAsync caller awaits. Assigned under _replayLock together with
@@ -136,6 +151,14 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     // re-reconciles on an explicit restart within the same process (only a genuine new process
     // start should treat prior Queued/InProgress rows as dangling).
     private bool _runLedgerReconciled;
+
+    // Receipt ids THIS instance durably accepted while its run-ledger reconciliation was still
+    // pending; null once reconciliation has finished. The pool starts RunAsync in the background and
+    // hands the agent straight to the send path, so a new thread's first input can be recorded
+    // before reconciliation reads the accepted-input records. Such an input is in this instance's
+    // own channel, about to run, so it is not a restart orphan. Guarded by _ownAcceptsLock.
+    private HashSet<string>? _acceptedBeforeReconcile = new(StringComparer.Ordinal);
+    private readonly object _ownAcceptsLock = new();
 
     // The same once-per-process guard for lifecycle runs, kept separate because lifecycle
     // persistence and run-ledger persistence are configured independently.
@@ -163,6 +186,15 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     /// than the composition.
     /// </summary>
     internal string? SystemPromptForTests => SystemPrompt;
+
+    /// <summary>How many output subscribers are registered: lets a test wait until a viewer is attached.</summary>
+    internal int SubscriberCountForTests => _outputSubscribers.Count;
+
+    /// <summary>
+    /// Runs on the writer's thread after real input has landed on the channel and before it is
+    /// recorded as queued, so a test can let the loop drain it first.
+    /// </summary>
+    internal Action<QueuedInput>? BeforeRecordingRealInputForTest { get; set; }
 
     /// <summary>
     /// The maximum turns per run.
@@ -313,6 +345,18 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     /// </summary>
     public ToolResultLimits ToolResultLimits { get; init; } = ToolResultLimits.Default;
 
+    /// <summary>
+    /// Saves oversized tool output where the model can read it and keeps only a preview in history
+    /// (#930 item 2). Null, the default, means there is nowhere to save and
+    /// <see cref="ToolResultLimits"/> is the only bound. Sub-agents use the same store as their parent.
+    /// A reconfiguration replaces it.
+    /// </summary>
+    public ToolOutputSpillOptions? ToolOutputSpill
+    {
+        get => _toolOutputSpill;
+        init => _toolOutputSpill = value;
+    }
+
     /// <inheritdoc />
     public bool IsRunning => _runTask != null && !_runTask.IsCompleted;
 
@@ -443,6 +487,7 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     /// </summary>
     /// <param name="systemPrompt">The fully composed prompt, exactly as the constructor would have stored it.</param>
     /// <param name="defaultOptions">The new per-turn options template; the output-budget floor is applied here.</param>
+    /// <param name="toolOutputSpill">How the new mode saves oversized tool output, or null for nowhere to save.</param>
     /// <remarks>
     /// Assignment only, and deliberately so: the caller has already built every part that can fail, and
     /// nothing on this path is allowed to throw and leave the agent half-switched. The lifecycle bundle's
@@ -452,9 +497,14 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     /// <see cref="MultiTurnLifecycleServices.Disabled"/> singleton is left alone: copying it would break
     /// the reference checks that keep a lifecycle-free agent allocation-free.
     /// </remarks>
-    private protected void ApplyReconfiguredConfiguration(string? systemPrompt, GenerateReplyOptions? defaultOptions)
+    private protected void ApplyReconfiguredConfiguration(
+        string? systemPrompt,
+        GenerateReplyOptions? defaultOptions,
+        ToolOutputSpillOptions? toolOutputSpill
+    )
     {
         SystemPrompt = systemPrompt;
+        _toolOutputSpill = toolOutputSpill;
         DefaultOptions = WithOutputBudgetFloor(defaultOptions);
         if (!ReferenceEquals(LifecycleServices, MultiTurnLifecycleServices.Disabled))
         {
@@ -497,6 +547,39 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     #endregion
 
     #region Conversation History Thread-Safe Access
+
+    /// <summary>
+    /// Appends a sandbox notice (<see cref="NotifyKinds.ContextDiscovery"/> or
+    /// <see cref="NotifyKinds.BackgroundTask"/>) to the active run's history without queueing input. Only a loop whose
+    /// provider reads this history on its next call may expose it as <see cref="IContextNotificationSink"/>;
+    /// a CLI-backed loop keeps its own session history, so the model would never see the append.
+    /// </summary>
+    protected async ValueTask<bool> AppendContextToActiveRunAsync(NotifyMessage message, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(message);
+        ct.ThrowIfCancellationRequested();
+        // Sandbox facts for the run already in flight: discovered context, and a running sub-agent's ended
+        // background task. Other kinds expect to be answered, so they go through the input channel instead.
+        if (message.NotifyKind is not (NotifyKinds.ContextDiscovery or NotifyKinds.BackgroundTask))
+        {
+            return false;
+        }
+        string runId;
+        lock (_stateLock)
+        {
+            if (_currentRunId is null)
+            {
+                return false;
+            }
+            runId = _currentRunId;
+        }
+        // An explicit run id keeps a concurrent completion from attributing this to another run.
+        // This never touches the input channel, even if the run finishes during publication.
+        AddToHistory(message, runId);
+        await PublishToAllAsync(message, ct);
+        Logger.LogDebug("Context appended without input: thread {ThreadId}, run {RunId}", ThreadId, runId);
+        return true;
+    }
 
     /// <summary>
     /// Adds a message to the conversation history in a thread-safe manner.
@@ -546,9 +629,53 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
 
             if (runId != null)
             {
-                _ = PersistMessageAsync(message, runId, CancellationToken.None);
+                TrackIssuedSave(PersistMessageAsync(message, runId, CancellationToken.None));
             }
         }
+    }
+
+    private void TrackIssuedSave(Task save)
+    {
+        if (save.IsCompleted)
+        {
+            return;
+        }
+
+        lock (_issuedSaves)
+        {
+            _ = _issuedSaves.Add(save);
+        }
+
+        // Registered after the add, so a save that finished in between is still removed.
+        _ = save.ContinueWith(
+            static (done, state) =>
+            {
+                var issued = (HashSet<Task>)state!;
+                lock (issued)
+                {
+                    _ = issued.Remove(done);
+                }
+            },
+            _issuedSaves,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default
+        );
+    }
+
+    /// <summary>
+    /// Completes once every row save issued so far has finished. Must not wait indefinitely on a store
+    /// that refuses writes, and should not fault; a failed save is reported where it happens.
+    /// </summary>
+    protected virtual Task WaitForIssuedSavesAsync()
+    {
+        Task[] issued;
+        lock (_issuedSaves)
+        {
+            issued = [.. _issuedSaves];
+        }
+
+        return issued.Length == 0 ? Task.CompletedTask : Task.WhenAll(issued);
     }
 
     /// <summary>
@@ -671,15 +798,52 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
         lock (_usageWriterLock)
         {
             return _usageWriter ??= new UsagePersistenceWriter(
-                ct =>
-                    ConversationUsageProjection.SaveAsync(
-                        store,
-                        ledger.Snapshot(CurrentUsageCompleteness),
-                        ledger.SnapshotRecords(),
-                        ct
-                    ),
+                ct => PersistUsageSnapshotAsync(store, ledger, ct),
                 onError: ex => Logger.LogWarning(ex, "Failed to persist usage snapshot for thread {ThreadId}", ThreadId)
             );
+        }
+    }
+
+    private async Task PersistUsageSnapshotAsync(IConversationStore store, UsageLedger ledger, CancellationToken ct)
+    {
+        // One capture: the durable watermark below advances to the aggregate's revision, which is only safe
+        // when the records appended with it cover that revision.
+        var (aggregate, records) = ledger.SnapshotWithRecords(CurrentUsageCompleteness);
+        lock (_usageWriterLock)
+        {
+            if (records.Count == 0 && _aggregateOnlyUsage is { } persisted)
+            {
+                aggregate = persisted with
+                {
+                    FoldedRevision = Math.Max(persisted.FoldedRevision, aggregate.FoldedRevision),
+                    Completeness = (UsageCompleteness)
+                        Math.Max((int)persisted.Completeness, (int)aggregate.Completeness),
+                };
+            }
+        }
+
+        if (store is not IConversationUsageStore)
+        {
+            await ConversationUsageProjection.SaveAsync(store, aggregate, records, ct).ConfigureAwait(false);
+            return;
+        }
+
+        long lastDurableRevision;
+        lock (_usageWriterLock)
+        {
+            lastDurableRevision = _lastDurableUsageRevision;
+        }
+
+        var changedRecords = records.Where(record => record.Revision > lastDurableRevision).ToArray();
+        await ConversationUsageProjection.SaveAsync(store, aggregate, changedRecords, ct).ConfigureAwait(false);
+
+        lock (_usageWriterLock)
+        {
+            _lastDurableUsageRevision = Math.Max(_lastDurableUsageRevision, aggregate.FoldedRevision);
+            if (changedRecords.Length > 0)
+            {
+                _aggregateOnlyUsage = null;
+            }
         }
     }
 
@@ -793,8 +957,11 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     /// <summary>
     /// Awaits any pending/in-flight usage write so the latest snapshot is durable before run completion or
     /// disposal proceeds. Best-effort: a persistence fault must not fault the caller's lifecycle (#196).
+    /// <paramref name="forceWrite"/> = true (shutdown) writes a fresh snapshot and drains everything, including
+    /// observations scheduled meanwhile; false (run completion) waits only for what was already scheduled
+    /// (#855). Only cancellation of <paramref name="ct"/> propagates.
     /// </summary>
-    private async Task FlushUsageAsync()
+    private async Task FlushUsageAsync(bool forceWrite = true, CancellationToken ct = default)
     {
         var writer = _usageWriter;
         if (writer is null)
@@ -807,8 +974,11 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
             // Force a fresh write of the latest snapshot — including the terminal completeness just set —
             // rather than only draining an already-pending observation. A terminal flush with nothing
             // pending would otherwise never persist the Complete/Partial state (#196, BUG 2).
-            writer.Schedule();
-            var durable = await writer.FlushAsync();
+            if (forceWrite)
+            {
+                writer.Schedule();
+            }
+            var durable = await (forceWrite ? writer.FlushAsync() : writer.WaitForScheduledAsync()).WaitAsync(ct);
             if (!durable)
             {
                 Logger.LogError(
@@ -816,6 +986,10 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
                     ThreadId
                 );
             }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -877,7 +1051,7 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
             foreach (var existing in ConversationHistory)
             {
                 if (
-                    ReplayMessagePolicy.IsCanonicalOrControl(existing)
+                    TakesPartInOrderFixUp(existing)
                     && existing.GenerationId is { } generation
                     && existing.MessageOrderIdx is { } index
                 )
@@ -886,20 +1060,39 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
                 }
             }
 
+            // The orders taken so far by each generation this batch starts.
+            var taken = new Dictionary<string, SortedSet<int>>(StringComparer.Ordinal);
             foreach (var message in messages)
             {
                 var normalized = message;
                 if (
-                    ReplayMessagePolicy.IsCanonicalOrControl(message)
+                    TakesPartInOrderFixUp(message)
                     && message.GenerationId is { } generation
                     && message.MessageOrderIdx is { } index
                 )
                 {
-                    normalized = NormalizeCanonicalOrder(
-                        message,
-                        index,
-                        lastOrders.TryGetValue(generation, out var last) ? last : null
-                    );
+                    int? last = lastOrders.TryGetValue(generation, out var stored) ? stored : null;
+                    // Rows persist fire-and-forget, so the store can commit a row after a later row of its own
+                    // generation: a tool call can land after its own result. Such a row keeps its stored order,
+                    // which is where it was appended. Renumbering it behind the result put the result first, and
+                    // the provider rejected the recovered history on every turn. A tie is still renumbered, and
+                    // so is every row of a generation that was already in history before this batch.
+                    var orders = taken.GetValueOrDefault(generation);
+                    if (orders is null || index >= orders.Max || index == last || !orders.Add(index))
+                    {
+                        normalized = NormalizeCanonicalOrder(message, index, last);
+                        if (orders is not null && !orders.Add(normalized.MessageOrderIdx!.Value))
+                        {
+                            // A kept row can leave the last order below one already taken.
+                            normalized = NormalizeCanonicalOrder(message, index, orders.Max);
+                            _ = orders.Add(normalized.MessageOrderIdx!.Value);
+                        }
+                        else if (orders is null && last is null)
+                        {
+                            taken[generation] = [normalized.MessageOrderIdx!.Value];
+                        }
+                    }
+
                     // Use the actual stored order: unrecognized canonical types are not cloned.
                     lastOrders[generation] = normalized.MessageOrderIdx!.Value;
                 }
@@ -942,7 +1135,7 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
                 // in ConversationHistory. Letting the exception propagate is intentional —
                 // the deferred-tool guarantee is load-bearing for webhook resolution.
                 var persisted = MessagePersistenceConverter.ToPersistedMessage(message, ThreadId, runId);
-                await Store.AppendMessagesAsync(ThreadId, [persisted], ct);
+                await AppendDeferredPlaceholderAsync(persisted, ct);
             }
         }
 
@@ -953,6 +1146,19 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
             PublishJoinedHistory(message);
         }
     }
+
+    /// <summary>
+    /// Writes a deferred placeholder and waits for it. A failure must propagate. Override when rows
+    /// issued earlier may still be on their way to the store, so the placeholder cannot overtake its call.
+    /// </summary>
+    protected virtual Task AppendDeferredPlaceholderAsync(PersistedMessage persisted, CancellationToken ct) =>
+        Store!.AppendMessagesAsync(ThreadId, [persisted], ct);
+
+    /// <summary>
+    /// Last chance at disposal to write rows still waiting to be saved. Must not throw. Runs after every
+    /// stream has ended, whatever else disposal did, because a faulted run is when those rows matter most.
+    /// </summary>
+    protected virtual Task FlushPendingSavesAsync() => Task.CompletedTask;
 
     /// <summary>
     /// Replaces the most recent <see cref="ToolCallResultMessage"/> in history that has the
@@ -1102,36 +1308,39 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
                 latestRun = _latestRunId;
             }
 
-            // Load existing metadata to preserve Properties, SessionMappings and ownership
-            var existing = await Store.LoadMetadataAsync(ThreadId, ct);
+            // Atomic, so Properties, SessionMappings and ownership are carried from the row as it is
+            // at write time. A separate load then save drops whatever another writer (usage, the
+            // capability tier view, the todo board) set in between, and this runs after every run.
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            await Store.UpdateMetadataAsync(
+                ThreadId,
+                existing => new ThreadMetadata
+                {
+                    ThreadId = ThreadId,
+                    CurrentRunId = null, // Only save when run is complete
+                    LatestRunId = latestRun,
+                    LastUpdated = now,
+                    Properties = existing?.Properties,
+                    SessionMappings = existing?.SessionMappings,
 
-            var metadata = new ThreadMetadata
-            {
-                ThreadId = ThreadId,
-                CurrentRunId = null, // Only save when run is complete
-                LatestRunId = latestRun,
-                LastUpdated = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                Properties = existing?.Properties,
-                SessionMappings = existing?.SessionMappings,
-
-                // Ownership is CARRIED, never recomputed. This method rebuilds the record from
-                // scratch, and SaveMetadataAsync upserts all four owner columns unconditionally,
-                // so a field omitted here is a field written back as NULL. Because this runs after
-                // every completed run, omitting them un-stamped the conversation on its very first
-                // turn - and under Identity:Enforce a null tenant reads as "no such conversation",
-                // so the owner lost their own conversation the moment they used it.
-                //
-                // Recomputing is not an option at this layer even if it were desirable: an agent
-                // run is a background task that outlives the HTTP request, so there is no principal
-                // here to recompute from. Carrying what creation already established is the only
-                // correct behaviour.
-                TenantId = existing?.TenantId,
-                OwnerUserId = existing?.OwnerUserId,
-                OwnerAppId = existing?.OwnerAppId,
-                Visibility = existing?.Visibility,
-            };
-
-            await Store.SaveMetadataAsync(ThreadId, metadata, ct);
+                    // Ownership is CARRIED, never recomputed. This method rebuilds the record from
+                    // scratch, and the store upserts all four owner columns unconditionally, so a
+                    // field omitted here is a field written back as NULL. Because this runs after
+                    // every completed run, omitting them un-stamped the conversation on its very
+                    // first turn - and under Identity:Enforce a null tenant reads as "no such
+                    // conversation", so the owner lost their own conversation the moment they used it.
+                    //
+                    // Recomputing is not an option at this layer even if it were desirable: an agent
+                    // run is a background task that outlives the HTTP request, so there is no
+                    // principal here to recompute from. Carrying what creation already established
+                    // is the only correct behaviour.
+                    TenantId = existing?.TenantId,
+                    OwnerUserId = existing?.OwnerUserId,
+                    OwnerAppId = existing?.OwnerAppId,
+                    Visibility = existing?.Visibility,
+                },
+                ct
+            );
         }
         catch (Exception ex)
         {
@@ -1167,6 +1376,8 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
             _historyRecovered = true;
             return false;
         }
+
+        RecoveredMetadata = metadata;
 
         // Load messages
         var persistedMessages = await Store.LoadMessagesAsync(ThreadId, ct);
@@ -1317,6 +1528,12 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     }
 
     /// <summary>
+    /// The metadata the latest <see cref="RecoverAsync"/> loaded, or null before any recovery found
+    /// some. Set before <see cref="OnHistoryRestoredAsync"/> and <see cref="OnThreadRecoveredAsync"/> run.
+    /// </summary>
+    protected ThreadMetadata? RecoveredMetadata { get; private set; }
+
+    /// <summary>
     /// Called from <see cref="RecoverAsync"/> exactly once per recovery attempt, after metadata
     /// has been loaded — regardless of whether any message rows exist for this thread. Some
     /// recoverable state (e.g. notify_waits) is persisted separately from message history, keyed
@@ -1325,7 +1542,22 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     /// messages exist, or in its place when there are none.
     /// </summary>
     /// <param name="ct">Cancellation token.</param>
+    /// <remarks>
+    /// <see cref="RecoveredMetadata"/> holds the metadata this recovery loaded. Read it instead of
+    /// loading again: a second read can fail after the first succeeded.
+    /// </remarks>
     protected virtual Task OnThreadRecoveredAsync(CancellationToken ct)
+    {
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Called on every start of <see cref="RunAsync"/>, after history recovery and before the loop is
+    /// ready, with the run's own token. History recovery runs once per loop, so a start cancelled during
+    /// it does not recover again; override this to finish recovery work such a start left undone.
+    /// </summary>
+    /// <param name="ct">The run's token; <see cref="StopAsync"/> cancels it.</param>
+    protected virtual Task OnRunStartingAsync(CancellationToken ct)
     {
         return Task.CompletedTask;
     }
@@ -1349,6 +1581,33 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     /// <see cref="ObjectDisposedException"/> on the underlying <c>HttpClient</c>).
     /// </summary>
     protected int PendingInputCount => _inputChannel.Reader.CanCount ? _inputChannel.Reader.Count : 0;
+
+    /// <summary>
+    /// Queued input a run would act on, not yet drained: <see cref="PendingInputCount"/> without the
+    /// loop's own wake sentinel (or any other <see cref="QueuedInput.Resume"/> entry). Recorded by the
+    /// same <c>SignalIfRealInput</c> call that signals <see cref="HasRealInputQueued"/>; the two are
+    /// separate state and can briefly disagree.
+    /// </summary>
+    /// <remarks>
+    /// Can briefly UNDERcount: an input is recorded just after its channel write, so a read between the
+    /// two misses it. That reads exactly like the input landing just after the count was taken, which
+    /// every consumer already has to handle. Read from the loop's own completion paths it does not
+    /// overcount, because those never run alongside the loop's drain; a reader on another thread can
+    /// briefly count an input the drain has taken but not yet retired. <c>SubAgentManager</c> does not rely on
+    /// this count alone to keep a provider alive: it re-reads the live channel through
+    /// <c>MultiTurnAgentLoop.HasPendingLoopWork</c> after the completion arrives. The record cannot come
+    /// first: a peek waiter would then end its wait on an input whose parked write may still fail.
+    /// </remarks>
+    protected int PendingRealInputCount
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _pendingRealInputs.Count;
+            }
+        }
+    }
 
     /// <summary>
     /// Whether input a run would actually act on is queued right now.
@@ -1419,12 +1678,17 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
             return;
         }
 
+        BeforeRecordingRealInputForTest?.Invoke(queued);
+
         TaskCompletionSource signal;
         TaskCompletionSource arrival;
         lock (_stateLock)
         {
             signal = _realInputSignal;
-            _pendingRealInputs.Add(queued);
+            if (!_drainedBeforeRecorded.Remove(queued))
+            {
+                _pendingRealInputs.Add(queued);
+            }
 
             // Swap first, complete second. A waiter captured the OLD source under the lock together
             // with its scan of the list, so completing it after the swap wakes exactly the waiters
@@ -1555,6 +1819,9 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
         ObjectDisposedException.ThrowIf(_isDisposed, this);
     }
 
+    /// <summary>Whether disposal has started; the non-throwing form of <see cref="ThrowIfDisposed"/>.</summary>
+    protected bool IsDisposed => _isDisposed;
+
     /// <summary>
     /// Convenience method to drain all currently available inputs from the queue.
     /// Non-blocking - returns immediately with whatever is currently available.
@@ -1591,13 +1858,20 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
             {
                 foreach (var taken in inputs)
                 {
+                    var retired = false;
                     for (var i = 0; i < _pendingRealInputs.Count; i++)
                     {
                         if (ReferenceEquals(_pendingRealInputs[i], taken))
                         {
                             _pendingRealInputs.RemoveAt(i);
+                            retired = true;
                             break;
                         }
+                    }
+
+                    if (!retired && taken.Resume == null)
+                    {
+                        _ = _drainedBeforeRecorded.Add(taken);
                     }
                 }
             }
@@ -1609,6 +1883,90 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
         }
 
         return inputs.Count > 0;
+    }
+
+    // A batch taken from the channel but not yet in history. Kept across Stop/Run so a stop between
+    // the drain and the append (the awaits in StartRunAsync) cannot drop it (#856, #877-#879). The
+    // loop task owns the batch; observers only read the atomically published reference.
+    private QueuedInput[] _retainedInputs = [];
+
+    /// <summary>Inputs taken from the queue that have not reached history yet.</summary>
+    protected IReadOnlyList<QueuedInput> RetainedInputs => Volatile.Read(ref _retainedInputs);
+
+    /// <summary>How many taken inputs are still waiting to reach history.</summary>
+    protected int RetainedInputCount => RetainedInputs.Count;
+
+    /// <summary>
+    /// Holds <paramref name="inputs"/> until <see cref="ReleaseRetainedInputs"/>, so a stop before they
+    /// reach history leaves them for the next run.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">A held batch has not reached history yet.</exception>
+    protected void RetainInputs(IReadOnlyList<QueuedInput> inputs)
+    {
+        // Overwriting a held batch would drop it, which is the loss this field exists to prevent.
+        if (RetainedInputCount > 0)
+        {
+            throw new InvalidOperationException("A taken input batch is still waiting to reach history");
+        }
+
+        Volatile.Write(ref _retainedInputs, [.. inputs]);
+    }
+
+    /// <summary>Ends the hold once the held inputs are in history.</summary>
+    protected void ReleaseRetainedInputs() => Volatile.Write(ref _retainedInputs, []);
+
+    /// <summary>
+    /// The next batch a run should take: a batch a stop left held, or else whatever the channel has once
+    /// it has something, now held. Null when the channel is completed.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The held batch comes first and without waiting: after a restart the channel may be empty, and the
+    /// held batch is older than anything on it.
+    /// </para>
+    /// <para>
+    /// The caller must release the batch once it is in history: call
+    /// <c>AppendRetainedInputsToHistory</c>, or append the whole batch and then call
+    /// <see cref="ReleaseRetainedInputs"/>. Until then every call returns this same batch. On cancellation
+    /// or a failure before the append, leave it held so the next run can retry it.
+    /// </para>
+    /// </remarks>
+    protected async Task<List<QueuedInput>?> TakeNextInputBatchAsync(CancellationToken ct)
+    {
+        if (RetainedInputCount > 0)
+        {
+            return [.. RetainedInputs];
+        }
+
+        if (!await InputReader.WaitToReadAsync(ct))
+        {
+            return null;
+        }
+
+        _ = TryDrainInputs(out var batch);
+        if (batch.Count > 0)
+        {
+            RetainInputs(batch);
+        }
+
+        return batch;
+    }
+
+    /// <summary>
+    /// Adds every held input's messages to history, then ends the hold. Synchronous, so a stop cannot
+    /// land part-way and append the first messages twice on restart.
+    /// </summary>
+    protected void AppendRetainedInputsToHistory()
+    {
+        foreach (var input in RetainedInputs)
+        {
+            foreach (var message in input.Input.Messages)
+            {
+                AddToHistory(message);
+            }
+        }
+
+        ReleaseRetainedInputs();
     }
 
     /// <inheritdoc />
@@ -1788,6 +2146,13 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
 
         if (RunLedgerStore != null)
         {
+            // Noted BEFORE the durable write, so a reconciliation whose read can see the record is
+            // guaranteed to see that this instance owns it (see _acceptedBeforeReconcile).
+            lock (_ownAcceptsLock)
+            {
+                _ = _acceptedBeforeReconcile?.Add(receiptId);
+            }
+
             // Persist acceptance BEFORE attempting to enqueue. A store failure here propagates
             // to the caller (surfaces as an HTTP 500) with no channel write attempted, so an
             // accepted-input record is never left dangling without a corresponding enqueue
@@ -2214,6 +2579,12 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     /// <param name="ct">Cancellation token</param>
     protected ValueTask PublishToAllAsync(IMessage message, CancellationToken ct)
     {
+        // A replayable reasoning blob is saved for the model. No subscriber can use it.
+        if (message is ReasoningMessage { EncryptedOrigin: not null })
+        {
+            return ValueTask.CompletedTask;
+        }
+
         _ = PublishToModeAsync(message, joinedOnly: false, ct);
         // History content is published to joined subscribers only by its append/replacement.
         // Lifecycle and transient controls have no history entry and pass through once.
@@ -2246,7 +2617,7 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     private IMessage NormalizeCanonicalOrder(IMessage message)
     {
         if (
-            !ReplayMessagePolicy.IsCanonicalOrControl(message)
+            !TakesPartInOrderFixUp(message)
             || message.GenerationId is not { } generation
             || message.MessageOrderIdx is not { } index
         )
@@ -2255,10 +2626,16 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
         }
 
         var previous = ConversationHistory.FindLast(m =>
-            m.GenerationId == generation && m.MessageOrderIdx.HasValue && ReplayMessagePolicy.IsCanonicalOrControl(m)
+            m.GenerationId == generation && m.MessageOrderIdx.HasValue && TakesPartInOrderFixUp(m)
         );
         return NormalizeCanonicalOrder(message, index, previous?.MessageOrderIdx);
     }
+
+    // A Responses reasoning blob (#769) shares its summary's order and is never shown, so it neither
+    // takes an order nor pushes later rows to the next one. Saved order then matches what was streamed.
+    private static bool TakesPartInOrderFixUp(IMessage message) =>
+        ReplayMessagePolicy.IsCanonicalOrControl(message)
+        && message is not ReasoningMessage { EncryptedOrigin: not null };
 
     private static IMessage NormalizeCanonicalOrder(IMessage message, int index, int? previousOrder)
     {
@@ -2379,10 +2756,17 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
 
                 if (replayState.RunActive && ReplayMessagePolicy.IsCanonicalOrControl(message))
                 {
-                    if (replayState.Buffer.Count < _maxReplayBufferSize && replayState.Bytes < _maxReplayBufferBytes)
+                    // Admission is checked against the message's own size, not just the running total, so a
+                    // single multi-MiB message (e.g. a screenshot tool result) cannot overshoot the cap.
+                    var messageBytes = EstimateMessageBytes(message);
+                    if (
+                        !replayState.Truncated
+                        && replayState.Buffer.Count < _maxReplayBufferSize
+                        && messageBytes <= _maxReplayBufferBytes - replayState.Bytes
+                    )
                     {
                         replayState.Buffer.Add(message);
-                        replayState.Bytes += EstimateMessageBytes(message);
+                        replayState.Bytes += messageBytes;
                     }
                     else if (!replayState.Truncated)
                     {
@@ -2495,7 +2879,7 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     /// against <c>_maxReplayBufferBytes</c>. Dominated by text-ish payloads (≈2 bytes/char); other
     /// shapes fall back to a small base overhead. Intentionally approximate — it caps memory, it is
     /// not exact accounting, and runs under the replay lock so it must stay allocation-free and O(1)
-    /// per message (tool-call args are summed, which is bounded by the call count).
+    /// per message (tool-call args and tool-result content blocks are summed, bounded by their count).
     /// </summary>
     private static long EstimateMessageBytes(IMessage message)
     {
@@ -2520,6 +2904,28 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
                 return bytes;
             }
 
+            // Tool results can carry base64 screenshots that dwarf any text frame; counting them is what
+            // keeps an image-heavy run inside the byte cap instead of at 128 bytes per multi-MiB result.
+            case ToolCallResultMessage tr:
+            {
+                var bytes = baseOverhead + ((tr.Result?.Length ?? 0) * 2L);
+                if (tr.ContentBlocks is { } blocks)
+                {
+                    foreach (var block in blocks)
+                    {
+                        bytes += block switch
+                        {
+                            ImageToolResultBlock image => ((image.Data?.Length ?? 0) + (image.MimeType?.Length ?? 0))
+                                * 2L,
+                            TextToolResultBlock text => (text.Text?.Length ?? 0) * 2L,
+                            _ => 0,
+                        };
+                    }
+                }
+
+                return bytes;
+            }
+
             default:
                 return baseOverhead;
         }
@@ -2528,6 +2934,14 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     #endregion
 
     #region Lifecycle API
+
+    /// <inheritdoc />
+    public Task WaitUntilReadyAsync(CancellationToken ct = default)
+    {
+        var readiness =
+            Volatile.Read(ref _startupReady) ?? throw new InvalidOperationException("RunAsync has not started.");
+        return readiness.Task.WaitAsync(ct);
+    }
 
     /// <inheritdoc />
     public async Task RunAsync(CancellationToken ct = default)
@@ -2542,6 +2956,9 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
         // Ensure channel exists (recreate if it was completed by previous stop)
         EnsureChannelExists();
 
+        var readiness = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Volatile.Write(ref _startupReady, readiness);
+
         // PUBLISHED BEFORE the pre-loop startup below, not after it (#506). Every step of that
         // startup - history recovery, run-ledger reconciliation, lifecycle reconciliation, usage
         // hydration, OnBeforeRunAsync - reads and WRITES the conversation store, and while these two
@@ -2550,9 +2967,31 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
         // proceeded, and the startup writes carried on behind it. Assigning here makes the whole run,
         // not merely its loop, the thing StopAsync cancels and then waits for.
         _internalCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        _runTask = RunCoreAsync(_internalCts.Token);
+        _runTask = RunCoreAsync(_internalCts.Token, readiness);
 
-        await _runTask;
+        try
+        {
+            await _runTask;
+            if (!readiness.Task.IsCompleted)
+            {
+                _ = readiness.TrySetException(
+                    new InvalidOperationException("Agent loop exited before startup completed.")
+                );
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            _ = readiness.TrySetCanceled();
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _ = readiness.TrySetException(ex);
+            // Some callers only await RunAsync. Observe the signal's exception even
+            // when no host waits on it, without changing what later awaiters see.
+            _ = readiness.Task.Exception;
+            throw;
+        }
     }
 
     /// <summary>
@@ -2563,7 +3002,8 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     /// The run's own linked token. Cancelling it ends the startup steps as well as the loop, which is
     /// the point: before #506 the startup ran on the caller's token only and no stop could reach it.
     /// </param>
-    private async Task RunCoreAsync(CancellationToken ct)
+    /// <param name="readiness">Completion for this run's startup attempt.</param>
+    private async Task RunCoreAsync(CancellationToken ct, TaskCompletionSource readiness)
     {
         // Rehydrate persisted conversation history before the loop processes any input. The agent
         // pool creates a loop and starts it via RunAsync without ever calling RecoverAsync, so
@@ -2595,6 +3035,8 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
             }
         }
 
+        await OnRunStartingAsync(ct);
+
         if (RunLedgerStore != null && !_runLedgerReconciled)
         {
             _runLedgerReconciled = true;
@@ -2618,11 +3060,15 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
             _usageHydrated = true;
             try
             {
-                var records = await ConversationUsageProjection.LoadRecordsAsync(Store, ThreadId, ct);
-                if (records.Count > 0)
+                var snapshot = await ConversationUsageProjection.LoadSnapshotAsync(Store, ThreadId, ct);
+                if (snapshot is not null)
                 {
-                    var aggregate = await ConversationUsageProjection.LoadAsync(Store, ThreadId, ct);
-                    UsageLedger.SeedFromRecords(records, aggregate?.FoldedRevision ?? 0);
+                    UsageLedger.SeedFromRecords(snapshot.Records, snapshot.FoldedRevision);
+                    lock (_usageWriterLock)
+                    {
+                        _lastDurableUsageRevision = Math.Max(_lastDurableUsageRevision, snapshot.FoldedRevision);
+                        _aggregateOnlyUsage = snapshot.Aggregate;
+                    }
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -2644,7 +3090,20 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
         // provider usage to stamp or flush, and giving it a terminal outcome would invent one.
         try
         {
-            await RunLoopAsync(ct);
+            var loopTask = RunLoopAsync(ct);
+            if (loopTask.IsCompleted)
+            {
+                await loopTask;
+                _ = readiness.TrySetException(
+                    new InvalidOperationException("Agent loop exited before startup completed.")
+                );
+                _ = readiness.Task.Exception;
+            }
+            else
+            {
+                _ = readiness.TrySetResult();
+                await loopTask;
+            }
 
             // Clean terminal exit (loop returned, incl. a deliberate cancellation): every provider call
             // this loop observed is captured, so the conversation's usage is Complete (#196, BUG 2).
@@ -2830,6 +3289,8 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
         finally
         {
             cleanupFailure = await CompleteChannelsOnDisposeAsync();
+
+            await FlushPendingSavesAsync();
 
             // Inside the finally so a failed disposal still suppresses finalization: the object is
             // just as disposed either way, and only the reporting differs.
@@ -3238,6 +3699,9 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     /// after completion was broadcast). Propagating also means a persistence failure here is
     /// caught by the caller's per-run try/catch as a run failure, so at most one terminal outcome
     /// is ever published for a given run — not a Completed publish followed by a later Errored one.
+    /// Before any of that, it waits for the usage writes already scheduled for this run, so a consumer
+    /// that sees the run complete also sees its usage saved (#855). A failed usage write is logged and
+    /// does not fail the run.
     /// </summary>
     /// <param name="runId">The run ID that completed</param>
     /// <param name="generationId">The generation ID</param>
@@ -3270,6 +3734,23 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
         CancellationToken ct = default
     )
     {
+        // Persist this run's observed usage before any terminal ledger/lifecycle/completion becomes
+        // visible. Capture only already-scheduled observations; the reusable conversation and later
+        // descendants remain live, so this boundary must not force terminal completeness or join them.
+        await FlushUsageAsync(forceWrite: false, ct: ct);
+
+        // Same for the run's transcript rows, which AddToHistory saves without waiting: a reader that acts on
+        // the completion (a sub-agent roster saying the child finished, then a replay of its transcript) must
+        // find them in the store. Only saves already issued are waited for.
+        try
+        {
+            await WaitForIssuedSavesAsync().WaitAsync(ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            Logger.LogWarning(ex, "Waiting for issued message saves failed for thread {ThreadId}", ThreadId);
+        }
+
         if (RunLedgerStore != null)
         {
             var existing = await RunLedgerStore.LoadRunLedgerAsync(runId, ct);
@@ -3307,6 +3788,14 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
             ct: ct
         );
 
+        // The run ends here, before anyone is told it ended: a subscriber that acts on the completion (a
+        // mode switch, a reconfigure) must not find this run still in progress and be refused as busy.
+        lock (_stateLock)
+        {
+            _latestRunId = runId;
+            _currentRunId = null;
+        }
+
         await PublishToAllAsync(
             new RunCompletedMessage
             {
@@ -3323,12 +3812,6 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
             },
             ct
         );
-
-        lock (_stateLock)
-        {
-            _latestRunId = runId;
-            _currentRunId = null;
-        }
 
         if (isError)
         {
@@ -3355,7 +3838,8 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     ///   input was durably accepted (see <see cref="TrySendAsync(UserInput, CancellationToken)"/>) but the
     ///   process crashed
     ///   before a run was ever assigned to it. A synthetic orphan ledger row is created so
-    ///   resolving by that inputId needs no restart-specific branch of its own.
+    ///   resolving by that inputId needs no restart-specific branch of its own. An input THIS
+    ///   instance accepted is excluded: it is queued here, not left behind by a crash.
     /// Reconciliation failures are logged and swallowed — a transient store fault here must not
     /// prevent the agent from starting.
     /// </summary>
@@ -3398,9 +3882,17 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
             }
 
             var acceptedInputIds = await RunLedgerStore.ListAcceptedInputIdsAsync(ThreadId, ct);
+
+            // Snapshot taken AFTER the read: every id the read could see was noted before its write.
+            HashSet<string> ownAccepts;
+            lock (_ownAcceptsLock)
+            {
+                ownAccepts = new HashSet<string>(_acceptedBeforeReconcile ?? [], StringComparer.Ordinal);
+            }
+
             foreach (var inputId in acceptedInputIds)
             {
-                if (coveredInputIds.Contains(inputId))
+                if (coveredInputIds.Contains(inputId) || ownAccepts.Contains(inputId))
                 {
                     continue;
                 }
@@ -3430,6 +3922,14 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
                 "Run-ledger reconciliation failed for thread {ThreadId}; continuing without it",
                 ThreadId
             );
+        }
+        finally
+        {
+            // Never runs again for this instance, so later accepts need no tracking.
+            lock (_ownAcceptsLock)
+            {
+                _acceptedBeforeReconcile = null;
+            }
         }
     }
 

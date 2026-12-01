@@ -150,8 +150,8 @@ public class PromptCachingStreamParserTests
     [Fact]
     public void ProcessEvent_CacheWriteWithoutTtlSplit_ReportsZeroOneHourTokens()
     {
-        // This provider only sends default-TTL cache_control, so every write is a 5-minute write. Saying so
-        // explicitly (0 one-hour tokens) is what lets the cost estimate be complete instead of a lower bound.
+        // A response with no split reads as all 5-minute writes, which is exact for a 5-minute request. Saying
+        // so explicitly (0 one-hour tokens) is what lets the cost estimate be complete instead of a lower bound.
         var usage = StreamUsage("""{"input_tokens": 200, "cache_creation_input_tokens": 1500}""");
 
         Assert.Equal(1500, usage.GetExtraProperty<int>("cache_creation_input_tokens"));
@@ -227,5 +227,36 @@ public class PromptCachingStreamParserTests
         );
 
         return Assert.Single(results.OfType<UsageMessage>()).Usage;
+    }
+
+    private const string MessageStartWithCacheUsage = """
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_test",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-20250514",
+                "content": [],
+                "usage": {"input_tokens": 200, "output_tokens": 0, "cache_read_input_tokens": 3000}
+            }
+        }
+        """;
+
+    [Fact]
+    public void NewParserPerStream_ReusesTheSerializerMetadata()
+    {
+        // The agent builds a parser per streamed request. Options built per parser made System.Text.Json
+        // rebuild the Anthropic type metadata (and emit new accessor methods) on every request.
+        _ = new AnthropicStreamParser().ProcessEvent("message_start", MessageStartWithCacheUsage);
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 20; i++)
+        {
+            _ = new AnthropicStreamParser().ProcessEvent("message_start", MessageStartWithCacheUsage);
+        }
+
+        var perParser = (GC.GetAllocatedBytesForCurrentThread() - before) / 20;
+        Assert.True(perParser < 32 * 1024, $"a new parser allocated {perParser} bytes for one event");
     }
 }

@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Text;
 using AchieveAi.LmDotnetTools.AnthropicProvider.Agents;
 using AchieveAi.LmDotnetTools.AnthropicProvider.Models;
@@ -15,12 +16,15 @@ using AchieveAi.LmDotnetTools.GithubCopilotProvider.Reasoning;
 using AchieveAi.LmDotnetTools.LmAgentInfra;
 using AchieveAi.LmDotnetTools.LmAgentInfra.Agents;
 using AchieveAi.LmDotnetTools.LmAgentInfra.Auth;
+using AchieveAi.LmDotnetTools.LmAgentInfra.Capabilities;
 using AchieveAi.LmDotnetTools.LmAgentInfra.Context;
 using AchieveAi.LmDotnetTools.LmAgentInfra.Lifecycle;
 using AchieveAi.LmDotnetTools.LmAgentInfra.Sandbox;
 using AchieveAi.LmDotnetTools.LmCore.AgentRuntime;
 using AchieveAi.LmDotnetTools.LmCore.Agents;
 using AchieveAi.LmDotnetTools.LmCore.Core;
+using AchieveAi.LmDotnetTools.LmCore.Http;
+using AchieveAi.LmDotnetTools.LmCore.Messages;
 using AchieveAi.LmDotnetTools.LmCore.Middleware;
 using AchieveAi.LmDotnetTools.LmCore.Models;
 using AchieveAi.LmDotnetTools.LmCore.Utils;
@@ -45,14 +49,17 @@ using AchieveAi.LmDotnetTools.Misc.Web.Jina;
 using AchieveAi.LmDotnetTools.OpenAIProvider.Agents;
 using AchieveAi.LmDotnetTools.OpenAiResponsesProvider.Agents;
 using AchieveAi.LmDotnetTools.OpenAiResponsesProvider.Models;
+using AchieveAi.LmDotnetTools.Sandbox;
 using LmStreaming.Sample.Auth;
 using LmStreaming.Sample.Configuration;
 using LmStreaming.Sample.Controllers;
 using LmStreaming.Sample.Identity;
 using LmStreaming.Sample.Models;
 using LmStreaming.Sample.Persistence;
+using LmStreaming.Sample.SandboxApps;
 using LmStreaming.Sample.Services;
 using LmStreaming.Sample.Services.Discovery;
+using LmStreaming.Sample.Services.RemoteMcp;
 using LmStreaming.Sample.Tools;
 using LmStreaming.Sample.WebSocket;
 using Microsoft.AspNetCore.DataProtection;
@@ -76,6 +83,8 @@ Log.Logger = new LoggerConfiguration()
     .WriteTo.Console()
     .CreateBootstrapLogger();
 
+// The static logger this run installed: the bootstrap, then the host's own once the host is built.
+var ownLogger = Log.Logger;
 try
 {
     Log.Information("Starting LmStreaming.Sample application");
@@ -126,17 +135,25 @@ try
                 .Enrich.WithThreadId()
                 .Enrich.WithExceptionDetails()
                 .Enrich.WithProperty("Application", "LmStreaming.Sample")
-                // Add caller info: file path, line number, method name, namespace
-                .Enrich.WithCallerInfo(
-                    includeFileInfo: true,
-                    assemblyPrefix: "AchieveAi.", // Match our assemblies
-                    filePathDepth: 3
-                ) // Include last 3 path segments
+                // Add caller info (file path, line number, method name, namespace) to Warning and above
+                // only. The enricher captures and demystifies a full stack trace per event; on the
+                // per-chunk Debug/Information stream that was ~69% of the host's busy thread time.
+                // Request completion lines are left out too: see HostLogging.
+                .Enrich.OnWarningsExceptRequestLines(enrich =>
+                    enrich.WithCallerInfo(
+                        includeFileInfo: true,
+                        assemblyPrefix: "AchieveAi.", // Match our assemblies
+                        filePathDepth: 3
+                    ) // Include last 3 path segments
+                )
                 // File sink with structured JSON (includes all enriched properties)
                 .WriteTo.File(
                     new CompactJsonFormatter(),
                     logPath,
                     rollingInterval: RollingInterval.Day,
+                    fileSizeLimitBytes: context.Configuration.GetValue<long?>("LmStreaming:LogFileSizeLimitBytes")
+                        ?? 1_073_741_824,
+                    rollOnFileSizeLimit: true,
                     retainedFileCountLimit: 7,
                     shared: true
                 )
@@ -192,6 +209,34 @@ try
     // false every request resolves to the development principal, which is what keeps the existing
     // surface working unchanged.
     _ = builder.Services.AddSampleIdentity(builder.Configuration);
+
+    _ = builder.Services.AddSingleton(sp =>
+    {
+        var catalog = SandboxAppCatalog.Load(
+            sp.GetRequiredService<IConfiguration>(),
+            sp.GetRequiredService<IHostEnvironment>().IsDevelopment()
+                || sp.GetRequiredService<IHostEnvironment>().IsEnvironment("MiniAppLocalTest")
+        );
+        if (catalog.ProductionActivationBlocked)
+            sp.GetRequiredService<ILogger<SandboxAppCatalog>>()
+                .LogError("Mini Web App activation is disabled outside Development pending front-door trust review");
+        return catalog;
+    });
+    _ = builder.Services.AddSingleton<SandboxAppInstanceStore>();
+    _ = builder.Services.AddSingleton<SandboxAppAccess>();
+    _ = builder.Services.AddSingleton<SandboxAppDiscovery>();
+    _ = builder.Services.AddSingleton(sp =>
+    {
+        var configuration = sp.GetRequiredService<IConfiguration>();
+        var options = configuration.GetSection("BrowserDebug").Get<BrowserDebugOptions>() ?? new BrowserDebugOptions();
+        options.GatewayAppId =
+            configuration["BrowserDebug:GatewayAppId"] ?? configuration["SandboxGateway:AppId"] ?? "lmstreaming-sample";
+        return options;
+    });
+    _ = builder.Services.AddSingleton<BrowserDebugBindingStore>();
+    _ = builder.Services.AddSingleton<BrowserDebugAccess>();
+    _ = builder.Services.AddSingleton<SandboxAppCapability>();
+    _ = builder.Services.AddSingleton<ISandboxAppModeReadiness, SandboxAppModeReadiness>();
 
     // Bug#15: the data-protection key ring that signs and encrypts the time-limited READ grant which lets
     // header-less browser fetches (an <iframe src>, an <img src>, a relative <link> inside a rendered
@@ -330,9 +375,10 @@ try
     // as a hosted service but is non-fatal: when the gateway is not configured/available the app
     // still starts for all other modes; the hard failure surfaces only when Workspace Agent mode
     // actually tries to create a sandbox session.
-    var sandboxOptions =
+    var sandboxOptions = DefaultWorkspaceLeafWhenUnset(
         builder.Configuration.GetSection(SandboxGatewayOptions.SectionName).Get<SandboxGatewayOptions>()
-        ?? new SandboxGatewayOptions();
+            ?? new SandboxGatewayOptions()
+    );
 
     // An unattended host (the compaction eval runner) turns the browser-hosted question tool off so a
     // run can never park on a question nobody will answer. Default true keeps the interactive UI as is.
@@ -440,12 +486,25 @@ try
     // tests/E2E swap in a fake.
     _ = builder.Services.AddSingleton<IMarketplaceCatalogClient>(sp => new MarketplaceCatalogClient(
         sandboxOptions,
-        // The gateway is frequently offline; a short timeout fails fast instead of holding the
-        // request for the default 100s while the catalog is a best-effort, read-only browse.
-        GatewayHttpClient(TimeSpan.FromSeconds(10)),
+        // Browses still give up after 10 s (the client's browse timeout). The transport allows 5 min
+        // so the compatibility check can let a cold gateway finish its catalog build: 47-152 s was
+        // observed, and a 10 s transport cancelled every build, so the catalog never warmed.
+        GatewayHttpClient(TimeSpan.FromMinutes(5)),
         sp.GetRequiredService<ILogger<MarketplaceCatalogClient>>()
     ));
     _ = builder.Services.AddSingleton<WorkspaceCatalogCompatibilityService>();
+    // This app's git marketplaces (api/marketplaces/app). Registering clones before answering, so the
+    // timeout is longer than the catalog's.
+    _ = builder.Services.AddSingleton<IAppMarketplaceClient>(_ => new AppMarketplaceClient(
+        sandboxOptions,
+        GatewayHttpClient(TimeSpan.FromSeconds(120))
+    ));
+    // Workspace backups for the conversation inspector (gateway v0.1.16 /api/v1/backup/*).
+    _ = builder.Services.AddSingleton(sp => new SandboxWorkspaceBackup(
+        sandboxOptions,
+        sp.GetRequiredService<IWorkspaceStore>(),
+        GatewayHttpClient()
+    ));
 
     // OAuth auth-provider services (GitHub + Azure DevOps token injection for sandbox egress).
     var authOptions = builder.Configuration.GetSection(AuthOptions.SectionName).Get<AuthOptions>() ?? new AuthOptions();
@@ -548,7 +607,13 @@ try
                 .GetAsync(workspaceId, ct)
                 .ConfigureAwait(false);
             return workspace is null ? null : BuildWorkspaceRef(workspaceId, workspace);
-        }
+        },
+        // Each conversation's dedicated sandboxes, kept in its metadata: a restart reuses them and a conversation
+        // delete reaches them all.
+        ownedSandboxes: sp.GetRequiredService<ConversationOwnedSandboxes>()
+    ));
+    _ = builder.Services.AddSingleton(sp => new ConversationOwnedSandboxes(
+        sp.GetRequiredService<IConversationStore>()
     ));
 
     // The registry also implements the narrow file-browser surface the FileBrowserController depends on
@@ -590,6 +655,11 @@ try
     _ = builder.Services.AddSingleton(contextDiscoveryOptions);
     _ = builder.Services.AddSingleton<ContextDiscoveryFormatter>();
     _ = builder.Services.AddSingleton<ContextDiscoveryInjector>();
+    // One discovery-batch applier for both receivers: the legacy discovery webhook and the unified
+    // sandbox webhook (Auth:Webhook:UseSandboxWebhook), which also delivers task_completed.
+    _ = builder.Services.AddSingleton<ContextDiscoveryBatchHandler>();
+    _ = builder.Services.AddSingleton<SandboxTaskCompletionNotifier>();
+    _ = builder.Services.AddSingleton<SandboxMcpAuthService>();
     // Tracks received discovery webhooks per session for GET /api/diagnostics/context-discovery,
     // so an operator can confirm discoveries are actually arriving (vs. silently lost to an
     // unreachable callback host).
@@ -619,45 +689,56 @@ try
     });
     _ = builder.Services.AddSingleton<CodexMcpServerLifetime>();
 
-    // Register the SqliteConversationStore for conversation persistence. It implements EVERY store
-    // role the host consumes — IConversationStore, IRunLedgerStore, IConversationOwnershipStore,
-    // IRunLifecycleStore, IInputAcceptanceStore — and the host reaches the latter three by CASTING the
-    // single IConversationStore instance (e.g. `store is IInputAcceptanceStore`), so registering this
-    // one instance under IConversationStore + IRunLedgerStore covers all of them.
-    //
+    // Register the conversation store: SqliteConversationStore (fast appends, queryable by thread id)
+    // wrapped in IndexedConversationStore (the parent-child hierarchy index). The same instance also
+    // implements the IRunLedgerStore run-status ledger, so register it under both interfaces.
     // Why SQLite instead of the former FileConversationStore: the file store rewrote a thread's whole
-    // messages.json on every append (O(n) per message), so opening/continuing a long conversation grew
-    // steadily slower. SQLite appends one indexed row and answers "load thread N" / watermark / range
-    // reads directly. Behavioural parity is already pinned by the shared ConversationStoreHarness, which
-    // runs the SAME suite across the sqlite/file/memory stores.
-    //
-    // Registered as an INSTANCE (not a factory): Microsoft.Extensions.DependencyInjection does NOT track
-    // externally-created instances for disposal, so the synchronous ServiceProvider.Dispose() that the
-    // E2E host teardown uses will NOT touch this IAsyncDisposable-only object and cannot throw
-    // "only implements IAsyncDisposable" (that failure mode is specific to FACTORY registration, which
-    // the container owns). Deterministic release is wired on ApplicationStopped after Build() below.
-    // Path is configurable (default a sibling of the binary, beside notify-waits.db) so a
-    // WebApplicationFactory test can point it at an isolated file.
+    // messages.json on every append, so opening a long conversation got progressively slower; SQLite
+    // inserts one row and indexes by thread_id. Streaming incrementals stay in memory (merged by the
+    // pipeline); only finished messages are persisted.
     var conversationDbPath = builder.Configuration["LmStreaming:ConversationDbPath"];
     if (string.IsNullOrWhiteSpace(conversationDbPath))
     {
         conversationDbPath = Path.Combine(AppContext.BaseDirectory, "conversations.db");
     }
-
-    // Microsoft.Data.Sqlite opens — but does not CREATE — the database file's directory (unlike the
+    // Microsoft.Data.Sqlite opens but does NOT create the database file's parent directory (unlike the
     // former FileConversationStore, which created its root in its constructor). A configured path whose
-    // parent does not yet exist (an isolated temp dir in a WebApplicationFactory test, or a fresh deploy
-    // target) therefore fails host startup with "SQLite Error 14: unable to open database file". Create
-    // the parent up front so both production and tests boot regardless of whether the directory preexists.
+    // parent does not exist (a per-test temp dir, a fresh deploy) fails to open otherwise.
+    // The former FileConversationStore lived in conversations/ beside the binaries, and an upgrade
+    // carries that directory forward. Nothing imports it, so refuse to start over it unannounced.
+    LegacyConversationStoreGuard.EnsureNoUnimportedStore(
+        Path.Combine(AppContext.BaseDirectory, "conversations"),
+        conversationDbPath,
+        builder.Configuration.GetValue<bool>(LegacyConversationStoreGuard.AcknowledgeKey)
+    );
     var conversationDbDir = Path.GetDirectoryName(Path.GetFullPath(conversationDbPath));
     if (!string.IsNullOrEmpty(conversationDbDir))
     {
         _ = Directory.CreateDirectory(conversationDbDir);
     }
-
-    var conversationStore = new SqliteConversationStore(conversationDbPath);
-    _ = builder.Services.AddSingleton<IConversationStore>(conversationStore);
-    _ = builder.Services.AddSingleton<IRunLedgerStore>(conversationStore);
+    // IndexedConversationStore keeps its OWN parent-child hierarchy index in a JSON file; SQLite does
+    // not replace it. Home it beside the database now that there is no conversations/ directory.
+    var conversationIndexPath = Path.Combine(
+        conversationDbDir ?? AppContext.BaseDirectory,
+        "conversations.parent-child-index.json"
+    );
+    // Eight read connections; writes queue for one more of their own, so a write burst no longer takes them.
+    _ = builder.Services.AddSingleton(sp => new SqliteConversationStoreLifetime(
+        new SqliteConversationStore(
+            conversationDbPath,
+            sp.GetRequiredService<ILogger<SqliteConversationStore>>(),
+            maxConnections: 8
+        )
+    ));
+    _ = builder.Services.AddSingleton(sp => new IndexedConversationStore(
+        sp.GetRequiredService<SqliteConversationStoreLifetime>().Store,
+        conversationIndexPath
+    ));
+    _ = builder.Services.AddSingleton<IConversationStore>(sp => sp.GetRequiredService<IndexedConversationStore>());
+    _ = builder.Services.AddSingleton<IRunLedgerStore>(sp => sp.GetRequiredService<IndexedConversationStore>());
+    _ = builder.Services.AddHostedService(sp =>
+        ActivatorUtilities.CreateInstance<SqliteWalCheckpointService>(sp, conversationDbPath)
+    );
 
     // #145: durable notify-wait persistence. Register ONLY the (non-disposable) INotifyWaitStore and
     // construct its SqliteConnectionFactory INLINE — deliberately NOT as a separately-tracked
@@ -759,16 +840,31 @@ try
     // Provider id → IStreamingAgent. Receives the per-conversation provider id resolved
     // by the pool (request → persisted → default), so this factory does not know about
     // LM_PROVIDER_MODE — it just dispatches by id.
+    // Provider HTTP retry policy (#930 P1 item 1): one instance from LmStreaming:ProviderRetry, handed to
+    // every provider client below. No section keeps RetryOptions.Default.
+    builder.Services.TryAddSingleton(sp => ProviderRetrySettings.Bind(sp.GetRequiredService<IConfiguration>()));
+
+    // Builds the agent for a discovered Copilot model. It is a service only so a test can swap in a fake
+    // and check, offline, that the reasoning-replay switch (#769) reaches the agent from both places that
+    // build one. The default is the same static method both places called before.
+    builder.Services.TryAddSingleton<CopilotModelAgentFactory>(CreateCopilotModelAgent);
+
     _ = builder.Services.AddSingleton<Func<string, IStreamingAgent>>(sp =>
         providerId =>
         {
             var loggerFactory = sp.GetRequiredService<ILoggerFactory>();
+            var retryOptions = sp.GetRequiredService<RetryOptions>();
 
             // Discovered Copilot models route by their transport (Anthropic Messages vs OpenAI
             // Responses); everything else is a fixed provider handled by the switch below.
             if (sp.GetRequiredService<ProviderRegistry>().TryGetCopilotModel(providerId, out var copilotModel))
             {
-                return CreateCopilotModelAgent(copilotModel, loggerFactory);
+                return sp.GetRequiredService<CopilotModelAgentFactory>()(
+                    copilotModel,
+                    loggerFactory,
+                    retryOptions,
+                    ReasoningReplaySettings.IsOn(sp.GetRequiredService<IConfiguration>(), providerId)
+                );
             }
 
             // Discovered Anthropic-compatible provider-family models (e.g. DeepSeek) route through the
@@ -776,15 +872,19 @@ try
             // family's own base URL/API key instead of fixed env vars.
             if (sp.GetRequiredService<ProviderRegistry>().TryGetAnthropicCompatModel(providerId, out var compatModel))
             {
-                return CreateAnthropicCompatAgent(compatModel, loggerFactory);
+                return CreateAnthropicCompatAgent(compatModel, loggerFactory, retryOptions);
             }
 
             return providerId.ToLowerInvariant() switch
             {
-                "openai" => CreateOpenAiAgent(loggerFactory),
-                "anthropic" => CreateAnthropicAgent(loggerFactory),
-                "test-anthropic" => CreateAnthropicTestAgent(loggerFactory, sp.GetRequiredService<ITestAgentBuilder>()),
-                "test" => CreateTestAgent(loggerFactory, sp.GetRequiredService<ITestAgentBuilder>()),
+                "openai" => CreateOpenAiAgent(loggerFactory, retryOptions),
+                "anthropic" => CreateAnthropicAgent(loggerFactory, retryOptions),
+                "test-anthropic" => CreateAnthropicTestAgent(
+                    loggerFactory,
+                    sp.GetRequiredService<ITestAgentBuilder>(),
+                    retryOptions
+                ),
+                "test" => CreateTestAgent(loggerFactory, sp.GetRequiredService<ITestAgentBuilder>(), retryOptions),
                 _ => throw new ProviderUnavailableException(
                     providerId,
                     "no IStreamingAgent factory is registered for this provider"
@@ -813,12 +913,15 @@ try
     // runs no loop of its own and drives every review into a conversation here — so the catalog the
     // UsageLedger resolves against has to be composed and registered by THIS process. See PricingCatalog
     // for the configuration shape and docs/features/public-pricing-catalog.md for which rates are shipped
-    // (cited public list prices only, #682; Copilot ids at their vendor's retail API price) and which are unpriced.
+    // (cited public list prices only, #682; the source varies by model) and which are unpriced.
     _ = builder.Services.AddConfiguredPricing(builder.Configuration);
 
     // #721: the Compaction section, bound once for the process and shared by the pool's loops and the
     // conversations controller's manual-compaction capability.
     _ = builder.Services.AddSingleton(sp => CompactionHostSetup.BindOptions(sp.GetRequiredService<IConfiguration>()));
+
+    // Read here so a bad value stops the host at startup, not each new sandbox chat.
+    var toolOutputMaxInlineBytes = ToolOutputHostSetup.ReadMaxInlineBytes(builder.Configuration);
 
     // Experimental elapsed-time notice: bound once, handed to every root loop the pool builds. On by
     // default in this sample; see ElapsedTimeNoticeHostSetup.
@@ -911,6 +1014,25 @@ try
             }
         }
 
+        // Best-effort disposal of a provider agent built for a configuration that no loop took over.
+        static void DisposeUnadoptedProviderAgent(IStreamingAgent? providerAgent)
+        {
+            try
+            {
+                if (providerAgent is IAsyncDisposable asyncDisposable)
+                {
+                    asyncDisposable.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                }
+                else if (providerAgent is IDisposable disposable)
+                {
+                    disposable.Dispose();
+                }
+            }
+            catch
+            { /* ignore cleanup errors */
+            }
+        }
+
         // Start mirroring every conversation's messages into its workspace (#251).
         //
         // THIS WRAPPER IS THE ATTACH POINT, and it is a wrapper rather than a call inside the factory
@@ -948,11 +1070,42 @@ try
                 return result;
             };
 
+        // Loaded-vs-available skill tiers, one per conversation: keyed by the conversation's tool scope,
+        // which the pool already carries across switches, and owned by it, so it is disposed with the
+        // pool entry. The mode store is read directly because the pool's AgentProfile has no Tiers.
+        var capabilityTiersByScope = new ConditionalWeakTable<ConversationToolScope, CapabilityTiers>();
+        var chatModeStore = sp.GetRequiredService<IChatModeStore>();
+        // Dev-only fault switches for the manual "PATCH fails" scenarios: in Development only,
+        // SkillTiers:DevFailPatch=true fails every tier PATCH before a request is sent, and
+        // SkillTiers:DevDelayPatchMs=N holds every tier PATCH N ms first (past the 10 s bounds = a timeout). Read
+        // per call, so an edit to appsettings.Development.json takes effect live. Absent (the default) or any
+        // other environment: no effect.
+        var tierConfiguration = sp.GetRequiredService<IConfiguration>();
+        var tierDevFaultsAllowed = sp.GetRequiredService<IHostEnvironment>().IsDevelopment();
+        // A mode switch's own request, while the factory builds for it: where a tier setup that did not take is noted.
+        var tierRequests = sp.GetRequiredService<IHttpContextAccessor>();
+
         var pool = new MultiTurnAgentPool(
             AttachingToMirror(context =>
             {
                 var threadId = context.ThreadId;
                 var mode = context.Mode;
+                if (mode.Id == SystemChatModes.MiniWebAppBuilderModeId)
+                {
+                    if (
+                        !sp.GetRequiredService<SandboxAppCatalog>().Enabled
+                        || (
+                            !sp.GetRequiredService<SandboxAppCatalog>().SameOriginDevelopment
+                            && !sp.GetRequiredService<ConversationAuthorizer>().IsEnforced
+                        )
+                    )
+                        throw new InvalidOperationException("Mini Web App Builder is unavailable on this host.");
+                    mode = mode with
+                    {
+                        SystemPrompt =
+                            mode.SystemPrompt + $" Workspace ID for Mini Web App links: {context.WorkspaceId}.",
+                    };
+                }
                 // The capacity resolver rides on the lifecycle bundle so every loop built below — and every
                 // sub-agent spawned from one — sizes its context against the model's window (#681). A bundle
                 // minted here for the purpose publishes nothing and stores nothing, so the loop's lifecycle
@@ -998,22 +1151,49 @@ try
                 // Workflow Author's Read/Grep/Skill) gets the same session and a narrower tool slice
                 // wired further below; this shared block establishes what they have in common.
                 var caps = ModeCapabilities.Resolve(mode.EnabledCapabilityTools);
+                if (caps.MiniAppDebugTools && !sp.GetRequiredService<SandboxAppCatalog>().Enabled)
+                    throw new InvalidOperationException("Mini App debugging requires SandboxApps:Enabled.");
+                if (caps.BrowserDebugTools)
+                {
+                    if (sp.GetRequiredService<BrowserDebugBindingStore>().UnavailableReason is { } browserReason)
+                        throw new InvalidOperationException(browserReason);
+                    if (callerCredential is not null)
+                        throw new InvalidOperationException(
+                            "Browser debugging currently requires an interactive conversation."
+                        );
+                    if (sandboxCredential.AppId != sp.GetRequiredService<BrowserDebugOptions>().GatewayAppId)
+                        throw new InvalidOperationException(
+                            "BrowserDebug:GatewayAppId must match this host's sandbox gateway app identity."
+                        );
+                }
                 // True when the mode takes the whole gateway surface rather than a named subset.
-                // Only a full-surface mode can be served over the Copilot CLI transport, which
-                // connects to /mcp directly and cannot apply a per-tool filter.
-                var hasFullSandboxSurface = caps.NeedsSandbox && caps.SandboxToolAllowList is null;
+                // Copilot uses its dynamic tool bridge for workspace functions. Host debug tools
+                // need the image-aware MultiTurnAgent provider arm below.
+                var hasFullSandboxSurface =
+                    caps.SandboxTools
+                    && caps.SandboxToolAllowList is null
+                    && !caps.MiniAppDebugTools
+                    && !caps.BrowserDebugTools;
                 var sandboxRegistry = sp.GetRequiredService<SandboxSessionRegistry>();
                 var sandboxLifetime = sp.GetRequiredService<SandboxGatewayLifetime>();
-                SandboxSession? sandboxSession = null;
-                var provisionedWorkingDirectory = ConversationWorkingDirectory
-                    .ReadAsync(conversationStore, threadId)
+                // A sandbox release that moves this thread (POST sandbox/release) commits its new directory and
+                // dedicated flag only after the old sandbox is gone. Wait for it before reading either, so an agent
+                // admitted during the move builds in the new directory. This covers a shared thread becoming
+                // dedicated too: it owns no sandbox yet, but the move is keyed by the thread. Sync-over-async like
+                // the reads below: the pool's agent-factory delegate is synchronous (GetOrCreateAgent is sync).
+                sandboxRegistry.WaitForOwnerMoveAsync(threadId).GetAwaiter().GetResult();
+                var requestedWorkingDirectory = ConversationWorkingDirectory
+                    .ReadAsync(sp.GetRequiredService<IConversationStore>(), threadId)
                     .GetAwaiter()
                     .GetResult();
-                ConversationWorkingDirectory.EnsureProviderSupportsHome(
-                    provisionedWorkingDirectory,
-                    normalizedProviderId,
-                    caps.NeedsSandbox
-                );
+                ConversationWorkingDirectory? conversationWorkingDirectory = null;
+                if (requestedWorkingDirectory is not null)
+                {
+                    ConversationWorkingDirectory.EnsureSupported(providerId, caps.NeedsSandbox);
+                }
+                SandboxSession? sandboxSession = null;
+                // The conversation's workspace tiers, read with the workspace below; they extend a tiered mode only.
+                WorkspaceTiers? workspaceTiers = null;
                 // Staged for the pool to publish as part of a successful agent-entry commit (WI #195): the
                 // ONLY authoritative "this conversation has a sandbox workspace" signal for the file browser.
                 SandboxEstablishedBinding? stagedBinding = null;
@@ -1025,15 +1205,9 @@ try
                     // sandbox gateway. Reject the CLI-only providers and mock variants up front instead
                     // of creating an unused sandbox session and an agent with no sandbox tools.
                     //
-                    // Copilot is a special case, and the rule is about the SHAPE of the selection, not
-                    // the mode's identity: its CLI transport connects to the raw /mcp with no per-tool
-                    // filter, so it can serve a full-surface mode but cannot honour a named subset.
-                    // Handing it the full surface for a mode that asked for Read/Grep/Skill would
-                    // defeat the narrowing, and it cannot consume the filtered FunctionRegistry path
-                    // either - so a partial-surface mode on Copilot would get NEITHER the tools it
-                    // asked for NOR the workflow-authoring tools (its provider arm returns before those
-                    // are wired). Reject it here rather than establishing a live session and appending
-                    // a system-prompt suffix promising tools it can't have.
+                    // Keep the existing CLI mode restriction: host workflow/debug functions are
+                    // registered only on the API provider arm. Plain workspace modes reach Copilot's
+                    // filtered dynamic bridge, never an unfiltered external MCP endpoint.
                     var copilotCannotNarrowSandbox = !hasFullSandboxSurface && normalizedProviderId is "copilot";
                     if (
                         normalizedProviderId is "codex" or "claude" or "codex-mock" or "claude-mock" or "copilot-mock"
@@ -1047,8 +1221,7 @@ try
                                 + "; this provider is not wired for the sandbox"
                                 + (
                                     copilotCannotNarrowSandbox
-                                        ? " when the mode selects only some workspace tools (Copilot "
-                                            + "cannot filter the gateway's tool surface)."
+                                        ? " when the mode selects host workflow/debug functions or only some workspace tools."
                                         : "."
                                 )
                         );
@@ -1062,23 +1235,56 @@ try
                         : workspaceId;
                     var workspaceStore = sp.GetRequiredService<IWorkspaceStore>();
                     var workspace = workspaceStore.GetAsync(effectiveWorkspaceId).GetAwaiter().GetResult();
-                    var workspaceRef = BuildWorkspaceRef(effectiveWorkspaceId, workspace) with
-                    {
-                        HomeRelativePath = provisionedWorkingDirectory,
-                    };
-                    if (publicationCallback is not null && mode.Id == WorkflowPublicationOptions.ModeId)
-                        workspaceRef = workspaceRef with { BlockProviderEgress = true };
+                    workspaceTiers = workspace?.Tiers;
+                    var workspaceRef = BuildWorkspaceRef(effectiveWorkspaceId, workspace);
                     var envApplier = sp.GetRequiredService<SandboxEnvApplier>();
                     var effectiveEnv = envApplier
                         .ComputeEffectiveAsync(threadId, effectiveWorkspaceId, mode.Id, CancellationToken.None)
                         .GetAwaiter()
                         .GetResult();
+                    // Read on every build (restart, mode or provider switch, pool refresh), like the working
+                    // directory. Fail-closed: an unreadable stored value throws rather than reading as false.
+                    var readOnlyEgress = ConversationReadOnlyEgress
+                        .ReadAsync(sp.GetRequiredService<IConversationStore>(), threadId)
+                        .GetAwaiter()
+                        .GetResult();
                     // First create carries the full merged map; a gateway-404 recreate only knows the
                     // workspace layer, which the Ensure call after the session resolves tops up.
-                    workspaceRef = workspaceRef with
+                    // The workflow publication mode publishes only through native callbacks, so its sandbox
+                    // may read the providers but never write to them directly.
+                    if (publicationCallback is not null && mode.Id == WorkflowPublicationOptions.ModeId)
                     {
-                        Env = effectiveEnv,
-                    };
+                        readOnlyEgress = true;
+                    }
+                    workspaceRef = workspaceRef with { Env = effectiveEnv, ReadOnlyEgress = readOnlyEgress };
+                    // A dedicated sandbox is this thread's alone, and the gateway lets its agents write only in the
+                    // conversation's working directory. Read on every build, fail-closed, like read-only egress.
+                    if (
+                        ConversationDedicatedSandbox
+                            .ReadAsync(sp.GetRequiredService<IConversationStore>(), threadId)
+                            .GetAwaiter()
+                            .GetResult()
+                    )
+                    {
+                        // Every way a dedicated thread gets an agent comes through here (provision, mode switch,
+                        // fork, a mode edited after the fact), so this is the check nothing can route around.
+                        if (ConversationDedicatedSandbox.ModeRefusal(caps) is { } modeRefusal)
+                        {
+                            throw new DedicatedSandboxModeUnsupportedException(modeRefusal);
+                        }
+
+                        workspaceRef = workspaceRef with
+                        {
+                            OwnerThreadId = threadId,
+                            WorkingDir = ConversationDedicatedSandbox.ResolveWorkingDir(
+                                requestedWorkingDirectory
+                                    ?? throw new InvalidOperationException(
+                                        $"Thread '{threadId}' has a dedicated sandbox but no working directory."
+                                    ),
+                                workspace?.WorkingDir
+                            ),
+                        };
+                    }
                     if (workspace is not null)
                     {
                         try
@@ -1116,6 +1322,44 @@ try
                         .GetOrCreateLiveSessionAsync(workspaceRef, credential: callerCredential)
                         .GetAwaiter()
                         .GetResult();
+                    // The one place a thread is handed a sandbox (the pool refresh rebuilds through here when
+                    // the session changes). A read-only thread must never run in a full-write sandbox, nor a
+                    // normal thread in a read-only one.
+                    if (
+                        !string.Equals(
+                            sandboxSession.OwnerThreadId,
+                            workspaceRef.OwnerThreadId,
+                            StringComparison.Ordinal
+                        )
+                    )
+                    {
+                        throw new InvalidOperationException(
+                            $"Thread '{threadId}' asked for the sandbox of owner '{workspaceRef.OwnerThreadId ?? "(shared)"}' "
+                                + $"but got session '{sandboxSession.SessionId}' of owner '{sandboxSession.OwnerThreadId ?? "(shared)"}'."
+                        );
+                    }
+                    if (sandboxSession.ReadOnlyEgress != workspaceRef.ReadOnlyEgress)
+                    {
+                        throw new InvalidOperationException(
+                            $"Thread '{threadId}' asked for a sandbox with read-only egress = "
+                                + $"{workspaceRef.ReadOnlyEgress} but got session '{sandboxSession.SessionId}' "
+                                + $"with read-only egress = {sandboxSession.ReadOnlyEgress}."
+                        );
+                    }
+                    loggerFactory
+                        .CreateLogger("LmStreaming.Sample.SandboxBinding")
+                        .LogInformation(
+                            "Thread {ThreadId} bound to sandbox session {SessionId} (workspace {WorkspaceId}, "
+                                + "app {AppId}, read-only egress {ReadOnlyEgress}, owner {OwnerThreadId}, "
+                                + "working dir {WorkingDir})",
+                            threadId,
+                            sandboxSession.SessionId,
+                            effectiveWorkspaceId,
+                            (callerCredential ?? sandboxRegistry.DefaultCredential).AppId,
+                            sandboxSession.ReadOnlyEgress,
+                            sandboxSession.OwnerThreadId,
+                            sandboxSession.WorkspaceWorkingDir
+                        );
                     // The effective credential is the caller's or the process default (never null) — used for
                     // gateway calls. The THIRD arg preserves the original caller's provenance (null for the
                     // interactive UI) so the file-browser resolver can distinguish an interactive owner from
@@ -1147,12 +1391,30 @@ try
                         )
                         .GetAwaiter()
                         .GetResult();
-                    // These are remote container paths. Gateway has acknowledged the native tool home;
-                    // formatting the prompt must never inspect the LmStreaming host filesystem.
-                    var toolHome = sandboxSession.HomeRelativePath is null
-                        ? sandboxSession.HostPath
-                        : sandboxSession.HostPath.TrimEnd('/') + "/" + sandboxSession.HomeRelativePath;
-                    var wsSuffix = BuildWorkspaceSuffix(toolHome, caps.SandboxToolAllowList);
+                    // A dedicated sandbox needs no host-side cwd wrapper: the gateway already defaults its tools and
+                    // shells to the working directory and enforces it. The wrapper would also be wrong there: it runs
+                    // Bash through the operations API, which the gateway runs in the harness view, writable everywhere.
+                    if (requestedWorkingDirectory is not null && sandboxSession.OwnerThreadId is null)
+                    {
+                        conversationWorkingDirectory = ConversationWorkingDirectory
+                            .ResolveAsync(sandboxRegistry, sandboxSession, requestedWorkingDirectory)
+                            .GetAwaiter()
+                            .GetResult();
+                    }
+                    // The suffix must name the tools this agent ACTUALLY has, or the model will
+                    // confidently claim tools (Write/Edit/Bash/...) that do not exist for it. Derived
+                    // from the mode's own allow-list rather than from its id, so a narrowed copy gets a
+                    // narrowed suffix instead of Workspace Agent's promises.
+                    var wsSuffix = BuildWorkspaceSuffix(
+                        sandboxSession.HostPath,
+                        caps.SandboxTools ? caps.SandboxToolAllowList : new HashSet<string>(StringComparer.Ordinal)
+                    );
+                    if (requestedWorkingDirectory is not null)
+                    {
+                        wsSuffix += sandboxSession.OwnerThreadId is null
+                            ? $"\nConversation shell/file default working directory: {requestedWorkingDirectory} (relative to workspace root). This is not a filesystem jail. Background Bash and unsupported sandbox tools are refused."
+                            : $"\nConversation shell/file working directory: {requestedWorkingDirectory} (relative to workspace root). You can write only inside it; the rest of the workspace is read-only. Use /tmp for scratch files.";
+                    }
 
                     // Seed any context files (CLAUDE.md / AGENTS.md) the gateway has already
                     // discovered into the system prompt. Mid-session deliveries land via the
@@ -1324,6 +1586,7 @@ try
 
                 if (string.Equals(normalizedProviderId, "copilot", StringComparison.Ordinal))
                 {
+                    var copilotResources = new List<IAsyncDisposable>();
                     // Keep hosted/Jina web tools conversation-local; the shared registry is a process
                     // singleton and must never retain an MCP client owned by one pooled agent.
                     var copilotRegistry = new FunctionRegistry();
@@ -1344,6 +1607,8 @@ try
                         new CopilotOptions(),
                         loggerFactory
                     );
+                    if (cliHostedSearch.Resource is not null)
+                        copilotResources.Add(cliHostedSearch.Resource);
                     try
                     {
                         _ = WebToolRegistrationPolicy.Apply(
@@ -1362,17 +1627,48 @@ try
                         // caller's /mcp tool calls carry its own identity; the interactive UI (null)
                         // falls back to the default (issue #153 M1/M2). Connect-time-frozen for the
                         // pooled agent by design — not re-evaluated per turn.
-                        // Only a full-surface mode reaches here with a sandbox: a partial allow-list
-                        // on Copilot was rejected above, because the CLI connects to /mcp directly and
-                        // cannot filter the gateway's tool surface.
-                        Dictionary<string, string>? sandboxMcpHeaders = null;
+                        IReadOnlyList<string> sandboxToolNames = [];
                         if (hasFullSandboxSurface)
                         {
-                            sandboxMcpHeaders = new Dictionary<string, string>
+                            var sandboxMcpHeaders = new Dictionary<string, string>
                             {
                                 ["X-Session-ID"] = sandboxSession!.SessionId,
                             };
                             AddSandboxAuthHeaders(sandboxMcpHeaders, callerCredential ?? sandboxCredential);
+                            var sandboxTools = new FunctionRegistry();
+                            var clients = ConnectFilteredHttpMcpClient(
+                                sandboxTools,
+                                "sandbox",
+                                $"{sandboxLifetime.GatewayBaseUrl}/mcp",
+                                sandboxMcpHeaders,
+                                loggerFactory,
+                                toolNames: null,
+                                omitServerPrefix: true,
+                                handlerDecorator: handler =>
+                                    SandboxToolHealth.Wrap(
+                                        SandboxBackgroundTaskTracker.Wrap(
+                                            handler,
+                                            sandboxRegistry,
+                                            sandboxSession!.SessionId,
+                                            threadId
+                                        )
+                                    ),
+                                transportHandler: sp.GetKeyedService<HttpMessageHandler>(SandboxMcpTransportHandlerKey),
+                                agentIdResolver: () => SandboxSubAgentIdentity.ForCurrentFlow(threadId),
+                                // No tiers on this path, so a gateway search tool (which a gateway env default can
+                                // list unasked) would be a new tool for the model, and SearchAgents finds nothing.
+                                contractSink: (contract, _) => CapabilityTiers.IsGatewaySearchTool(contract.Name)
+                            );
+                            copilotResources.AddRange(clients.Cast<IAsyncDisposable>());
+                            var (contracts, handlers) = sandboxTools.Build();
+                            if (!contracts.Any())
+                                throw new ProviderUnavailableException(
+                                    normalizedProviderId,
+                                    "Sandbox workspace tools are unavailable."
+                                );
+                            foreach (var contract in contracts)
+                                _ = copilotRegistry.AddFunction(contract, handlers[contract.Name], "sandbox");
+                            sandboxToolNames = [.. contracts.Select(contract => contract.Name)];
                         }
 
                         return new MultiTurnAgentPool.AgentCreationResult(
@@ -1383,31 +1679,23 @@ try
                                 requestResponseDumpFileName,
                                 conversationStore,
                                 loggerFactory,
-                                extraMcpServers: hasFullSandboxSurface
-                                    ? BuildHttpMcpServer(
-                                        "sandbox",
-                                        $"{sandboxLifetime.GatewayBaseUrl}/mcp",
-                                        sandboxMcpHeaders!
-                                    )
-                                    : null,
-                                workingDirectoryOverride: null,
-                                lifecycleServices: lifecycleServices
+                                workingDirectoryOverride: hasFullSandboxSurface ? sandboxSession!.HostPath : null,
+                                lifecycleServices: lifecycleServices,
+                                additionalEnabledTools: sandboxToolNames,
+                                clientFactory: sp.GetKeyedService<
+                                    Func<
+                                        CopilotSdkOptions,
+                                        Microsoft.Extensions.Logging.ILogger?,
+                                        AchieveAi.LmDotnetTools.CopilotSdkProvider.Agents.ICopilotSdkClient
+                                    >
+                                >(CopilotSdkClientFactoryKey)
                             ),
-                            cliHostedSearch.Resource is null ? null : [cliHostedSearch.Resource]
+                            copilotResources.Count == 0 ? null : copilotResources
                         );
                     }
                     catch
                     {
-                        if (cliHostedSearch.Resource is not null)
-                        {
-                            try
-                            {
-                                cliHostedSearch.Resource.DisposeAsync().AsTask().GetAwaiter().GetResult();
-                            }
-                            catch
-                            { /* ignore cleanup errors so the construction failure remains primary */
-                            }
-                        }
+                        DisposeOwnedResources(copilotResources);
 
                         throw;
                     }
@@ -1439,7 +1727,11 @@ try
                 // them, and disposing them there would break a switch that was correctly refused.
                 var carriedOver = new HashSet<object>(ReferenceEqualityComparer.Instance);
 
-                var providerAgent = agentFactory(normalizedProviderId);
+                // Built inside the try below and owned by this attempt until a loop takes it: the
+                // construction-failure path disposes it, with any fallback agents it holds, unless
+                // `providerAgentAdopted` says a loop already owns it.
+                IStreamingAgent? providerAgent = null;
+                var providerAgentAdopted = false;
 
                 // Per-conversation tool registry: clone the shared (stateless) sample tools and
                 // layer a FRESH TaskManager on top so every chat gets its own isolated todo list
@@ -1498,6 +1790,14 @@ try
                 else
                 {
                     _ = carriedOver.Add(scope);
+                }
+
+                if (!capabilityTiersByScope.TryGetValue(scope, out var capabilityTiers))
+                {
+                    capabilityTiers = scope.Own(
+                        new CapabilityTiers(threadId, conversationStore, loggerFactory.CreateLogger<CapabilityTiers>())
+                    );
+                    capabilityTiersByScope.Add(scope, capabilityTiers);
                 }
 
                 var taskManager = scope.Board;
@@ -1619,7 +1919,123 @@ try
                     );
                 }
 
-                if (caps.NeedsSandbox)
+                if (caps.MiniAppDebugTools)
+                {
+                    var appCatalog = sp.GetRequiredService<SandboxAppCatalog>();
+                    var appDebugProvider = new MiniAppDebugToolProvider(
+                        sp.GetRequiredService<IWorkspaceFileBrowser>(),
+                        sp.GetRequiredService<SandboxAppDiscovery>(),
+                        sandboxSession!.SessionId,
+                        string.IsNullOrWhiteSpace(workspaceId)
+                            ? SandboxSessionRegistry.DefaultWorkspaceId
+                            : workspaceId,
+                        appCatalog.SameOriginDevelopment ? appCatalog.BrowserOrigin!.Host : appCatalog.AppDomain
+                    );
+                    _ = filteredRegistry.AddProvider(
+                        AllowListedFunctionProvider.Wrap(appDebugProvider, caps.MiniAppDebugToolAllowList)
+                    );
+                }
+
+                if (caps.BrowserDebugTools)
+                {
+                    var authorizer = sp.GetRequiredService<ConversationAuthorizer>();
+                    var principal = authorizer.Current;
+                    if (authorizer.IsEnforced && principal is null)
+                        throw new InvalidOperationException(
+                            "Browser debugging requires the current interactive principal."
+                        );
+                    var browserProvider = new BrowserDebugToolProvider(
+                        sp.GetRequiredService<BrowserDebugBindingStore>(),
+                        sp.GetRequiredService<BrowserDebugAccess>(),
+                        sp.GetRequiredService<IWorkspaceFileBrowser>(),
+                        sp.GetRequiredService<SandboxAppDiscovery>(),
+                        new BrowserDebugGateway(
+                            CreateBrowserGatewayClient(sandboxLifetime.GatewayBaseUrl, sandboxCredential)
+                        ),
+                        threadId,
+                        workspaceId ?? SandboxSessionRegistry.DefaultWorkspaceId,
+                        sandboxSession!.SessionId,
+                        principal,
+                        sp.GetRequiredService<SandboxAppCatalog>().Enabled,
+                        loggerFactory.CreateLogger<BrowserDebugToolProvider>()
+                    );
+                    ownedResources.Add(browserProvider);
+                    _ = filteredRegistry.AddProvider(
+                        AllowListedFunctionProvider.Wrap(browserProvider, caps.BrowserDebugToolAllowList)
+                    );
+                }
+
+                // Skill tiers run BEFORE the sandbox connect below: that connect's tools/list goes out with
+                // the root's gateway agent id, so the Skill text it registers already lists only the root's
+                // loaded + pinned skills. A mode without `tiers`, without sandbox tools or without Skill
+                // leaves the instance inert: no gateway call, no agent id, no SearchSkill.
+                var tierSessionId =
+                    caps.SandboxTools
+                    && sandboxSession is not null
+                    && (caps.SandboxToolAllowList is null || caps.SandboxToolAllowList.Contains("Skill"))
+                        ? sandboxSession.SessionId
+                        : null;
+                var modeTiers = tierSessionId is null
+                    ? null
+                    : chatModeStore.GetModeAsync(mode.Id).GetAwaiter().GetResult()?.Tiers;
+                // The sandbox client this build connects below; a rotation lists Skill again through it.
+                McpClient? tierSkillClient = null;
+                // STAGED, not configured: the conversation's live tiers move only when this build becomes the
+                // conversation's (the commits below). A refused switch or a throw disposes the stage unused, so the
+                // live loop keeps its Skill, its selected skill search, agent id and view exactly as they were.
+                using var tierStage = capabilityTiers
+                    .StageAsync(
+                        modeTiers is null ? null : ToTierSettings(modeTiers, workspaceTiers),
+                        modeTiers is null
+                            ? null
+                            : new SkillTierGateway(
+                                ct => sandboxRegistry.GetSkillCatalogAsync(tierSessionId!, agentId: null, ct),
+                                async (agentId, set, ct) =>
+                                {
+                                    if (
+                                        tierDevFaultsAllowed
+                                        && tierConfiguration.GetValue<bool>("SkillTiers:DevFailPatch")
+                                    )
+                                    {
+                                        throw new InvalidOperationException(
+                                            "Dev fault switch SkillTiers:DevFailPatch is on; the tier PATCH was not sent."
+                                        );
+                                    }
+
+                                    if (
+                                        tierDevFaultsAllowed
+                                        && tierConfiguration.GetValue<int>("SkillTiers:DevDelayPatchMs")
+                                            is > 0
+                                                and var delayMs
+                                    )
+                                    {
+                                        await Task.Delay(delayMs, ct).ConfigureAwait(false);
+                                    }
+
+                                    await sandboxRegistry
+                                        .PatchSkillTiersAsync(tierSessionId!, agentId, set, reset: true, ct)
+                                        .ConfigureAwait(false);
+                                },
+                                ct => ListSandboxToolAsync(tierSkillClient, CapabilityTiers.SkillToolName, ct)
+                            ),
+                        CancellationToken.None
+                    )
+                    .GetAwaiter()
+                    .GetResult();
+                // A mode or provider switch answers with this (its Warning) once the build is the conversation's.
+                if (tierStage.SetupWarning is { } tierWarning && tierRequests.HttpContext is { } tierRequest)
+                {
+                    tierRequest.Items[ConversationsController.TierSetupWarningItem] = tierWarning;
+                }
+
+                // This build's own sandbox listing presents the staged agent id; the live loop keeps the live one.
+                using var tierBuildFlow = tierStage.EnterBuildFlow();
+                if (tierStage.IsActive)
+                {
+                    _ = filteredRegistry.AddProvider(tierStage.RootProvider);
+                }
+
+                if (caps.SandboxTools)
                 {
                     // Expose the sandbox file/shell tools via the gateway's MCP endpoint, bound to this
                     // agent's sandbox session by the X-Session-ID header and the app's sandbox auth
@@ -1656,33 +2072,115 @@ try
                         (callerCredential ?? sandboxCredential).AppId
                     );
                     var keptSandboxClient = ReusedResource<McpClient>(context.Existing, sandboxClientKey);
-                    var sandboxClients = caps.SandboxToolAllowList is { } sandboxAllowList
-                        ? ConnectFilteredHttpMcpClient(
-                            filteredRegistry,
-                            "sandbox",
-                            $"{sandboxLifetime.GatewayBaseUrl}/mcp",
-                            sandboxMcpHeaders,
-                            loggerFactory,
-                            toolNames: sandboxAllowList,
-                            omitServerPrefix: true,
-                            handlerDecorator: SandboxToolHealth.Wrap,
-                            transportHandler: sandboxTransportHandler,
-                            existingClient: keptSandboxClient
-                        )
-                        : ConnectHttpMcpClient(
-                            filteredRegistry,
-                            "sandbox",
-                            $"{sandboxLifetime.GatewayBaseUrl}/mcp",
-                            sandboxMcpHeaders,
-                            loggerFactory,
-                            omitServerPrefix: true,
-                            handlerDecorator: SandboxToolHealth.Wrap,
-                            transportHandler: sandboxTransportHandler,
-                            existingClient: keptSandboxClient
-                        );
+                    Func<FunctionContract, ToolHandler, ToolHandler>? cwdDecorator = conversationWorkingDirectory
+                        is null
+                        ? null
+                        : (contract, handler) =>
+                            conversationWorkingDirectory.Wrap(
+                                contract,
+                                handler,
+                                sandboxRegistry,
+                                sandboxSession.SessionId
+                            );
+                    // Every sandbox tool this build registers; the stage tiers them when the mode sets caps.tool.
+                    var sandboxToolContracts = new List<FunctionContract>();
+                    var sandboxClients = ConnectFilteredHttpMcpClient(
+                        filteredRegistry,
+                        "sandbox",
+                        $"{sandboxLifetime.GatewayBaseUrl}/mcp",
+                        sandboxMcpHeaders,
+                        loggerFactory,
+                        toolNames: CapabilityTiers.WithGatewaySearchTools(caps.SandboxToolAllowList),
+                        omitServerPrefix: true,
+                        // The tracker records which conversation started each background task, so its
+                        // task_completed (which names no agent for a primary) reaches this conversation.
+                        handlerDecorator: handler =>
+                            SandboxToolHealth.Wrap(
+                                SandboxBackgroundTaskTracker.Wrap(
+                                    handler,
+                                    sandboxRegistry,
+                                    sandboxSession!.SessionId,
+                                    threadId
+                                )
+                            ),
+                        transportHandler: sandboxTransportHandler,
+                        existingClient: keptSandboxClient,
+                        namedHandlerDecorator: cwdDecorator,
+                        // Per-agent gateway state (ADR 0040): a sub-agent calling these inherited tools sends
+                        // its stable X-Sbx-Agent-ID (SandboxSubAgentIdentity); the primary sends none unless
+                        // the mode has skill tiers, when it sends its thread id. No cleanup when a sub-agent
+                        // stops (product decision) — a future "retire sub-agent" action is where
+                        // SandboxClient.DeleteAgentAsync will be called. A client kept across a switch keeps
+                        // the first build's closure; it reads the same per-conversation tiers instance.
+                        agentIdResolver: () =>
+                            SandboxSubAgentIdentity.ForCurrentFlow(threadId) ?? capabilityTiers.RootGatewayAgentId,
+                        // Tiered: the root's Skill is served by the tiers instance, which swaps its text when
+                        // a rotation changes what the root lists; every other tool registers as always and is
+                        // reported to the stage. Untiered: registered as before. Either way the stage decides the
+                        // gateway's search tools first, so an untiered mode and SearchAgents never reach a model.
+                        contractSink: (contract, handler) =>
+                        {
+                            if (tierStage.TryDropGatewaySearchTool(contract.Name))
+                            {
+                                return true;
+                            }
+
+                            if (!tierStage.IsActive)
+                            {
+                                return false;
+                            }
+
+                            if (tierStage.TryAttachRootSkill(contract, handler))
+                            {
+                                return true;
+                            }
+
+                            sandboxToolContracts.Add(contract);
+                            return false;
+                        }
+                    );
 
                     if (sandboxClients.Count > 0)
                     {
+                        tierSkillClient = sandboxClients[0];
+                        // SC7: the HTTP MCP servers the sandbox's plugins declare join the tiered tools, reachable only
+                        // through ExecuteTool, so only a build that offers it fetches and connects. Their credentials
+                        // come only from the egress key for each server's host; see RemoteMcpServerPlan.
+                        if (tierStage.OffersExecuteTool)
+                        {
+                            var remoteSessionId = sandboxSession!.SessionId;
+                            var remoteMcp = RemoteMcpConnector
+                                .ConnectAsync(
+                                    ct => sandboxRegistry.GetMcpServersAsync(remoteSessionId, ct),
+                                    sp.GetRequiredService<PredefinedKeyRegistry>(),
+                                    tierConfiguration.GetValue<bool>("RemoteMcp:AllowLoopbackHttp"),
+                                    sp.GetKeyedService<HttpMessageHandler>(RemoteMcpTransportHandlerKey),
+                                    loggerFactory.CreateLogger(typeof(RemoteMcpConnector).FullName!),
+                                    remoteSessionId,
+                                    CancellationToken.None,
+                                    tierConfiguration.GetSection("RemoteMcp:AllowedOrigins").Get<string[]>() ?? []
+                                )
+                                .GetAwaiter()
+                                .GetResult();
+                            foreach (var remoteTool in remoteMcp.Tools)
+                            {
+                                _ = filteredRegistry.AddFunction(
+                                    remoteTool.Contract,
+                                    remoteTool.Handler,
+                                    RemoteMcpConnector.ProviderName
+                                );
+                                sandboxToolContracts.Add(remoteTool.Contract);
+                            }
+
+                            ownedResources.AddRange(remoteMcp.Resources);
+                        }
+
+                        // Only a connect that listed tools reports them: a failed sandbox connect leaves the tool view as
+                        // it was. A failed remote MCP fetch or connect does not: it returns no tools, as a success would,
+                        // so those tools are left out of this build's catalog. On a first build that seeds the tool
+                        // kind, the persisted seed then omits a remote tool the mode's loaded list names; it stays
+                        // available, not loaded, until a rotation records a use. Pins are re-resolved every build.
+                        tierStage.AttachTools(sandboxToolContracts);
                         if (keptSandboxClient is not null && sandboxClients.Contains(keptSandboxClient))
                         {
                             _ = carriedOver.Add(keptSandboxClient);
@@ -1727,18 +2225,15 @@ try
                 // tool set. Gated by the provider allow-list and the mode's EnabledTools (function-tool
                 // list); the native built-in path (modeBuiltInAllowList, below) is governed separately
                 // and left untouched.
-                // Resolve the discovered Copilot model (if any) backing this provider once; its
-                // transport and raw id drive the model-id, reasoning, and web-tool wiring below.
+                // Resolve the discovered Copilot model (if any) backing this provider once; it drives
+                // the reasoning and web-tool wiring below. ResolveModelIdForProvider sets the model id.
                 var isCopilotBackedModel = providerRegistry.TryGetCopilotModel(
                     normalizedProviderId,
                     out var copilotModelInfo
                 );
                 // Same resolution for a discovered Anthropic-compatible provider-family model (e.g.
-                // DeepSeek); its raw model id drives the model-id and web-tool wiring below.
-                var isAnthropicCompatModel = providerRegistry.TryGetAnthropicCompatModel(
-                    normalizedProviderId,
-                    out var anthropicCompatModelInfo
-                );
+                // DeepSeek); whether there is one drives the web-tool wiring below.
+                var isAnthropicCompatModel = providerRegistry.TryGetAnthropicCompatModel(normalizedProviderId, out _);
 
                 var enabledWebTools = WebToolRegistrationPolicy.ResolveEnabledTools(
                     mode.EnabledTools,
@@ -1795,13 +2290,7 @@ try
                         }
                     }
 
-                    // Discovered Copilot models use their raw model id verbatim; discovered
-                    // Anthropic-compatible models likewise use their configured model name verbatim;
-                    // fixed providers keep the curated per-provider id map.
-                    var modelId =
-                        isCopilotBackedModel ? copilotModelInfo.Id
-                        : isAnthropicCompatModel ? anthropicCompatModelInfo.ModelName
-                        : GetModelIdForProvider(normalizedProviderId);
+                    var modelId = ResolveModelIdForProvider(providerRegistry, normalizedProviderId);
 
                     // Built-in (server-side) tools are selected by the MODE — never injected per
                     // provider or via a per-mode override. A mode declares its server-side built-ins in
@@ -1814,6 +2303,22 @@ try
                     var allBuiltInTools = GetBuiltInToolsForProvider(normalizedProviderId);
                     var modeBuiltInAllowList = mode.EnabledBuiltInTools ?? mode.EnabledTools;
                     var filteredBuiltInTools = ModeToolFilter.FilterBuiltInTools(allBuiltInTools, modeBuiltInAllowList);
+                    var fallbackWebTools = new FallbackWebTools(
+                        filteredRegistry,
+                        enabledWebTools,
+                        jinaWebProvider,
+                        webToolsOptions,
+                        loggerFactory,
+                        hostedSearch.Registered
+                    );
+                    providerAgent = WithConfiguredModelFallback(
+                        sp,
+                        normalizedProviderId,
+                        agentFactory(normalizedProviderId),
+                        agentFactory,
+                        modeBuiltInAllowList,
+                        fallbackWebTools
+                    );
 
                     // Surface model reasoning (provider→Thinking/Reasoning mapping). A provisioned root
                     // effort is read from durable conversation metadata here, at the request-options build
@@ -1880,7 +2385,13 @@ try
                     var characteristicsAgentFactory = new CharacteristicsAgentFactory(
                         providerRegistry,
                         providerAgent,
-                        model => CreateCopilotModelAgent(model, loggerFactory),
+                        model =>
+                            sp.GetRequiredService<CopilotModelAgentFactory>()(
+                                model,
+                                loggerFactory,
+                                sp.GetRequiredService<RetryOptions>(),
+                                ReasoningReplaySettings.IsOn(sp.GetRequiredService<IConfiguration>(), model.Id)
+                            ),
                         loggerFactory.CreateLogger<CharacteristicsAgentFactory>(),
                         parentCopilotModel: isCopilotBackedModel ? copilotModelInfo : null,
                         // Parent-model-reuse fallback: a classic Copilot Anthropic parent (advertises no
@@ -1898,6 +2409,15 @@ try
                     // the root mode deliberately hides the ordinary Agent tool family. Build the options for
                     // either consumer; ApplySubAgentToolNarrowing below still keeps the root surface closed when
                     // caps.SubAgents is false.
+                    // A headless conversation (ProvisionConversationRequest.DisableClientTools) has no client
+                    // to answer a question or show a notification, so the whole tree loses both client tools;
+                    // the host-wide ClientTools:AskUserQuestion switch still applies on top.
+                    var clientToolsDisabled = ConversationClientTools
+                        .ReadDisabledAsync(sp.GetRequiredService<IConversationStore>(), threadId)
+                        .GetAwaiter()
+                        .GetResult();
+                    var questionToolEnabled = askUserQuestionToolEnabled && !clientToolsDisabled;
+                    var notifyClientToolEnabled = !clientToolsDisabled;
                     var subAgentOptions =
                         !caps.SubAgents && !workspaceWorkflowEnabled
                             ? null
@@ -1917,7 +2437,8 @@ try
                                     // `with` clauses above only rewrite SystemPrompt), so pass the
                                     // unaugmented profile.
                                     mode,
-                                    includeAskUserQuestionTool: askUserQuestionToolEnabled
+                                    includeAskUserQuestionTool: questionToolEnabled,
+                                    includeNotifyClientTool: notifyClientToolEnabled
                                 )
                                 .GetAwaiter()
                                 .GetResult();
@@ -1930,6 +2451,7 @@ try
                     // Applied here, before the workflow/transcript blocks below add their own `with`
                     // clauses, so the narrowing cannot be lost to a later record copy.
                     subAgentOptions = ApplySubAgentToolNarrowing(subAgentOptions, caps);
+                    subAgentOptions = fallbackWebTools.WithoutHiddenTools(subAgentOptions);
 
                     // #623 warning floor — wired UNCONDITIONALLY (not gated on the mode's
                     // SubAgentRequiredTools opt-in): when a spawn's dispatch prompt orders board work,
@@ -1942,6 +2464,42 @@ try
                         {
                             TaskToolNames = ModeSubAgentRequiredTools.TaskToolNames,
                             TaskAssignmentProbe = name => HasOpenTaskAssignedTo(taskManager, name),
+                        };
+                    }
+
+                    // Skill tiers per sub-agent: a spawning child that inherits Skill/SearchSkill gets its own
+                    // (its own view, gateway id and Skill text). This conversation's tiers instance answers null
+                    // while inert, so an untiered child inherits exactly as before. A template whose tools list
+                    // names Skill also gets a skill search (the gateway's SearchSkills, else SearchSkill): its Skill
+                    // lists only the Loaded skills, and the search finds the rest. An untiered parent has neither,
+                    // so nothing is added there.
+                    // Sub-agent tiers: the root's Agent tool lists the templates the tiers name (null while
+                    // untiered: every template, as before). The root's agent and plugin searches are never
+                    // inherited; SearchTool and ExecuteTool are, and each child gets its own over its own view. A
+                    // template whose tools name ExecuteTool also gets SearchTool: ExecuteTool runs the child's
+                    // available tools and SearchTool finds them. An untiered parent has neither.
+                    if (subAgentOptions is not null)
+                    {
+                        subAgentOptions = subAgentOptions with
+                        {
+                            InheritedToolOverride = capabilityTiers.ForInheritedToolAsync,
+                            CompanionToolNames = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal)
+                            {
+                                // Only one of the two skill searches exists in a session; the parent cannot grant the other.
+                                [CapabilityTiers.SkillToolName] =
+                                [
+                                    CapabilityTiers.SearchSkillToolName,
+                                    CapabilityTiers.GatewaySearchSkillsToolName,
+                                ],
+                                [CapabilityTiers.ExecuteToolToolName] = [CapabilityTiers.SearchToolToolName],
+                            },
+                            ListedTemplates = capabilityTiers.ListedTemplates,
+                            NonInheritedToolNames =
+                            [
+                                .. subAgentOptions.NonInheritedToolNames ?? [],
+                                CapabilityTiers.SearchAgentToolName,
+                                CapabilityTiers.SearchPluginToolName,
+                            ],
                         };
                     }
 
@@ -2014,6 +2572,9 @@ try
                             characteristicsAgentFactory
                         );
                         sharedSubAgentSource = binding.Source;
+                        // The tiers index and list this conversation's templates from the same source, so a
+                        // discovered sub-agent is searchable as soon as it registers. Before the commit below.
+                        capabilityTiers.AttachAgents(binding.Source);
                     }
 
                     // Declared before construction so the trigger-options closure below can read the
@@ -2117,6 +2678,10 @@ try
                             {
                                 Templates = controllerTemplates,
                                 MaxConcurrentSubAgents = BuiltInSubAgentTemplates.DefaultMaxConcurrentSubAgents,
+                                // Delegates are part of the same conversation tree, so the same client-tool
+                                // policy reaches them.
+                                IncludeAskUserQuestionTool = questionToolEnabled,
+                                IncludeNotifyClientTool = notifyClientToolEnabled,
                                 // Structural transparency guard: keep the controller's own workflow-state/launch
                                 // tools OUT of the snapshot its delegates inherit, so an inherit-all delegate
                                 // template can never drive/mutate the workflow it is a task of. The transparent
@@ -2232,7 +2797,8 @@ try
                                     new GenerateReplyOptions
                                     {
                                         ModelId = controllerModelId,
-                                        // Same caching as the root loop; the controller's delegates inherit it.
+                                        // Always the 5-minute cache: only the root loop reads the per-model
+                                        // 1-hour setting. The controller's delegates inherit this.
                                         PromptCaching = PromptCachingMode.Auto,
                                         // The controller loop inherits the parent's reasoning (Option A: fixed High
                                         // floor), shaped for its OWN model so the orchestrator thinks instead of
@@ -2412,11 +2978,17 @@ try
                     // `mode`, so anything folded in earlier is silently dropped on exactly the runs that
                     // are already going wrong. This is the host's RAW prompt either way — the loop adds
                     // its identity preamble and compaction note itself, on both paths.
+                    //
+                    // A tool-tiered root lists only some tools, yet the mode prompt may name others as mandatory: one
+                    // fixed line, which no rotation changes, points it at SearchTool and ExecuteTool. Every other build
+                    // keeps the prompt byte for byte.
                     var composedSystemPrompt = SystemPromptAugmenter
                         .ComposeAsync(
                             conversationStore,
                             threadId,
-                            effectiveMode.SystemPrompt,
+                            tierStage.OffersExecuteTool
+                                ? effectiveMode.SystemPrompt + "\n\n" + CapabilityTiers.ExecuteToolPromptLine
+                                : effectiveMode.SystemPrompt,
                             logger: loggerFactory.CreateLogger("LmStreaming.Sample.SystemPromptCompose")
                         )
                         .GetAwaiter()
@@ -2427,11 +2999,31 @@ try
                             ModelId = modelId,
                             BuiltInTools = filteredBuiltInTools,
                             RequestResponseDumpFileName = requestResponseDumpFileName,
-                            PromptCaching = PromptCachingMode.Auto,
+                            PromptCaching = PromptCacheSettings.ModeForModel(
+                                sp.GetRequiredService<IConfiguration>(),
+                                modelId
+                            ),
                             ExtraProperties = extraProperties,
                         },
                         useDelegatedFallback: normalizedProviderId is "openai"
                     );
+
+                    // Only a sandbox chat has a place to save large tool output (#930 item 2). Built once
+                    // so a new loop and an in-place switch cannot disagree.
+                    var toolOutputSpill = sandboxSession is null
+                        ? null
+                        : new ToolOutputSpillOptions
+                        {
+                            Store = new SandboxToolOutputStore(
+                                sp.GetRequiredService<IWorkspaceFileBrowser>(),
+                                threadId,
+                                string.IsNullOrWhiteSpace(workspaceId)
+                                    ? SandboxSessionRegistry.DefaultWorkspaceId
+                                    : workspaceId,
+                                loggerFactory.CreateLogger<SandboxToolOutputStore>()
+                            ),
+                            MaxInlineBytes = toolOutputMaxInlineBytes,
+                        };
 
                     if (liveLoop is not null)
                     {
@@ -2448,8 +3040,8 @@ try
                                     filteredRegistry,
                                     composedSystemPrompt,
                                     loopDefaultOptions,
-                                    IncludeAskUserQuestionTool: askUserQuestionToolEnabled,
-                                    IncludeNotifyClientTool: true,
+                                    IncludeAskUserQuestionTool: questionToolEnabled,
+                                    IncludeNotifyClientTool: notifyClientToolEnabled,
                                     SubAgentOptions: subAgentOptions,
                                     LoggerFactory: loggerFactory,
                                     // This builder made providerAgent for this switch alone, and no child
@@ -2460,6 +3052,9 @@ try
                                     // loop may dispose the provider this switch supersedes.
                                     OwnsProviderAgent: true
                                 )
+                                {
+                                    ToolOutputSpill = toolOutputSpill,
+                                }
                             ) == ReconfigureOutcome.RefusedBusy
                         )
                         {
@@ -2468,6 +3063,11 @@ try
                             // would destroy the run now in flight.
                             throw new AgentBusyException(threadId);
                         }
+
+                        providerAgentAdopted = true;
+
+                        // The live loop runs on this build from here, so its tiers do too.
+                        tierStage.CommitAsync(CancellationToken.None).GetAwaiter().GetResult();
                     }
                     else
                     {
@@ -2477,9 +3077,9 @@ try
                             threadId,
                             // The designated constructor (the only one taking `compaction:`); both client tools
                             // stay registered exactly as before unless ClientTools:AskUserQuestion turns the
-                            // question tool off for an unattended host.
-                            includeAskUserQuestionTool: askUserQuestionToolEnabled,
-                            includeNotifyClientTool: true,
+                            // question tool off for an unattended host, or the conversation is headless.
+                            includeAskUserQuestionTool: questionToolEnabled,
+                            includeNotifyClientTool: notifyClientToolEnabled,
                             systemPrompt: composedSystemPrompt,
                             defaultOptions: loopDefaultOptions,
                             // LmStreaming.Sample allows longer agentic runs than the library's 50-turn
@@ -2512,12 +3112,19 @@ try
                             collaboration: rootCollaboration,
                             // Null unless the Compaction section puts some route above Off (#721). The window
                             // comes from the same capacity resolver the context panel reads; spawned children
-                            // inherit this setup through SubAgentOptions.Compaction.
+                            // inherit this setup through SubAgentOptions.Compaction. The checkpoint hook rotates
+                            // skill tiers; this conversation's tiers instance answers false while inert.
                             compaction: CompactionHostSetup.Create(
                                 compactionOptions,
                                 capacityResolver,
                                 normalizedProviderId
-                            ),
+                            )
+                                is { } compactionSetup
+                                ? compactionSetup with
+                                {
+                                    OnCheckpointActivated = capabilityTiers.OnCheckpointActivatedAsync,
+                                }
+                                : null,
                             // Experimental: null when the ElapsedTimeNotice section is disabled, which leaves
                             // the turn loop exactly as before. ConversationsController.GetMessages hides the
                             // persisted notice rows from the browser on reload.
@@ -2530,11 +3137,13 @@ try
                             // property rather than a constructor argument because LmMultiTurn ships as a
                             // package whose constructor shape is pinned.
                             PendingQuestionObserver = sp.GetRequiredService<PendingQuestionHub>(),
+                            ToolOutputSpill = toolOutputSpill,
                             // providerAgent was built for this loop alone and no child is ever handed the
                             // instance (see ApplyCharacteristicsAgentFactory), so the loop owns it: the first
                             // in-place switch, or the loop's teardown if there is none, disposes it once.
                             OwnsProviderAgent = true,
                         };
+                        providerAgentAdopted = true;
                     }
 
                     // EVERYTHING BELOW RUNS ONCE PER CONVERSATION, NOT ONCE PER SWITCH. It wires the
@@ -2759,6 +3368,12 @@ try
                     ownedResources.Add(scope);
                     reusableResources[ConversationToolScope.ResourceKey] = scope;
 
+                    // A fresh loop becomes the conversation's with this result; an in-place one committed above.
+                    if (liveLoop is null)
+                    {
+                        tierStage.CommitAsync(CancellationToken.None).GetAwaiter().GetResult();
+                    }
+
                     return new MultiTurnAgentPool.AgentCreationResult(
                         agent,
                         ownedResources.Count == 0 ? null : ownedResources
@@ -2769,6 +3384,8 @@ try
                         // the same one every sub-agent inherits through the parent handler map — one
                         // board per conversation, attributed later (PR 4) rather than split per agent.
                         TodoBoard = taskManager,
+                        // The conversation's one tiers instance (keyed by its tool scope), so a discovery reaches it.
+                        Capabilities = capabilityTiers,
                         ReusableResources = reusableResources,
                     };
                 }
@@ -2777,6 +3394,13 @@ try
                     // Dispose owned resources (MCP clients) if agent construction fails — but never the
                     // ones this attempt only borrowed from the live conversation (see `carriedOver`).
                     DisposeOwnedResources([.. ownedResources.Where(resource => !carriedOver.Contains(resource))]);
+
+                    // A provider agent no loop took (a switch refused as busy, or a failure before the
+                    // loop existed) belongs to nobody else, and with fallback it holds several agents.
+                    if (!providerAgentAdopted)
+                    {
+                        DisposeUnadoptedProviderAgent(providerAgent);
+                    }
 
                     throw;
                 }
@@ -2802,6 +3426,10 @@ try
             // and a session id we don't know about is a no-op. We don't have the sessionId in
             // hand, so the cleanest contract is to ask the registry to scrub.
             sandboxRegistryForCleanup.UnregisterThreadFromAllSessions(threadId);
+            // A dedicated sandbox is NOT deleted here: an idle unload must leave it paired with its conversation, to
+            // retire on the gateway (it stops an idle container by itself) and be reused by the next load. Deleting
+            // the conversation deletes it (ConversationsController.Delete). A gateway DELETE also wipes the
+            // workspace's command output for every other sandbox on it (SBX#372).
             workflowRunRegistry.Remove(threadId);
             // Drop the remembered descendant graph too (#251): the pool is not a dependency of the
             // scanner (that would be a construction cycle), so invalidation is wired here instead.
@@ -2814,6 +3442,10 @@ try
 
         return pool;
     });
+
+    // #830: unload conversations with no work in hand, so the pool holds the active set rather than
+    // every conversation since start. Settings and the idle rule are on the service.
+    _ = builder.Services.AddHostedService<AgentPoolIdleUnloadService>();
 
     // Workspace plugin-selection migration (prepare-then-replace). Two narrow registrations:
     //
@@ -2851,20 +3483,28 @@ try
     // inert until an agent loop reports a parked AskUserQuestion, and a client that never opens the
     // socket costs it one idle pump. Conversation sockets are per-thread, so a question raised in a
     // conversation the user is not looking at has no socket of its own to arrive on — this is that
-    // socket. See PendingQuestionHub for why polling could not close the same gap.
-    _ = builder.Services.AddSingleton<PendingQuestionHub>();
+    // socket. See PendingQuestionHub for why polling could not close the same gap. Its list of waiting
+    // questions lives beside the database, like the hierarchy index, so a restart does not forget them.
+    var pendingQuestionsPath = Path.Combine(
+        conversationDbDir ?? AppContext.BaseDirectory,
+        "conversations.pending-questions.json"
+    );
+    _ = builder.Services.AddSingleton(sp => new PendingQuestionHub(
+        sp.GetRequiredService<IServiceScopeFactory>(),
+        sp.GetRequiredService<ILogger<PendingQuestionHub>>(),
+        pendingQuestionsPath
+    ));
 
     var app = builder.Build();
+    // UseSerilog made the host's logger the static one while the host was built.
+    ownLogger = Log.Logger;
 
-    // Deterministic release of the SQLite conversation store. The container does NOT dispose it (it was
-    // instance-registered above, so it is untracked), so dispose it ourselves when the host stops: this
-    // waits for in-flight connections to return and releases the factory's semaphores. ApplicationStopped
-    // callbacks are synchronous, so the async disposal is bridged with GetAwaiter().GetResult() — safe
-    // here because shutdown runs on a thread-pool thread with no synchronization context. ClearAllPools()
-    // is deliberately NOT called: it is process-wide and would close a PARALLEL E2E host's live pooled
-    // connections mid-test. The WAL (.db-wal/.db-shm) is durable and checkpoints on the next open, so no
-    // committed write is lost by leaving the process-wide pool to be reclaimed at exit.
-    app.Lifetime.ApplicationStopped.Register(() => conversationStore.DisposeAsync().AsTask().GetAwaiter().GetResult());
+    // Rebuild from authoritative metadata before this host serves indexed hierarchy reads. A test
+    // host may replace the store, so initialize the registered instance, not the captured default.
+    if (app.Services.GetRequiredService<IConversationStore>() is IndexedConversationStore indexedStore)
+    {
+        await indexedStore.InitializeAsync();
+    }
 
     // Log startup information
     var logger = app.Services.GetRequiredService<ILogger<Program>>();
@@ -2884,6 +3524,7 @@ try
     {
         options.MessageTemplate =
             "HTTP {RequestMethod} {SafeRequestPath} responded {StatusCode} in {Elapsed:0.0000} ms";
+        options.GetLevel = HostLogging.RequestLevel;
         options.EnrichDiagnosticContext = (diagnosticContext, httpContext) =>
         {
             diagnosticContext.Set("SafeRequestPath", RedactWorkspaceGrant(httpContext.Request.Path.Value));
@@ -2892,6 +3533,10 @@ try
             diagnosticContext.Set("UserAgent", httpContext.Request.Headers.UserAgent.ToString() ?? string.Empty);
         };
     });
+
+    // Dedicated app hosts must terminate here, before Vite, static files, chat APIs or SPA fallback.
+    _ = app.UseMiddleware<BrowserDebugMiddleware>();
+    _ = app.UseMiddleware<SandboxAppMiddleware>();
 
     // Enable Vite dev server in development
     if (app.Environment.IsDevelopment())
@@ -3008,6 +3653,67 @@ try
                 }
             }
 
+            var persistedMetadata = await context
+                .RequestServices.GetRequiredService<IConversationStore>()
+                .LoadMetadataAsync(threadId, cancellationToken);
+            var agentPoolForGate = context.RequestServices.GetRequiredService<MultiTurnAgentPool>();
+            var activeModeId = agentPoolForGate.GetAgentMode(threadId)?.Id;
+            var persistedModeId =
+                persistedMetadata?.Properties?.TryGetValue(
+                    MultiTurnAgentPool.ModePropertyKey,
+                    out var persistedModeValue
+                ) == true
+                    ? persistedModeValue switch
+                    {
+                        string id => id,
+                        System.Text.Json.JsonElement { ValueKind: System.Text.Json.JsonValueKind.String } value =>
+                            value.GetString(),
+                        _ => null,
+                    }
+                    : null;
+            if (
+                modeId == SystemChatModes.MiniWebAppBuilderModeId
+                || (activeModeId ?? persistedModeId) == SystemChatModes.MiniWebAppBuilderModeId
+            )
+            {
+                var boundWorkspaceId =
+                    persistedMetadata?.Properties?.TryGetValue(
+                        MultiTurnAgentPool.WorkspacePropertyKey,
+                        out var boundValue
+                    ) == true
+                        ? boundValue switch
+                        {
+                            string id => id,
+                            System.Text.Json.JsonElement { ValueKind: System.Text.Json.JsonValueKind.String } value =>
+                                value.GetString(),
+                            _ => null,
+                        }
+                        : null;
+                var effectiveWorkspaceId =
+                    activeModeId == SystemChatModes.MiniWebAppBuilderModeId
+                        ? agentPoolForGate.GetAgentWorkspaceId(threadId)
+                    : persistedModeId == SystemChatModes.MiniWebAppBuilderModeId ? boundWorkspaceId
+                    : boundWorkspaceId ?? workspaceId ?? SandboxSessionRegistry.DefaultWorkspaceId;
+                var appCatalog = context.RequestServices.GetRequiredService<SandboxAppCatalog>();
+                var appAuthorizer = context.RequestServices.GetRequiredService<ConversationAuthorizer>();
+                if (
+                    string.IsNullOrWhiteSpace(effectiveWorkspaceId)
+                    || !appCatalog.IsAvailableFor(
+                        context.Request.Host.Host,
+                        context.Request.IsHttps,
+                        appAuthorizer.IsEnforced,
+                        context.Request.Host.Port
+                    )
+                    || !await context
+                        .RequestServices.GetRequiredService<ISandboxAppModeReadiness>()
+                        .IsReadyAsync(effectiveWorkspaceId, cancellationToken)
+                )
+                {
+                    context.Response.StatusCode = StatusCodes.Status404NotFound;
+                    return;
+                }
+            }
+
             var recordEnabled =
                 app.Environment.IsDevelopment() && IsRecordingEnabled(context.Request.Query["record"].FirstOrDefault());
 
@@ -3086,10 +3792,12 @@ try
         }
     );
 
-    // Map a SEPARATE WebSocket endpoint for a FOCUSED sub-agent (WI #194, presentation-only). Kept
-    // distinct from "/ws" so the parent handler stays byte-compatible: this route resolves the live
-    // child through the parent conversation's SubAgentManager (never the pool, which would wrongly
-    // create a top-level agent for a "subagent-{id}" thread) and streams/relays it read-only.
+    // Map a SEPARATE WebSocket endpoint for a FOCUSED sub-agent (WI #194). Kept distinct from "/ws" so
+    // the parent handler stays byte-compatible: this route resolves the live child through the parent
+    // conversation's SubAgentManager (never a pooled "subagent-{id}" thread, which would wrongly be a
+    // top-level agent) and streams it. A caller with write on the parent may also message the child, and
+    // an unloaded ROOT parent is put back in the pool for them, so its finished sub-agents run again
+    // (#868). Every other caller's frames are refused as read_only.
     _ = app.Map(
         "/ws/subagent",
         async (
@@ -3131,6 +3839,12 @@ try
                 return;
             }
 
+            // As on "/ws": the pool records this owner if the parent has to be rebuilt (#399), which is
+            // why only a caller who may write the parent gets a rebuild or a relay (#868).
+            var ownerUserId = (
+                context.Items[IdentityHttpItems.PrincipalKey] as AchieveAi.LmDotnetTools.LmCore.Identity.Principal
+            )?.EffectiveUserId;
+
             var webSocket = await AcceptNegotiatedWebSocketAsync(context);
             wsLogger.LogInformation(
                 "Sub-agent WebSocket connection established for agent {AgentId} on parent {ParentThreadId}",
@@ -3145,7 +3859,9 @@ try
                     parentThreadId,
                     agentId,
                     admission.MayReplayPersistedTranscript,
-                    cancellationToken
+                    admission.MayWrite,
+                    cancellationToken,
+                    ownerUserId
                 );
             }
             finally
@@ -3269,7 +3985,11 @@ catch (Exception ex)
 }
 finally
 {
-    Log.CloseAndFlush();
+    // Close only the logger this run installed. One process can run this entry point for several hosts in turn (a
+    // WebApplicationFactory per test class), and this block runs on the entry point's thread after its own host has
+    // stopped, when the next host may already have installed its logger: Log.CloseAndFlush() would dispose that one
+    // and leave every logger the next host creates afterwards silent.
+    (ownLogger as IDisposable)?.Dispose();
 }
 
 public partial class Program
@@ -3324,6 +4044,19 @@ public partial class Program
 
         return path;
     }
+
+    /// <summary>
+    ///     Every request extra-property key this host's reasoning shapes write: <see cref="BuildReasoningExtraProperties" />
+    ///     and <c>CopilotReasoningShaper.Shape</c>. A request moved to another model drops all of them before
+    ///     taking that model's own shape, so a key added to either shaper belongs here too.
+    /// </summary>
+    internal static readonly string[] ReasoningExtraPropertyKeys =
+    [
+        "Thinking",
+        "Reasoning",
+        "OutputConfig",
+        "reasoning_effort",
+    ];
 
     /// <summary>
     ///     Maps a normalized provider id (plus, for discovered Copilot models, its transport) to the
@@ -3517,7 +4250,11 @@ public partial class Program
         return BuildReasoningExtraProperties(fallbackProviderId);
     }
 
-    private static IStreamingAgent CreateTestAgent(ILoggerFactory loggerFactory, ITestAgentBuilder testAgentBuilder)
+    private static IStreamingAgent CreateTestAgent(
+        ILoggerFactory loggerFactory,
+        ITestAgentBuilder testAgentBuilder,
+        RetryOptions retryOptions
+    )
     {
         var testHandler = testAgentBuilder.CreateHandler("test", loggerFactory);
 
@@ -3526,7 +4263,8 @@ public partial class Program
         var openClient = new OpenClient(
             httpClient,
             "http://test-mode/v1",
-            logger: loggerFactory.CreateLogger<OpenClient>()
+            logger: loggerFactory.CreateLogger<OpenClient>(),
+            retryOptions: retryOptions
         );
 
         return new OpenClientAgent("MockLLM", openClient, loggerFactory.CreateLogger<OpenClientAgent>());
@@ -3536,7 +4274,7 @@ public partial class Program
     ///     Creates an OpenAI-compatible agent (works with OpenAI, Kimi 2.5 OpenAI mode, etc.).
     ///     Reads OPENAI_API_KEY, OPENAI_BASE_URL from env vars.
     /// </summary>
-    private static IStreamingAgent CreateOpenAiAgent(ILoggerFactory loggerFactory)
+    private static IStreamingAgent CreateOpenAiAgent(ILoggerFactory loggerFactory, RetryOptions retryOptions)
     {
         var apiKey = EnvironmentHelper.GetApiKeyFromEnv("OPENAI_API_KEY");
         var baseUrl = EnvironmentHelper.GetApiBaseUrlFromEnv(
@@ -3546,7 +4284,12 @@ public partial class Program
 
         Log.Information("Creating OpenAI agent with base URL: {BaseUrl}", baseUrl);
 
-        var openClient = new OpenClient(apiKey, baseUrl, logger: loggerFactory.CreateLogger<OpenClient>());
+        var openClient = new OpenClient(
+            apiKey,
+            baseUrl,
+            logger: loggerFactory.CreateLogger<OpenClient>(),
+            retryOptions: retryOptions
+        );
 
         return new OpenClientAgent("OpenAI", openClient, loggerFactory.CreateLogger<OpenClientAgent>());
     }
@@ -3555,7 +4298,7 @@ public partial class Program
     ///     Creates an Anthropic-compatible agent (works with Anthropic, Kimi 2.5 Anthropic mode, etc.).
     ///     Reads ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL from env vars.
     /// </summary>
-    private static IStreamingAgent CreateAnthropicAgent(ILoggerFactory loggerFactory)
+    private static IStreamingAgent CreateAnthropicAgent(ILoggerFactory loggerFactory, RetryOptions retryOptions)
     {
         var apiKey = EnvironmentHelper.GetApiKeyFromEnv("ANTHROPIC_API_KEY");
         var baseUrl = EnvironmentHelper.GetApiBaseUrlFromEnv(
@@ -3568,7 +4311,8 @@ public partial class Program
         var anthropicClient = new AnthropicClient(
             apiKey,
             baseUrl: baseUrl,
-            logger: loggerFactory.CreateLogger<AnthropicClient>()
+            logger: loggerFactory.CreateLogger<AnthropicClient>(),
+            retryOptions: retryOptions
         );
 
         return new AnthropicAgent("Anthropic", anthropicClient, loggerFactory.CreateLogger<AnthropicAgent>());
@@ -3579,7 +4323,11 @@ public partial class Program
     ///     using that model's own base URL/API key rather than fixed env vars — see
     ///     <see cref="AnthropicCompatProviders.DiscoverFromEnv"/>.
     /// </summary>
-    private static IStreamingAgent CreateAnthropicCompatAgent(AnthropicCompatModel model, ILoggerFactory loggerFactory)
+    private static IStreamingAgent CreateAnthropicCompatAgent(
+        AnthropicCompatModel model,
+        ILoggerFactory loggerFactory,
+        RetryOptions retryOptions
+    )
     {
         // BaseUrl is operator-controlled (the family's {KEY}_ANTHROPIC_URL env var) and could carry
         // credentials in its user-info (user:pass@host) or query (?token=...) components. Log ONLY the
@@ -3596,7 +4344,8 @@ public partial class Program
         var anthropicClient = new AnthropicClient(
             model.ApiKey,
             baseUrl: model.BaseUrl,
-            logger: loggerFactory.CreateLogger<AnthropicClient>()
+            logger: loggerFactory.CreateLogger<AnthropicClient>(),
+            retryOptions: retryOptions
         );
 
         return new AnthropicAgent(model.FamilyKey, anthropicClient, loggerFactory.CreateLogger<AnthropicAgent>());
@@ -3649,20 +4398,46 @@ public partial class Program
     }
 
     /// <summary>
+    ///     Builds the agent for a discovered Copilot model. Registered as a service only so a test can
+    ///     replace it; the default is <see cref="CreateCopilotModelAgent"/>.
+    /// </summary>
+    internal delegate IStreamingAgent CopilotModelAgentFactory(
+        CopilotModelInfo model,
+        ILoggerFactory loggerFactory,
+        RetryOptions? retryOptions,
+        bool replayReasoning
+    );
+
+    /// <summary>
     ///     Maps a discovered Copilot model's transport to the matching agent factory. Anthropic-shaped
     ///     models route through the Copilot Messages backend; OpenAI-shaped models (and Grok) through the
     ///     Copilot Responses backend; Chat-Completions-only models (Gemini) through Copilot's
     ///     <c>/chat/completions</c>.
     /// </summary>
-    internal static IStreamingAgent CreateCopilotModelAgent(CopilotModelInfo model, ILoggerFactory loggerFactory)
+    internal static IStreamingAgent CreateCopilotModelAgent(
+        CopilotModelInfo model,
+        ILoggerFactory loggerFactory,
+        RetryOptions? retryOptions = null,
+        bool replayReasoning = false
+    )
     {
         return model.Transport switch
         {
-            CopilotModelTransport.Anthropic => CreateCopilotAnthropicAgent(model.DisplayName, loggerFactory),
-            CopilotModelTransport.Responses => CreateCopilotResponsesAgent(model.DisplayName, loggerFactory),
+            CopilotModelTransport.Anthropic => CreateCopilotAnthropicAgent(
+                model.DisplayName,
+                loggerFactory,
+                retryOptions
+            ),
+            CopilotModelTransport.Responses => CreateCopilotResponsesAgent(
+                model.DisplayName,
+                loggerFactory,
+                retryOptions,
+                replayReasoning
+            ),
             CopilotModelTransport.ChatCompletions => CreateCopilotChatCompletionsAgent(
                 model.DisplayName,
-                loggerFactory
+                loggerFactory,
+                retryOptions
             ),
             _ => throw new ProviderUnavailableException(model.Id, $"unsupported Copilot transport {model.Transport}"),
         };
@@ -3672,7 +4447,11 @@ public partial class Program
     ///     Creates an Anthropic Messages agent (Sonnet/Haiku) routed through the GitHub Copilot
     ///     backend. The model id is supplied per-thread by <see cref="GetModelIdForProvider"/>.
     /// </summary>
-    private static IStreamingAgent CreateCopilotAnthropicAgent(string name, ILoggerFactory loggerFactory)
+    private static IStreamingAgent CreateCopilotAnthropicAgent(
+        string name,
+        ILoggerFactory loggerFactory,
+        RetryOptions? retryOptions
+    )
     {
         Log.Information("Creating Copilot-backed Anthropic agent: {Name}", name);
         return CopilotAnthropicAgentFactory.Create(
@@ -3680,7 +4459,8 @@ public partial class Program
             s_copilotTokenProvider.Value,
             timeout: CopilotResponseTimeout,
             session: s_copilotSession.Value,
-            logger: loggerFactory.CreateLogger<AnthropicAgent>()
+            logger: loggerFactory.CreateLogger<AnthropicAgent>(),
+            retryOptions: retryOptions
         );
     }
 
@@ -3702,7 +4482,12 @@ public partial class Program
     ///     Creates an OpenAI Responses agent (GPT-5.5 / GPT-5.5 mini) routed through the GitHub Copilot
     ///     backend over SSE (stateless per turn — the multi-turn loop resends full history each turn).
     /// </summary>
-    private static IStreamingAgent CreateCopilotResponsesAgent(string name, ILoggerFactory loggerFactory)
+    private static IStreamingAgent CreateCopilotResponsesAgent(
+        string name,
+        ILoggerFactory loggerFactory,
+        RetryOptions? retryOptions,
+        bool replayReasoning
+    )
     {
         Log.Information("Creating Copilot-backed OpenAI Responses agent: {Name}", name);
         return CopilotResponsesAgentFactory.Create(
@@ -3710,14 +4495,20 @@ public partial class Program
             s_copilotTokenProvider.Value,
             CopilotResponsesTransport.Sse,
             s_copilotSession.Value,
-            logger: loggerFactory.CreateLogger<OpenAiResponsesAgent>()
+            logger: loggerFactory.CreateLogger<OpenAiResponsesAgent>(),
+            retryOptions: retryOptions,
+            replayReasoning: replayReasoning
         );
     }
 
     /// <summary>
     ///     Creates an OpenAI Chat Completions agent (Gemini) routed through the GitHub Copilot backend.
     /// </summary>
-    private static IStreamingAgent CreateCopilotChatCompletionsAgent(string name, ILoggerFactory loggerFactory)
+    private static IStreamingAgent CreateCopilotChatCompletionsAgent(
+        string name,
+        ILoggerFactory loggerFactory,
+        RetryOptions? retryOptions
+    )
     {
         Log.Information("Creating Copilot-backed Chat Completions agent: {Name}", name);
         return CopilotChatCompletionsAgentFactory.Create(
@@ -3725,7 +4516,8 @@ public partial class Program
             s_copilotTokenProvider.Value,
             timeout: CopilotResponseTimeout,
             session: s_copilotSession.Value,
-            logger: loggerFactory.CreateLogger<OpenClientAgent>()
+            logger: loggerFactory.CreateLogger<OpenClientAgent>(),
+            retryOptions: retryOptions
         );
     }
 
@@ -3738,7 +4530,8 @@ public partial class Program
     /// </summary>
     private static IStreamingAgent CreateAnthropicTestAgent(
         ILoggerFactory loggerFactory,
-        ITestAgentBuilder testAgentBuilder
+        ITestAgentBuilder testAgentBuilder,
+        RetryOptions retryOptions
     )
     {
         var testHandler = testAgentBuilder.CreateHandler("test-anthropic", loggerFactory);
@@ -3748,7 +4541,8 @@ public partial class Program
         var anthropicClient = new AnthropicClient(
             httpClient,
             baseUrl: "http://test-mode/v1",
-            logger: loggerFactory.CreateLogger<AnthropicClient>()
+            logger: loggerFactory.CreateLogger<AnthropicClient>(),
+            retryOptions: retryOptions
         );
 
         return new AnthropicAgent("MockAnthropic", anthropicClient, loggerFactory.CreateLogger<AnthropicAgent>());
@@ -4068,6 +4862,197 @@ public partial class Program
     }
 
     /// <summary>
+    ///     The model id a provider id runs: a discovered Copilot model's raw id and a discovered
+    ///     Anthropic-compatible model's configured name, both verbatim; a fixed provider's curated id otherwise.
+    /// </summary>
+    internal static string ResolveModelIdForProvider(ProviderRegistry registry, string providerId) =>
+        registry.TryGetCopilotModel(providerId, out var copilotModel) ? copilotModel.Id
+        : registry.TryGetAnthropicCompatModel(providerId, out var compatModel) ? compatModel.ModelName
+        : GetModelIdForProvider(providerId);
+
+    internal static IReadOnlyList<string> GetModelFallbackSourcesWithAvailableTargets(
+        IConfiguration configuration,
+        ProviderRegistry registry
+    )
+    {
+        var result = new List<string>();
+        foreach (var source in configuration.GetSection("LmStreaming:ModelFallback").GetChildren())
+        {
+            var sourceId = source.Key.Trim().ToLowerInvariant();
+            if (sourceId.Length == 0)
+            {
+                continue;
+            }
+
+            var fallbackIds = ReadConfiguredModelFallbackProviderIds(configuration, sourceId);
+            if (
+                fallbackIds.Any(targetId =>
+                {
+                    if (!registry.IsAvailable(targetId))
+                    {
+                        return false;
+                    }
+
+                    try
+                    {
+                        return !string.IsNullOrWhiteSpace(ResolveModelIdForProvider(registry, targetId));
+                    }
+                    catch (Exception)
+                    {
+                        return false;
+                    }
+                })
+            )
+            {
+                result.Add(sourceId);
+            }
+        }
+
+        return result;
+    }
+
+    private static string[] ReadConfiguredModelFallbackProviderIds(IConfiguration configuration, string sourceId)
+    {
+        var section = configuration.GetSection($"LmStreaming:ModelFallback:{sourceId}");
+        // Blank, not null, is how a list's parent key reads when the setting comes through host settings.
+        string[]? fallbackIds = string.IsNullOrWhiteSpace(section.Value) ? section.Get<string[]>() : [section.Value];
+        return fallbackIds is not { Length: > 0 }
+            ? []
+            :
+            [
+                .. fallbackIds
+                    .Where(id => !string.IsNullOrWhiteSpace(id))
+                    .Select(id => id.Trim().ToLowerInvariant())
+                    .Where(id => id != sourceId)
+                    .Distinct(StringComparer.OrdinalIgnoreCase),
+            ];
+    }
+
+    /// <summary>
+    ///     Opt-in model fallback for a conversation's provider (#930 P1 item 8). The array
+    ///     <c>LmStreaming:ModelFallback:{providerId}</c> lists provider ids to try, in order, when this one is
+    ///     down; no entry returns <paramref name="primary" /> unchanged.
+    ///     <see cref="ModelFallbackMiddleware.IsProviderOutage" /> decides which failures fall back.
+    /// </summary>
+    /// <remarks>
+    ///     Each fallback runs its own model id, gets the built-in tools its own provider offers that the mode
+    ///     allows (<paramref name="modeBuiltInAllowList" />, the same filter the primary's built-ins went
+    ///     through), and gets its provider's default reasoning shape: a provisioned root reasoning effort is
+    ///     not carried over. A single provider id written as a plain string is a one-entry list. A fallback
+    ///     provider that is not available (no key or login) or cannot be built is skipped with a warning rather
+    ///     than failing the conversation, which never needed it to start: left in the chain, its 401 would end
+    ///     the chain before a later target that works. A target with native search drops the function web
+    ///     tools; any other target gets <paramref name="webTools" /> in its own request, so a mode that lists
+    ///     web search keeps it after a hop. If such a target could not search (no <c>JINA_API_KEY</c>), it is
+    ///     skipped with a warning, because an answer that silently lost its search can read as sourced. A
+    ///     mode with no tool list promises no search, so that target still answers, with a warning. Copilot's
+    ///     hosted search never counts here, because the outage behind a hop takes it down too.
+    /// </remarks>
+    internal static IStreamingAgent WithConfiguredModelFallback(
+        IServiceProvider sp,
+        string providerId,
+        IStreamingAgent primary,
+        Func<string, IStreamingAgent> agentFactory,
+        IReadOnlyList<string>? modeBuiltInAllowList,
+        FallbackWebTools webTools
+    )
+    {
+        var configuration = sp.GetRequiredService<IConfiguration>();
+        var normalizedProviderId = providerId.Trim().ToLowerInvariant();
+        var fallbackIds = ReadConfiguredModelFallbackProviderIds(configuration, normalizedProviderId);
+        if (fallbackIds.Length == 0)
+        {
+            return primary;
+        }
+
+        var registry = sp.GetRequiredService<ProviderRegistry>();
+        var logger = sp.GetRequiredService<ILoggerFactory>().CreateLogger("LmStreaming.Sample.ModelFallback");
+        var targets = new List<FallbackTarget>();
+        foreach (var targetId in fallbackIds)
+        {
+            if (!registry.IsAvailable(targetId))
+            {
+                logger.LogWarning(
+                    "Model fallback target {ToProvider} for {FromProvider} is unavailable and is skipped",
+                    targetId,
+                    providerId
+                );
+                continue;
+            }
+
+            var targetBuiltIns = ModeToolFilter.FilterBuiltInTools(
+                GetBuiltInToolsForProvider(targetId),
+                modeBuiltInAllowList
+            );
+            var hasNativeSearch = targetBuiltIns is { Count: > 0 };
+            if (!hasNativeSearch && webTools.ModeEnablesSearch && !webTools.CanSearch)
+            {
+                if (webTools.SearchRequired)
+                {
+                    logger.LogWarning(
+                        "Model fallback target {ToProvider} for {FromProvider} has no web search (JINA_API_KEY is not set or web tools are not configured) and is skipped",
+                        targetId,
+                        providerId
+                    );
+                    continue;
+                }
+
+                logger.LogWarning(
+                    "Model fallback target {ToProvider} for {FromProvider} will answer without web search (JINA_API_KEY is not set or web tools are not configured)",
+                    targetId,
+                    providerId
+                );
+            }
+
+            IStreamingAgent targetAgent;
+            try
+            {
+                targetAgent = agentFactory(targetId);
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(
+                    ex,
+                    "Model fallback target {ToProvider} for {FromProvider} is unavailable and is skipped",
+                    targetId,
+                    providerId
+                );
+                continue;
+            }
+
+            IReadOnlyList<FunctionContract> hiddenWebTools = hasNativeSearch ? [] : webTools.RegisterHidden();
+            var targetReasoning = BuildConversationReasoningExtraProperties(
+                registry,
+                targetId,
+                targetId,
+                requestedEffort: null
+            );
+            var targetModelId = ResolveModelIdForProvider(registry, targetId);
+            var targetCaching = PromptCacheSettings.ModeForModel(configuration, targetModelId);
+            targets.Add(
+                new FallbackTarget(
+                    targetModelId,
+                    targetAgent,
+                    options =>
+                        options with
+                        {
+                            // The 1-hour setting is per model, so a hop follows the target's own.
+                            PromptCaching =
+                                options.PromptCaching == PromptCachingMode.Off ? PromptCachingMode.Off : targetCaching,
+                            BuiltInTools = targetBuiltIns,
+                            Functions = webTools.ShapeFunctions(options.Functions, hasNativeSearch, hiddenWebTools),
+                            ExtraProperties = options
+                                .ExtraProperties.RemoveRange(ReasoningExtraPropertyKeys)
+                                .SetItems(targetReasoning),
+                        }
+                )
+            );
+        }
+
+        return targets.Count == 0 ? primary : new ModelFallbackAgent(primary, targets, logger);
+    }
+
+    /// <summary>
     ///     The stable key this host publishes a conversation's <see cref="WorkflowManager"/> under, so a
     ///     later mode/model switch can take over the SAME manager — and with it the workflow runs it is
     ///     currently executing — instead of building a second one beside them.
@@ -4161,7 +5146,9 @@ public partial class Program
     /// <summary>
     /// Carries conversation-wide review policy into a workflow controller's delegate options. The
     /// controller keeps ownership of workflow-local name routing, metadata, and gates; only the
-    /// conversation's type-based routing authority and reasoning floor cross this boundary.
+    /// conversation's type-based routing authority, reasoning floor and the host's question-tool
+    /// switch cross this boundary. Without the switch, a workflow delegate on an unattended host
+    /// could still park the run on a question nobody answers.
     /// </summary>
     internal static SubAgentOptions ApplyConversationSubAgentPolicyToController(
         SubAgentOptions controllerOptions,
@@ -4175,6 +5162,7 @@ public partial class Program
             {
                 ConversationEffortFloor = conversationOptions.ConversationEffortFloor,
                 SpawnTypeModelSelectionResolver = conversationOptions.SpawnTypeModelSelectionResolver,
+                IncludeAskUserQuestionTool = conversationOptions.IncludeAskUserQuestionTool,
             };
     }
 
@@ -4392,7 +5380,8 @@ public partial class Program
         IWorkspaceStore workspaceStore,
         Microsoft.Extensions.Logging.ILogger logger,
         AgentProfile mode,
-        bool includeAskUserQuestionTool = true
+        bool includeAskUserQuestionTool = true,
+        bool includeNotifyClientTool = true
     )
     {
         // Base catalog: mock providers go through the ITestAgentBuilder seam (built-ins by default,
@@ -4412,11 +5401,12 @@ public partial class Program
             return null;
         }
 
-        // The host's ClientTools:AskUserQuestion switch applies to the whole tree, test seam included:
-        // an unattended host must not have a child park the run on a question either.
+        // The client-tool switches apply to the whole tree, test seam included: an unattended host or a
+        // headless conversation must not have a child park the run on a question either.
         baseOptions = baseOptions with
         {
             IncludeAskUserQuestionTool = includeAskUserQuestionTool,
+            IncludeNotifyClientTool = includeNotifyClientTool,
         };
 
         // #670: a FRESH sink per conversation, so a run's measurements are that run's. The library
@@ -4986,7 +5976,13 @@ public partial class Program
         string? mockApiKeyOverride = null,
         IReadOnlyDictionary<string, McpServerConfig>? extraMcpServers = null,
         string? workingDirectoryOverride = null,
-        MultiTurnLifecycleServices? lifecycleServices = null
+        MultiTurnLifecycleServices? lifecycleServices = null,
+        IReadOnlyList<string>? additionalEnabledTools = null,
+        Func<
+            CopilotSdkOptions,
+            Microsoft.Extensions.Logging.ILogger?,
+            AchieveAi.LmDotnetTools.CopilotSdkProvider.Agents.ICopilotSdkClient
+        >? clientFactory = null
     )
     {
         var copilotCliPath = Environment.GetEnvironmentVariable("COPILOT_CLI_PATH") ?? "copilot";
@@ -5047,6 +6043,8 @@ public partial class Program
         // include the renamed "WebSearch"/"WebFetch" function tools, not just the literal built-in
         // name).
         var enabledTools = WebToolRegistrationPolicy.ResolveEnabledTools(mode.EnabledTools, mode.EnabledBuiltInTools);
+        if (additionalEnabledTools is { Count: > 0 } && enabledTools is not null)
+            enabledTools = [.. enabledTools, .. additionalEnabledTools];
 
         var copilotOptions = new CopilotSdkOptions
         {
@@ -5082,6 +6080,7 @@ public partial class Program
             store: conversationStore,
             logger: loggerFactory.CreateLogger<CopilotAgentLoop>(),
             loggerFactory: loggerFactory,
+            clientFactory: clientFactory,
             persistRunLedger: true,
             lifecycleServices: lifecycleServices
         );
@@ -5384,6 +6383,16 @@ public partial class Program
     internal const string SandboxMcpTransportHandlerKey = "sandbox-mcp-transport";
 
     /// <summary>
+    ///     Keyed-DI slot for the <see cref="HttpMessageHandler"/> the plugin MCP servers (SC7,
+    ///     <see cref="RemoteMcpConnector"/>) are reached through. Production never registers it: each server gets
+    ///     its own socket handler with no redirects. Tests put an in-memory MCP server behind it.
+    /// </summary>
+    internal const string RemoteMcpTransportHandlerKey = "remote-mcp-transport";
+
+    /// <summary>Optional test client for the Copilot factory; absent in production.</summary>
+    internal const string CopilotSdkClientFactoryKey = "copilot-sdk-client-factory";
+
+    /// <summary>
     ///     Connects to an HTTP MCP server and adds its tools to the FunctionRegistry.
     ///     Used by middleware-pipeline providers (Anthropic/OpenAI) which route tool calls through
     ///     the registry. Returns the created McpClient instances for proper disposal by the caller.
@@ -5407,6 +6416,7 @@ public partial class Program
     ///     see <see cref="ReusedResource{T}"/>). Registered from as is — no second connection — so the
     ///     handlers a child captured earlier and the ones registered here share one session.
     /// </param>
+    /// <param name="namedHandlerDecorator">Optional conversation-specific wrapper using the discovered tool contract.</param>
     private static List<McpClient> ConnectHttpMcpClient(
         FunctionRegistry registry,
         string name,
@@ -5416,7 +6426,8 @@ public partial class Program
         bool omitServerPrefix = false,
         Func<ToolHandler, ToolHandler>? handlerDecorator = null,
         HttpMessageHandler? transportHandler = null,
-        McpClient? existingClient = null
+        McpClient? existingClient = null,
+        Func<FunctionContract, ToolHandler, ToolHandler>? namedHandlerDecorator = null
     )
     {
         var createdClients = new List<McpClient>();
@@ -5429,7 +6440,7 @@ public partial class Program
             createdClients.Add(client);
 
             var mcpClients = new Dictionary<string, McpClient> { [name] = client };
-            if (handlerDecorator is null)
+            if (handlerDecorator is null && namedHandlerDecorator is null)
             {
                 _ = registry
                     .AddMcpClientsAsync(mcpClients, name, omitServerPrefix: omitServerPrefix)
@@ -5454,7 +6465,8 @@ public partial class Program
                 {
                     if (handlers.TryGetValue(contract.Name, out var handler))
                     {
-                        _ = registry.AddFunction(contract, handlerDecorator(handler), name);
+                        var wrapped = namedHandlerDecorator?.Invoke(contract, handler) ?? handler;
+                        _ = registry.AddFunction(contract, handlerDecorator?.Invoke(wrapped) ?? wrapped, name);
                     }
                 }
             }
@@ -5468,6 +6480,19 @@ public partial class Program
         }
         catch (Exception ex)
         {
+            if (namedHandlerDecorator is not null)
+            {
+                // Explicit cwd is a contract, not an optional tool connection. Never build a model
+                // agent with missing/partially decorated sandbox tools after a registration failure.
+                if (existingClient is null)
+                {
+                    foreach (var client in createdClients)
+                    {
+                        client.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                    }
+                }
+                throw;
+            }
             logger.LogWarning(
                 ex,
                 "Failed to connect to MCP server '{Name}' at {Endpoint} — continuing without its tools",
@@ -5484,7 +6509,8 @@ public partial class Program
         string name,
         string endpoint,
         IReadOnlyDictionary<string, string> headers,
-        HttpMessageHandler? transportHandler
+        HttpMessageHandler? transportHandler,
+        Func<string?>? agentIdResolver = null
     )
     {
         var transportOptions = new HttpClientTransportOptions
@@ -5496,12 +6522,27 @@ public partial class Program
         };
 
         // transportHandler is null in every production path (see SandboxMcpTransportHandlerKey) —
-        // the SDK opens its own real HttpClient exactly as before this seam existed.
-        var transport = transportHandler is null
+        // the SDK opens its own real HttpClient exactly as before this seam existed. A sandbox client
+        // also gets the per-request X-Sbx-Agent-ID stamp (SandboxAgentIdHandler) in front of whichever
+        // handler sends; the borrowed test handler is never disposed with the client.
+        HttpMessageHandler? sendHandler = transportHandler;
+        var disposeHandler = false;
+        if (agentIdResolver is not null)
+        {
+            disposeHandler = transportHandler is null;
+            sendHandler = new SandboxAgentIdHandler(agentIdResolver)
+            {
+                // No auto-redirect: the app key rides in AdditionalHeaders, which a redirect would replay to
+                // another origin (same rule as GatewayHttpClient).
+                InnerHandler = transportHandler ?? new SocketsHttpHandler { AllowAutoRedirect = false },
+            };
+        }
+
+        var transport = sendHandler is null
             ? new HttpClientTransport(transportOptions)
             : new HttpClientTransport(
                 transportOptions,
-                new HttpClient(transportHandler, disposeHandler: false),
+                new HttpClient(sendHandler, disposeHandler),
                 loggerFactory: null,
                 ownsHttpClient: true
             );
@@ -5511,7 +6552,7 @@ public partial class Program
     }
 
     /// <summary>
-    ///     Connects to an HTTP MCP server but only exposes the tools named in <paramref name="toolNames"/>
+    ///     Connects to an HTTP MCP server and exposes workspace tools selected by <paramref name="toolNames"/>,
     ///     on <paramref name="registry"/> — used by Workflow Author mode to give the model a narrow
     ///     Read/Grep/Skill slice of the sandbox instead of its full tool surface. Mirrors
     ///     <see cref="ConnectHttpMcpClient"/>'s <c>handlerDecorator is not null</c> branch (the only one
@@ -5538,17 +6579,29 @@ public partial class Program
     ///     see <see cref="ReusedResource{T}"/>). Registered from as is — no second connection — so the
     ///     handlers a child captured earlier and the ones registered here share one session.
     /// </param>
+    /// <param name="namedHandlerDecorator">Optional conversation-specific wrapper using the discovered tool contract.</param>
+    /// <param name="agentIdResolver">
+    ///     Sandbox clients only: evaluated per request to stamp <c>X-Sbx-Agent-ID</c> (see
+    ///     <see cref="SandboxAgentIdHandler"/>); null omits the handler entirely.
+    /// </param>
+    /// <param name="contractSink">
+    ///     Offered each selected tool with its final (decorated) handler before registration; a tool it takes
+    ///     (returns true) is not added to <paramref name="registry"/>. Null registers every selected tool.
+    /// </param>
     private static List<McpClient> ConnectFilteredHttpMcpClient(
         FunctionRegistry registry,
         string name,
         string endpoint,
         IReadOnlyDictionary<string, string> headers,
         ILoggerFactory loggerFactory,
-        IReadOnlySet<string> toolNames,
+        IReadOnlySet<string>? toolNames,
         bool omitServerPrefix,
         Func<ToolHandler, ToolHandler> handlerDecorator,
         HttpMessageHandler? transportHandler = null,
-        McpClient? existingClient = null
+        McpClient? existingClient = null,
+        Func<FunctionContract, ToolHandler, ToolHandler>? namedHandlerDecorator = null,
+        Func<string?>? agentIdResolver = null,
+        Func<FunctionContract, ToolHandler, bool>? contractSink = null
     )
     {
         var createdClients = new List<McpClient>();
@@ -5556,7 +6609,8 @@ public partial class Program
         try
         {
             // See ConnectHttpMcpClient: an existing client is registered from, not reconnected.
-            var client = existingClient ?? OpenHttpMcpClient(name, endpoint, headers, transportHandler);
+            var client =
+                existingClient ?? OpenHttpMcpClient(name, endpoint, headers, transportHandler, agentIdResolver);
             createdClients.Add(client);
 
             var mcpClients = new Dictionary<string, McpClient> { [name] = client };
@@ -5568,9 +6622,18 @@ public partial class Program
             var (contracts, handlers) = scratch.Build();
             foreach (var contract in contracts)
             {
-                if (toolNames.Contains(contract.Name) && handlers.TryGetValue(contract.Name, out var handler))
+                if (
+                    contract.Name != "Browser"
+                    && (toolNames is null || toolNames.Contains(contract.Name))
+                    && handlers.TryGetValue(contract.Name, out var handler)
+                )
                 {
-                    _ = registry.AddFunction(contract, handlerDecorator(handler), name);
+                    var wrapped = handlerDecorator(namedHandlerDecorator?.Invoke(contract, handler) ?? handler);
+                    // A sink that takes a tool serves it itself; everything else registers as always.
+                    if (contractSink?.Invoke(contract, wrapped) != true)
+                    {
+                        _ = registry.AddFunction(contract, wrapped, name);
+                    }
                 }
             }
 
@@ -5579,11 +6642,24 @@ public partial class Program
                 existingClient is null ? "Connected to" : "Reused the connection to",
                 name,
                 endpoint,
-                string.Join(", ", toolNames)
+                toolNames is null ? "all workspace tools except Browser" : string.Join(", ", toolNames)
             );
         }
         catch (Exception ex)
         {
+            if (namedHandlerDecorator is not null)
+            {
+                // Explicit cwd is a contract, not an optional tool connection. Never build a model
+                // agent with missing/partially decorated sandbox tools after a registration failure.
+                if (existingClient is null)
+                {
+                    foreach (var client in createdClients)
+                    {
+                        client.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                    }
+                }
+                throw;
+            }
             logger.LogWarning(
                 ex,
                 "Failed to connect to MCP server '{Name}' at {Endpoint} — continuing without its tools",
@@ -5594,6 +6670,64 @@ public partial class Program
 
         return createdClients;
     }
+
+    /// <summary>
+    ///     Lists the sandbox MCP server's tools again through <paramref name="client"/> and returns
+    ///     <paramref name="toolName"/>'s contract, converted exactly as <see cref="ConnectFilteredHttpMcpClient"/>
+    ///     converts it at build time (so unchanged text gives identical bytes); null when the server lists no such tool.
+    /// </summary>
+    private static async Task<FunctionContract?> ListSandboxToolAsync(
+        McpClient? client,
+        string toolName,
+        CancellationToken ct
+    )
+    {
+        var connected =
+            client ?? throw new InvalidOperationException("This build has no sandbox MCP client to list tools with.");
+        var scratch = new FunctionRegistry();
+        _ = await scratch
+            .AddMcpClientsAsync(
+                new Dictionary<string, McpClient> { ["sandbox"] = connected },
+                "sandbox",
+                cancellationToken: ct,
+                omitServerPrefix: true
+            )
+            .ConfigureAwait(false);
+        return scratch.BuildContracts().FirstOrDefault(c => c.Name == toolName);
+    }
+
+    /// <summary>
+    /// A mode's <c>tiers</c> block as <see cref="CapabilityTiers"/> settings; absent lists are empty. The workspace's
+    /// tiers extend the root's <c>loaded</c> and <c>pinned</c> (mode first, ordinal-distinct). They never switch tiers
+    /// on: an untiered mode never reaches here.
+    /// </summary>
+    private static TierSettings ToTierSettings(ModeTiers tiers, WorkspaceTiers? workspace)
+    {
+        var settings = new TierSettings(
+            WithWorkspace(tiers.Loaded, workspace?.Loaded),
+            WithWorkspace(tiers.Pinned, workspace?.Pinned),
+            tiers.SubAgent?.Loaded ?? [],
+            tiers.SubAgent?.Pinned ?? [],
+            AgentCap: tiers.Caps?.Agent,
+            ToolCap: tiers.Caps?.Tool
+        );
+        return tiers.Caps?.Skill is { } skillCap ? settings with { SkillCap = skillCap } : settings;
+
+        // No workspace list keeps the mode's list exactly as configured.
+        static IReadOnlyList<string> WithWorkspace(IReadOnlyList<string>? mode, IReadOnlyList<string>? workspace) =>
+            workspace is null ? mode ?? [] : [.. (mode ?? []).Concat(workspace).Distinct(StringComparer.Ordinal)];
+    }
+
+    private static SandboxClient CreateBrowserGatewayClient(string gatewayUrl, SandboxCredential credential) =>
+        new(
+            new SandboxClientOptions(
+                new Uri(gatewayUrl),
+                credential.AppId,
+                credential.AppKey,
+                executionTimeout: TimeSpan.FromMinutes(2),
+                transportTimeout: TimeSpan.FromMinutes(2)
+            )
+        );
 
     /// <summary>
     ///     Builds query parameter string for LlmQuery MCP endpoints (used by Codex which doesn't support HTTP headers).
@@ -5661,6 +6795,27 @@ public partial class Program
     }
 
     /// <summary>
+    ///     Gives the built-in default workspace a real directory leaf when the config names none.
+    ///     <para>
+    ///     The gateway rejects an empty <c>workspace</c> path with a 400 (per-app workspace roots).
+    ///     Without <c>SandboxGateway:Workspace</c> or <c>WorkspacePath</c>, the default workspace
+    ///     resolved to an empty leaf, so every create for it failed: chats in that workspace and the
+    ///     tool-catalog probe, which asks for a bare <see cref="SandboxSessionRegistry.DefaultWorkspaceId"/>
+    ///     ref and so never reads the workspace store. Setting the leaf on the options fixes both,
+    ///     because every path resolves its leaf from them. A configured leaf is left alone.
+    ///     </para>
+    /// </summary>
+    internal static SandboxGatewayOptions DefaultWorkspaceLeafWhenUnset(SandboxGatewayOptions options)
+    {
+        if (string.IsNullOrWhiteSpace(options.ResolveWorkspace().Leaf))
+        {
+            options.Workspace = SandboxSessionRegistry.DefaultWorkspaceId;
+        }
+
+        return options;
+    }
+
+    /// <summary>
     ///     Builds the sandbox <see cref="WorkspaceRef"/> for a workspace, mapping every persisted
     ///     field the gateway needs at create time — directory, marketplaces and plugin selection.
     ///     <para>
@@ -5697,7 +6852,9 @@ public partial class Program
             workspace?.DirectoryRelPath,
             workspace?.Marketplaces,
             ToSandboxPluginRefs(workspace?.PluginSelection),
-            workspace?.Env
+            workspace?.Env,
+            workspace?.Image,
+            workspace?.WorkingDir
         );
 
     /// <summary>

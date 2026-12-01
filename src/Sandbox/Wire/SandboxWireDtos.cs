@@ -21,7 +21,77 @@ internal sealed record CreateSandboxRequestDto(
     // Per-sandbox environment variables (gateway PR #183 / v0.1.11). Omitted entirely when the
     // caller's request has none, matching this SDK's nulls-omitted REST convention.
     [property: JsonPropertyName("env")] IReadOnlyDictionary<string, string>? Env = null,
-    [property: JsonPropertyName("home")] string? Home = null
+    [property: JsonPropertyName("plugins")] IReadOnlyList<PluginMountDto>? Plugins = null,
+    // Client image (ADR 0039) and working directory (ADR 0044). Top-level `working_dir` mirrors the
+    // top-level `workspace` this DTO already sends (the gateway accepts both it and `mounts.working_dir`).
+    // The deprecated `home` alias is never sent. Omitted when unset.
+    [property: JsonPropertyName("image")] string? Image = null,
+    [property: JsonPropertyName("working_dir")] string? WorkingDir = null,
+    // Property bag (ADR 0042), the unified sandbox webhook (gateway PR #205) and skill tiers (ADR 0041).
+    // Each is omitted when the caller set none, so the gateway applies its own defaults.
+    [property: JsonPropertyName("properties")] IReadOnlyDictionary<string, string>? Properties = null,
+    [property: JsonPropertyName("webhook")] SandboxWebhookDto? Webhook = null,
+    [property: JsonPropertyName("skills")] SkillsPolicyDto? Skills = null,
+    [property: JsonPropertyName("mcp")] McpPolicyDto? Mcp = null,
+    [property: JsonPropertyName("archiveReceipts")]
+        IReadOnlyList<AppMarketplaceArchiveReceiptDto>? ArchiveReceipts = null,
+    [property: JsonPropertyName("expectedSourceVersion")] string? ExpectedSourceVersion = null,
+    [property: JsonPropertyName("requireFresh")] bool? RequireFresh = null
+);
+
+internal sealed record McpPolicyDto(
+    [property: JsonPropertyName("egress")] string? Egress,
+    [property: JsonPropertyName("servers")] IReadOnlyDictionary<string, McpServerPolicyDto>? Servers,
+    [property: JsonPropertyName("direct")] IReadOnlyList<DirectMcpServerDto>? Direct
+);
+
+internal sealed record DirectMcpServerDto(
+    [property: JsonPropertyName("marketplace")] string Marketplace,
+    [property: JsonPropertyName("name")] string Name,
+    [property: JsonPropertyName("url")] string Url
+);
+
+internal sealed record McpServerPolicyDto(
+    [property: JsonPropertyName("auth")] string? Auth,
+    [property: JsonPropertyName("headers")] IReadOnlyList<string>? Headers,
+    [property: JsonPropertyName("cache_ttl_seconds")] int? CacheTtlSeconds,
+    [property: JsonPropertyName("enabled")] bool? Enabled,
+    [property: JsonPropertyName("url")] string? Url
+);
+
+/// <summary>
+/// The create request's <c>webhook</c> block (gateway <c>webhook/config.rs</c> <c>SandboxWebhook</c>, which
+/// denies unknown fields). <c>events</c> absent means every event, including ones added later.
+/// </summary>
+internal sealed record SandboxWebhookDto(
+    [property: JsonPropertyName("url")] string Url,
+    [property: JsonPropertyName("auth_header")] string? AuthHeader,
+    [property: JsonPropertyName("events")] IReadOnlyList<string>? Events
+);
+
+/// <summary><c>webhook</c> on <c>GET /api/v1/sandboxes/{id}</c>: never the auth header value, only whether one is set.</summary>
+internal sealed record WebhookSummaryDto(
+    [property: JsonPropertyName("url")] string? Url,
+    [property: JsonPropertyName("events")] IReadOnlyList<string?>? Events,
+    [property: JsonPropertyName("auth_header_set")] bool? AuthHeaderSet
+);
+
+/// <summary>
+/// The create request's <c>skills</c> block and the resolved policy echoed on the create response (gateway
+/// <c>skills/tiers.rs</c>). On the response <c>included</c> holds skill keys, not the refs the caller sent.
+/// </summary>
+internal sealed record SkillsPolicyDto(
+    [property: JsonPropertyName("default_tier")] string? DefaultTier,
+    [property: JsonPropertyName("included")] IReadOnlyList<string?>? Included,
+    [property: JsonPropertyName("unlisted_hint")] string? UnlistedHint,
+    [property: JsonPropertyName("search_tool")] bool? SearchTool = null,
+    [property: JsonPropertyName("agents_search_tool")] bool? AgentsSearchTool = null
+);
+
+internal sealed record PluginMountDto(
+    [property: JsonPropertyName("path")] string Path,
+    [property: JsonPropertyName("name")] string? Name,
+    [property: JsonPropertyName("origin")] string Origin
 );
 
 internal sealed record PluginRefDto(
@@ -40,7 +110,13 @@ internal sealed record AuthProviderDto(
     [property: JsonPropertyName("required_scopes")] IReadOnlyList<string> RequiredScopes
 );
 
-internal sealed record NetworkDto([property: JsonPropertyName("rules")] IReadOnlyList<NetworkRuleDto> Rules);
+// `default_action` is always "deny". The gateway reads it per sandbox (SandboxNetworkPolicy, serde
+// default Deny) and applies it to any request no rule matches. Sending it means a gateway build whose
+// default changed cannot open all egress. `rules` is null (omitted) when the caller has none.
+internal sealed record NetworkDto(
+    [property: JsonPropertyName("default_action")] string DefaultAction,
+    [property: JsonPropertyName("rules")] IReadOnlyList<NetworkRuleDto>? Rules
+);
 
 // `auth_provider` is `Option<String>` on the gateway's NetworkRule (proxy_policy/models.rs,
 // SandboxedOsToolsMcpServer@c0dc9cfe) and, when present, is looked up by id (proxy.rs) — a
@@ -75,7 +151,28 @@ internal sealed record CreateSandboxResponseDto(
     // invented status would be indistinguishable from a reported one.
     [property: JsonPropertyName("status")] string? Status = null,
     [property: JsonPropertyName("inventory")] SandboxInventoryDto? Inventory = null,
-    [property: JsonPropertyName("pluginResolution")] PluginResolutionDto? PluginResolution = null
+    [property: JsonPropertyName("pluginResolution")] PluginResolutionDto? PluginResolution = null,
+    // ADR 0039: present on the CREATE response; the GET detail carries `image`/`image_digest` only on gateways
+    // that report them (never `image_report`).
+    [property: JsonPropertyName("image")] string? Image = null,
+    [property: JsonPropertyName("image_digest")] string? ImageDigest = null,
+    [property: JsonPropertyName("image_report")] ImageReportDto? ImageReport = null,
+    // ADR 0042: `properties` is always present on a current gateway (`{}` when none); `partition` only for a
+    // partitioned app. `webhook` is GET-only; `skills` is create-only (ADR 0041).
+    [property: JsonPropertyName("properties")] Dictionary<string, string>? Properties = null,
+    [property: JsonPropertyName("partition")] IReadOnlyList<string?>? Partition = null,
+    [property: JsonPropertyName("webhook")] WebhookSummaryDto? Webhook = null,
+    [property: JsonPropertyName("skills")] SkillsPolicyDto? Skills = null,
+    [property: JsonPropertyName("mcp")] System.Text.Json.JsonElement? Mcp = null,
+    [property: JsonPropertyName("sourceVersion")] string? SourceVersion = null,
+    [property: JsonPropertyName("resolvedArchiveReceipts")]
+        System.Text.Json.JsonElement? ResolvedArchiveReceipts = null,
+    // Source capture echo (create and GET, gateway PR #375): read as raw JSON and parsed by the client, so a malformed
+    // echo (sourceMode included) fails inside CreateAsync's cleanup scope rather than while the reply deserializes.
+    [property: JsonPropertyName("sourceMode")] System.Text.Json.JsonElement? SourceMode = null,
+    [property: JsonPropertyName("sourceReceipt")] System.Text.Json.JsonElement? SourceReceipt = null,
+    [property: JsonPropertyName("resolvedMarketplaceRevisions")]
+        System.Text.Json.JsonElement? ResolvedMarketplaceRevisions = null
 );
 
 /// <summary>
@@ -121,7 +218,10 @@ internal sealed record WorkspaceVolumeDto(
     // keyed by. Always present on a #119 create/get response (MountSummary.id is non-optional there);
     // nullable here because the list response carries no volumes and a pre-#119 gateway omits it.
     [property: JsonPropertyName("id")] long? Id,
-    [property: JsonPropertyName("home")] string? Home = null
+    [property: JsonPropertyName("relative_path")] string? RelativePath = null,
+    // The normalized, persisted working directory (ADR 0044); absent when none is set. The legacy `home`
+    // echo is not modeled: a gateway that sends only `home` predates the read-only workspace.
+    [property: JsonPropertyName("working_dir")] string? WorkingDir = null
 );
 
 /// <summary>
@@ -159,11 +259,18 @@ internal sealed record DiscoveredItemDto(
     [property: JsonPropertyName("description")] string? Description,
     [property: JsonPropertyName("path")] string Path,
     [property: JsonPropertyName("content")] string? Content,
-    [property: JsonPropertyName("qualified_name")] string? QualifiedName
+    [property: JsonPropertyName("qualified_name")] string? QualifiedName,
+    [property: JsonPropertyName("frontmatter")] System.Text.Json.JsonElement? Frontmatter = null,
+    [property: JsonPropertyName("plugin")] string? Plugin = null,
+    [property: JsonPropertyName("discovered_at")] DateTimeOffset? DiscoveredAt = null,
+    [property: JsonPropertyName("notified")] bool? Notified = null
 );
 
+/// <c>GET .../discovered</c> response — one page, oldest row first (gateway issue #285).
+/// <c>next_cursor</c> is always present: the next request's <c>?after=</c>, or <c>null</c> at the end.
 internal sealed record DiscoveredItemsResponseDto(
-    [property: JsonPropertyName("discovered")] IReadOnlyList<DiscoveredItemDto>? Items
+    [property: JsonPropertyName("discovered")] IReadOnlyList<DiscoveredItemDto>? Items,
+    [property: JsonPropertyName("next_cursor")] string? NextCursor = null
 );
 
 // --- Marketplace preview REST contract ---
@@ -188,8 +295,22 @@ internal sealed record MarketplacePluginDto(
     [property: JsonPropertyName("version")] string? Version,
     [property: JsonPropertyName("description")] string? Description,
     [property: JsonPropertyName("skills")] IReadOnlyList<MarketplaceSkillDto>? Skills,
-    [property: JsonPropertyName("agents")] IReadOnlyList<MarketplaceAgentDto>? Agents
+    [property: JsonPropertyName("agents")] IReadOnlyList<MarketplaceAgentDto>? Agents,
+    [property: JsonPropertyName("mcp_servers")] IReadOnlyList<MarketplaceMcpServerDto>? McpServers,
+    [property: JsonPropertyName("selectable")] bool? Selectable
 );
+
+internal sealed record MarketplaceMcpServerDto(
+    [property: JsonPropertyName("name")] string Name,
+    [property: JsonPropertyName("type")] string Type,
+    [property: JsonPropertyName("transport")] string? Transport,
+    [property: JsonPropertyName("url")] string? Url,
+    [property: JsonPropertyName("auth")] MarketplaceMcpAuthDto? Auth,
+    [property: JsonPropertyName("unresolved_vars")] IReadOnlyList<string>? UnresolvedVariables,
+    [property: JsonPropertyName("requiresOAuth")] bool RequiresOAuth
+);
+
+internal sealed record MarketplaceMcpAuthDto([property: JsonPropertyName("mode")] string? Mode);
 
 internal sealed record MarketplaceSkillDto(
     [property: JsonPropertyName("name")] string Name,
@@ -242,9 +363,11 @@ internal sealed record OperationArtifactsDto(
 );
 
 /// <c>POST</c>/<c>GET .../operations</c> status snapshot. <c>status</c> is one of
-/// <c>running|succeeded|failed|timed_out|output_limit_exceeded|internal_failure</c>; <c>error</c>
-/// carries a sanitized message on the failure states (never surfaced by the SDK); <c>artifacts</c> is
-/// present once the session has a writable workspace (always true for a submitted operation).
+/// <c>running|succeeded|failed|timed_out|output_limit_exceeded|cancelled|internal_failure</c>; <c>error</c>
+/// carries the gateway's allow-listed, path-free message on the failure states (surfaced, bounded, only
+/// when a <c>failed</c> operation has no exit code); <c>error_code</c> is the allow-listed reason code
+/// (today only <c>executable_not_runnable</c>, issue #198); <c>artifacts</c> is present once the session
+/// has a writable workspace (always true for a submitted operation).
 internal sealed record OperationStatusDto(
     [property: JsonPropertyName("operation_id")] string OperationId,
     [property: JsonPropertyName("status")] string Status,
@@ -254,7 +377,8 @@ internal sealed record OperationStatusDto(
     [property: JsonPropertyName("stdout_bytes")] long? StdoutBytes,
     [property: JsonPropertyName("stderr_bytes")] long? StderrBytes,
     [property: JsonPropertyName("error")] string? Error,
-    [property: JsonPropertyName("artifacts")] OperationArtifactsDto? Artifacts
+    [property: JsonPropertyName("artifacts")] OperationArtifactsDto? Artifacts,
+    [property: JsonPropertyName("error_code")] string? ErrorCode = null
 );
 
 /// One entry of a directory listing. <c>type</c> is <c>file|directory|symlink</c> (symlinks reported,
@@ -277,10 +401,11 @@ internal sealed record ListDirectoryResponseDto(
 /// <c>PUT .../files/{mount_id}</c> response.
 internal sealed record WriteFileResponseDto([property: JsonPropertyName("bytes_written")] long BytesWritten);
 
-/// The gateway's stable direct-API error body: <c>{ error, code, error_code, retryable }</c>. Only
-/// the fixed-string <c>error_code</c> — a closed, gateway-defined vocabulary, not caller free text —
-/// is ever surfaced by the SDK; the human <c>error</c> message is never echoed into a
-/// <see cref="SandboxException"/> (it may contain captured output/credential material).
+/// The gateway's stable error body: <c>{ error, code, error_code?, retryable? }</c> (direct API, image
+/// policy, backup). Only the fixed-string <c>error_code</c> — a closed, gateway-defined vocabulary, not
+/// caller free text — and the structured fields below are ever surfaced by the SDK; the human <c>error</c>
+/// message is never echoed into a <see cref="SandboxException"/> (it may contain captured
+/// output/credential material).
 internal sealed record GatewayErrorDto(
     [property: JsonPropertyName("error")] string? Error,
     [property: JsonPropertyName("code")] int? Code,
@@ -288,10 +413,85 @@ internal sealed record GatewayErrorDto(
     [property: JsonPropertyName("retryable")] bool? Retryable,
     // Present on invalid_env (400): the offending env-map keys. A closed-vocabulary structured field,
     // not caller free text, so it is safe to surface on SandboxException like ErrorCode itself.
-    [property: JsonPropertyName("keys")] IReadOnlyList<string>? Keys = null
+    [property: JsonPropertyName("keys")] IReadOnlyList<string>? Keys = null,
+    // Present on only_partial_snapshots (409): the gateway-minted partial snapshot ids to restore from.
+    [property: JsonPropertyName("snapshots")] IReadOnlyList<string>? Snapshots = null,
+    // Present on a 422 image_unsupported conformance-probe rejection: the runtime's report on the image.
+    [property: JsonPropertyName("report")] ImageReportDto? Report = null,
+    // Present on an unknown marketplace alias/item 400: the alias list the app may select, in gateway order.
+    // Raw JSON because the unknown-plugin 400 reuses the name for {marketplace, plugin} objects; a string list
+    // here would fail the whole body's parse and drop every other field. See ToAvailableMarketplaces.
+    [property: JsonPropertyName("available")] System.Text.Json.JsonElement? Available = null,
+    // The rejected entries of the same 400s: alias strings, {marketplace, name} items, or {marketplace, plugin}
+    // refs. Raw JSON for the same reason; only read to tell the unknown-plugin 400 apart.
+    [property: JsonPropertyName("unknown")] System.Text.Json.JsonElement? Unknown = null
 );
 
 // --- Session env REST contract (gateway PR #183 / v0.1.11) ---
 
 /// <c>GET/PATCH .../env</c> response — the resulting environment map after the request is applied.
 internal sealed record SandboxEnvResponseDto([property: JsonPropertyName("env")] Dictionary<string, string>? Env);
+
+// --- Sandbox properties REST contract (ADR 0042, crates/mcp-gateway/src/api/properties.rs) ---
+
+/// <c>GET/PATCH .../properties</c> response — the resulting bag and the partition keys it was created under.
+internal sealed record SandboxPropertiesResponseDto(
+    [property: JsonPropertyName("properties")] Dictionary<string, string>? Properties,
+    [property: JsonPropertyName("partition")] IReadOnlyList<string?>? Partition
+);
+
+internal sealed record McpResolvedPolicyDto(
+    [property: JsonPropertyName("egress")] string? Egress,
+    [property: JsonPropertyName("servers")] IReadOnlyList<McpResolvedServerDto?>? Servers
+);
+
+internal sealed record McpResolvedServerDto(
+    [property: JsonPropertyName("name")] string? Name,
+    [property: JsonPropertyName("plugin")] string? Plugin,
+    [property: JsonPropertyName("marketplace")] string? Marketplace,
+    [property: JsonPropertyName("transport")] string? Transport,
+    [property: JsonPropertyName("url")] string? Url,
+    [property: JsonPropertyName("auth")] string? Auth,
+    [property: JsonPropertyName("headers")] IReadOnlyList<string?>? Headers,
+    [property: JsonPropertyName("provider_id")] string? ProviderId,
+    [property: JsonPropertyName("rule_id")] string? RuleId,
+    [property: JsonPropertyName("unresolved_vars")] IReadOnlyList<string?>? UnresolvedVars,
+    [property: JsonPropertyName("direct")] bool Direct
+);
+
+internal sealed record McpManifestDto(
+    [property: JsonPropertyName("schema")] string? Schema,
+    [property: JsonPropertyName("session_id")] string? SessionId,
+    [property: JsonPropertyName("servers")] IReadOnlyList<McpManifestServerDto?>? Servers
+);
+
+internal sealed record McpManifestServerDto(
+    [property: JsonPropertyName("name")] string? Name,
+    [property: JsonPropertyName("plugin")] string? Plugin,
+    [property: JsonPropertyName("marketplace")] string? Marketplace,
+    [property: JsonPropertyName("transport")] string? Transport,
+    [property: JsonPropertyName("supported")] bool? Supported,
+    [property: JsonPropertyName("unsupported_reason")] string? UnsupportedReason,
+    [property: JsonPropertyName("url")] string? Url,
+    [property: JsonPropertyName("url_template")] string? UrlTemplate,
+    [property: JsonPropertyName("headers")] Dictionary<string, string?>? Headers,
+    [property: JsonPropertyName("auth")] McpManifestAuthDto? Auth,
+    [property: JsonPropertyName("egress")] string? Egress,
+    [property: JsonPropertyName("note")] string? Note,
+    [property: JsonPropertyName("unresolved_vars")] IReadOnlyList<string?>? UnresolvedVars,
+    [property: JsonPropertyName("generated")] McpManifestGeneratedDto? Generated
+);
+
+internal sealed record McpManifestAuthDto(
+    [property: JsonPropertyName("mode")] string? Mode,
+    [property: JsonPropertyName("provider")] string? Provider,
+    [property: JsonPropertyName("headers")] IReadOnlyList<string?>? Headers
+);
+
+internal sealed record McpManifestGeneratedDto(
+    [property: JsonPropertyName("plugin")] string? Plugin,
+    [property: JsonPropertyName("marketplace")] string? Marketplace,
+    [property: JsonPropertyName("skill")] string? Skill,
+    [property: JsonPropertyName("tools_hash")] string? ToolsHash,
+    [property: JsonPropertyName("lib_path")] string? LibPath
+);

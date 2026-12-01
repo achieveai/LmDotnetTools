@@ -194,6 +194,51 @@ public class AskUserQuestionEarlySettleTests
         await fixture.DisposeAsync();
     }
 
+    // ---------------------------------------------------------------- what the host is told
+
+    /// <summary>
+    /// An early settle lets the AGENT move on; the human can still answer. So the host's
+    /// pending-question observer must keep showing the question until the redirected answer lands,
+    /// and a host re-reading the persisted transcript after a restart must reach the same verdict.
+    /// Reporting the settle at the early settle made a question the user could still answer vanish
+    /// from every other conversation's inbox.
+    /// </summary>
+    [Fact]
+    public async Task EarlySettle_KeepsTheQuestionPendingForTheHost_UntilTheRedirectedAnswerLands()
+    {
+        var store = new InMemoryConversationStore();
+        var observer = new RecordingQuestionObserver();
+        var fixture = await ParkOnQuestionAsync(store, "observed-thread", observer: observer);
+        observer.Raised.Should().ContainSingle(n => n.ToolCallId == QuestionCallId);
+
+        await fixture.Loop.SendAsync([new TextMessage { Text = "wait, hold on", Role = Role.User }]);
+        await fixture.Collector.WaitForCompletionsAsync(2);
+
+        observer.Settled.Should().BeEmpty();
+        PendingQuestionNotices
+            .IsAwaitingAnswer(await PersistedHistoryAsync(store, "observed-thread"), QuestionCallId)
+            .Should()
+            .BeTrue();
+
+        (await fixture.Loop.TryResolveToolCallAsync(QuestionCallId, "Blue"))
+            .Should()
+            .Be(ResolveToolCallOutcome.Resolved);
+        await fixture.Collector.WaitForCompletionsAsync(3);
+
+        observer.Settled.Should().ContainSingle().Which.Should().Be(("observed-thread", QuestionCallId));
+        PendingQuestionNotices
+            .IsAwaitingAnswer(await PersistedHistoryAsync(store, "observed-thread"), QuestionCallId)
+            .Should()
+            .BeFalse();
+
+        await fixture.DisposeAsync();
+    }
+
+    private static async Task<IReadOnlyList<IMessage>> PersistedHistoryAsync(
+        IConversationStore store,
+        string threadId
+    ) => MessagePersistenceConverter.FromPersistedMessagesResilient(await store.LoadMessagesAsync(threadId));
+
     // ---------------------------------------------------------------- criterion 9
 
     [Fact]
@@ -405,6 +450,83 @@ public class AskUserQuestionEarlySettleTests
         await cts.CancelAsync();
     }
 
+    // ---------------------------------------------------------------- folded inputs claim their receipts
+
+    // Reviewd's PR 221 batch waited four hours on a confirmation sent while the review was parked on a
+    // question: the input was folded into history and delivered by the delayed child run, but no run
+    // claimed its receipt, so status-by-inputId read NotStarted forever.
+
+    [Fact]
+    public async Task UserTextMessage_WhileParkedOnQuestion_IsClaimedByTheChildRunThatDeliversIt()
+    {
+        var store = new InMemoryConversationStore();
+        var fixture = await ParkOnQuestionAsync(store, "claim-settle-thread", persistRunLedger: true);
+
+        var receipt = await fixture.Loop.SendAsync([new TextMessage { Text = "confirmed, go on", Role = Role.User }]);
+        await fixture.Collector.WaitForCompletionsAsync(2);
+
+        await AssertClaimedByCompletedRunAsync(store, fixture, "claim-settle-thread", receipt.ReceiptId);
+        await fixture.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task PureNotificationBatch_WhileParkedOnQuestion_IsClaimedByTheChildRunOnceTheQuestionResolves()
+    {
+        var store = new InMemoryConversationStore();
+        var fixture = await ParkOnQuestionAsync(store, "claim-notify-thread", persistRunLedger: true);
+
+        var receipt = await fixture.Loop.SendAsync([
+            NotifyMessage.Create(
+                NotifyKinds.SubAgentCompletion,
+                detail: "bg done",
+                sourceToolName: "Agent",
+                sourceToolCallId: "call-x"
+            ),
+        ]);
+        await AchieveAi.LmDotnetTools.LmTestUtils.Wait.UntilAsync(
+            () => fixture.Collector.Snapshot().OfType<NotifyMessage>().Any(n => n.Detail == "bg done"),
+            because: "the parked loop folded the notify into history"
+        );
+
+        (await fixture.Loop.TryResolveToolCallAsync(QuestionCallId, "Blue"))
+            .Should()
+            .Be(ResolveToolCallOutcome.Resolved);
+        await fixture.Collector.WaitForCompletionsAsync(2);
+
+        await AssertClaimedByCompletedRunAsync(store, fixture, "claim-notify-thread", receipt.ReceiptId);
+        await fixture.DisposeAsync();
+    }
+
+    /// <summary>
+    /// The receipt resolves the way the host's status endpoint resolves it: one ledger run lists it,
+    /// that run completed, its acceptance record is gone, and its live assignment echoed the receipt.
+    /// </summary>
+    private static async Task AssertClaimedByCompletedRunAsync(
+        InMemoryConversationStore store,
+        Fixture fixture,
+        string threadId,
+        string receiptId
+    )
+    {
+        RunLedgerEntry? claimant = null;
+        await AchieveAi.LmDotnetTools.LmTestUtils.Wait.UntilAsync(
+            async () =>
+            {
+                var runs = await store.ListRunLedgerAsync(threadId);
+                claimant = runs.SingleOrDefault(r => r.InputIds.Contains(receiptId));
+                return claimant?.Status == RunStatus.Completed;
+            },
+            because: "the child run that delivered the folded input claims its receipt and completes"
+        );
+
+        (await store.ListAcceptedInputIdsAsync(threadId)).Should().NotContain(receiptId);
+        fixture
+            .Collector.Snapshot()
+            .OfType<RunAssignmentMessage>()
+            .Should()
+            .Contain(m => m.Assignment.RunId == claimant!.RunId && m.Assignment.InputIds!.Contains(receiptId));
+    }
+
     // ---------------------------------------------------------------- harness
 
     /// <summary>
@@ -441,7 +563,12 @@ public class AskUserQuestionEarlySettleTests
     /// Turn 1 asks the question and parks; every later turn answers with plain text. Returns once the
     /// question is confirmed outstanding.
     /// </summary>
-    private async Task<Fixture> ParkOnQuestionAsync(IConversationStore? store = null, string? threadId = null)
+    private async Task<Fixture> ParkOnQuestionAsync(
+        IConversationStore? store = null,
+        string? threadId = null,
+        bool persistRunLedger = false,
+        IPendingQuestionObserver? observer = null
+    )
     {
         var requests = new List<List<IMessage>>();
         var gate = new object();
@@ -477,8 +604,12 @@ public class AskUserQuestionEarlySettleTests
             new FunctionRegistry(),
             threadId ?? "early-settle-thread",
             store: store,
-            logger: _loggerMock.Object
-        );
+            logger: _loggerMock.Object,
+            persistRunLedger: persistRunLedger
+        )
+        {
+            PendingQuestionObserver = observer,
+        };
 
         var cts = new CancellationTokenSource();
         _ = loop.RunAsync(cts.Token);
@@ -546,6 +677,51 @@ public class AskUserQuestionEarlySettleTests
             ct.ThrowIfCancellationRequested();
             yield return msg;
             await Task.Yield();
+        }
+    }
+}
+
+/// <summary>Records what a loop tells its host about questions.</summary>
+internal sealed class RecordingQuestionObserver : IPendingQuestionObserver
+{
+    private readonly List<PendingQuestionNotice> _raised = [];
+    private readonly List<(string RootThreadId, string ToolCallId)> _settled = [];
+
+    public IReadOnlyList<PendingQuestionNotice> Raised
+    {
+        get
+        {
+            lock (_raised)
+            {
+                return [.. _raised];
+            }
+        }
+    }
+
+    public IReadOnlyList<(string RootThreadId, string ToolCallId)> Settled
+    {
+        get
+        {
+            lock (_settled)
+            {
+                return [.. _settled];
+            }
+        }
+    }
+
+    public void OnQuestionRaised(PendingQuestionNotice notice)
+    {
+        lock (_raised)
+        {
+            _raised.Add(notice);
+        }
+    }
+
+    public void OnQuestionSettled(string rootThreadId, string toolCallId)
+    {
+        lock (_settled)
+        {
+            _settled.Add((rootThreadId, toolCallId));
         }
     }
 }

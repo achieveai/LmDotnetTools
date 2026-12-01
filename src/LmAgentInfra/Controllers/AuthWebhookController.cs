@@ -126,7 +126,7 @@ public sealed class AuthWebhookController(
         var defer = false;
         try
         {
-            var token = await tokenProvider.GetAccessTokenAsync(body.RequiredScopes, ct);
+            var token = await AuthWebhookCredentials.AcquireAsync(tokenProvider, body.RequiredScopes, ct);
             if (KeyRevisionChanged(tokenProvider, keyRevision))
             {
                 logger.LogWarning(
@@ -222,6 +222,12 @@ public sealed class AuthWebhookController(
                     body.DestinationHost
                 );
                 await TryNotifyAuthCompletedAsync(capturedTarget, tokenProvider.ProviderId);
+                // Policy polling is ordinary acquisition. Check ADO after any awaited notification.
+                if (tokenProvider is AdoOAuthProvider ado)
+                {
+                    resolved = await ado.GetWebhookAccessTokenAsync(ct);
+                }
+
                 return Ok(BuildAllow(tokenProvider, keyRevision, body.DestinationHost, resolved));
             }
 
@@ -443,8 +449,7 @@ public sealed class AuthWebhookController(
     /// runtime predefined-key provider (<c>predefined-&lt;id&gt;</c>) from the registry.
     /// </summary>
     private IOAuthTokenProvider? Resolve(string provider) =>
-        providers.FirstOrDefault(p => string.Equals(p.ProviderId, provider, StringComparison.OrdinalIgnoreCase))
-        ?? predefinedKeys?.TryResolve(provider);
+        AuthWebhookCredentials.Resolve(providers, predefinedKeys, provider);
 
     /// <summary>
     /// The defense-in-depth destination gate. Predefined keys gate on the snapshotted revision's own
@@ -458,12 +463,7 @@ public sealed class AuthWebhookController(
         PredefinedKeyEntry? keyRevision,
         string? destinationHost,
         int destinationPort
-    ) =>
-        provider is PredefinedKeyProvider
-            ? keyRevision is not null
-                && destinationPort == keyRevision.Port
-                && EgressHostMatcher.IsAllowed([keyRevision.Host], destinationHost)
-            : OAuthProviderHosts.IsAllowed(provider.ProviderId, destinationHost);
+    ) => AuthWebhookCredentials.IsDestinationAllowed(provider, keyRevision, destinationHost, destinationPort);
 
     /// <summary>
     /// True when a predefined key's live entry is no longer the revision the destination was gated
@@ -473,7 +473,7 @@ public sealed class AuthWebhookController(
     /// headers all come from one revision.
     /// </summary>
     private static bool KeyRevisionChanged(IOAuthTokenProvider provider, PredefinedKeyEntry? keyRevision) =>
-        provider is PredefinedKeyProvider pk && !ReferenceEquals(pk.Entry, keyRevision);
+        AuthWebhookCredentials.KeyRevisionChanged(provider, keyRevision);
 
     private static string KeyEditedReason(IOAuthTokenProvider provider) =>
         $"key '{provider.ProviderId}' was edited during evaluation; retry";
@@ -488,13 +488,7 @@ public sealed class AuthWebhookController(
         PredefinedKeyEntry? keyRevision,
         string? destinationHost,
         OAuthAccessToken token
-    ) =>
-        provider is PredefinedKeyProvider && keyRevision is not null
-            ? AuthWebhookResponse.AllowCustom(
-                PredefinedKeyProvider.BuildHeaders(keyRevision, token),
-                PredefinedKeyProvider.IncludesExpiry(keyRevision) ? token.ExpiresAtUtc : null
-            )
-            : AuthWebhookResponse.Allow(provider.ProviderId, destinationHost, token);
+    ) => AuthWebhookCredentials.BuildAllow(provider, keyRevision, destinationHost, token);
 }
 
 /// <summary>
@@ -530,6 +524,26 @@ public sealed record AuthWebhookRequest
 
     [JsonPropertyName("required_scopes")]
     public string[]? RequiredScopes { get; init; }
+
+    /// <summary>Present only on an MCP auth_request. Session/app ownership comes from the outer envelope.</summary>
+    [JsonPropertyName("mcp_server")]
+    public SandboxMcpServerIdentity? McpServer { get; init; }
+}
+
+/// <summary>Gateway-resolved MCP identity. It describes a request; it never selects the credential source.</summary>
+public sealed record SandboxMcpServerIdentity
+{
+    [JsonPropertyName("name")]
+    public string? Name { get; init; }
+
+    [JsonPropertyName("plugin")]
+    public string? Plugin { get; init; }
+
+    [JsonPropertyName("marketplace")]
+    public string? Marketplace { get; init; }
+
+    [JsonPropertyName("url")]
+    public string? Url { get; init; }
 }
 
 /// <summary>
@@ -554,6 +568,24 @@ public sealed record AuthWebhookResponse
     [JsonPropertyName("reason")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Reason { get; init; }
+
+    [JsonPropertyName("retry_after_seconds")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? RetryAfterSeconds { get; init; }
+
+    [JsonPropertyName("message")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Message { get; init; }
+
+    /// <summary>
+    /// How widely the gateway may reuse an allow. Gateways from v0.1.20 reuse an allow that omits it
+    /// only for the exact method and path; <c>"host"</c> restores reuse for every request to the same
+    /// host and port. Older gateways ignore the field. Set only where the decision never depends on the
+    /// method or path (see <see cref="AuthWebhookCredentials.BuildAllow"/>).
+    /// </summary>
+    [JsonPropertyName("cache_scope")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? CacheScope { get; init; }
 
     /// <summary>
     /// Builds an allow decision injecting a host-appropriate Authorization header and the token's real
@@ -618,4 +650,12 @@ public sealed record AuthWebhookResponse
 
     /// <summary>Builds a deny decision carrying a (token-free) reason.</summary>
     internal static AuthWebhookResponse Deny(string reason) => new() { Decision = "deny", Reason = reason };
+
+    internal static AuthWebhookResponse Pending() =>
+        new()
+        {
+            Decision = "pending",
+            Message = "credential unavailable; sign in or update the configured key",
+            RetryAfterSeconds = 5,
+        };
 }

@@ -51,7 +51,7 @@ interface Captured {
   callbacks: {
     onMessage: (m: any) => void;
     onDone: () => void;
-    onError: (e: string, code?: string) => void;
+    onError: (e: string, code?: string, clientMessageId?: string) => void;
     onClose?: (info: { wasClean: boolean; code: number; reason: string }) => void;
     onClientToolResultAck?: (toolCallId: string, duplicate: boolean) => void;
     onClientToolResultError?: (toolCallId: string | undefined, code: string, message: string) => void;
@@ -357,7 +357,7 @@ describe('useSubAgentPanel — send & unfocus', () => {
     await focusFirst(panel);
 
     panel.sendToFocusedChild('hello child');
-    expect(wsMocks.sendWebSocketMessage).toHaveBeenCalledWith(captured[0].connection, 'hello child');
+    expect(wsMocks.sendWebSocketMessage).toHaveBeenCalledWith(captured[0].connection, 'hello child', expect.any(String));
   });
 
   it('sendToFocusedChild is a no-op with no focused child', () => {
@@ -432,7 +432,7 @@ describe('useSubAgentPanel — hardening', () => {
     expect(wsMocks.closeWebSocketConnection).toHaveBeenCalledWith(a1Conn);
     // Sending routes to a2's connection, proving a1's late connection never clobbered focusedConnection.
     panel.sendToFocusedChild('to a2');
-    expect(wsMocks.sendWebSocketMessage).toHaveBeenCalledWith(a2Conn, 'to a2');
+    expect(wsMocks.sendWebSocketMessage).toHaveBeenCalledWith(a2Conn, 'to a2', expect.any(String));
   });
 
   it('focusChild same-agent concurrent-guard: a superseding re-focus of the SAME agent closes the stale connection', async () => {
@@ -475,7 +475,7 @@ describe('useSubAgentPanel — hardening', () => {
     expect(wsMocks.closeWebSocketConnection).toHaveBeenCalledWith(firstConn);
     // Sending routes to the SECOND connection, proving the stale one never clobbered focusedConnection.
     panel.sendToFocusedChild('hi');
-    expect(wsMocks.sendWebSocketMessage).toHaveBeenCalledWith(secondConn, 'hi');
+    expect(wsMocks.sendWebSocketMessage).toHaveBeenCalledWith(secondConn, 'hi', expect.any(String));
   });
 
   it('onClose (unexpected): stops streaming, resumes once, and a second close is terminal (no loop)', async () => {
@@ -499,7 +499,7 @@ describe('useSubAgentPanel — hardening', () => {
 
     // Sends route to the resumed connection, not the dead one.
     panel.sendToFocusedChild('after resume');
-    expect(wsMocks.sendWebSocketMessage).toHaveBeenCalledWith(captured[1].connection, 'after resume');
+    expect(wsMocks.sendWebSocketMessage).toHaveBeenCalledWith(captured[1].connection, 'after resume', expect.any(String));
 
     // A SECOND unexpected close must NOT loop — resume budget is spent, so it ends terminal.
     wsMocks.sendWebSocketMessage.mockClear();
@@ -1724,7 +1724,7 @@ describe('useSubAgentPanel — the user own reply to a child (BUG 7)', () => {
 
     panel.sendToFocusedChild('please use the other file');
 
-    expect(wsMocks.sendWebSocketMessage).toHaveBeenCalledWith(captured[0].connection, 'please use the other file');
+    expect(wsMocks.sendWebSocketMessage).toHaveBeenCalledWith(captured[0].connection, 'please use the other file', expect.any(String));
     expect(userBubbles(panel)).toEqual(['please use the other file']);
   });
 
@@ -1824,5 +1824,270 @@ describe('useSubAgentPanel — the user own reply to a child (BUG 7)', () => {
       } as never;
       expect(getMergeKey(hostile, 1).startsWith(OPTIMISTIC_SEND_KEY_PREFIX)).toBe(false);
     }
+  });
+});
+
+/**
+ * #868: an open tab's socket dies when its parent conversation idle-unloads (abnormal close, no
+ * auto-resume). The next follow-up used to vanish. A send now re-focuses the child once - which
+ * reconnects and rebuilds the parent - and sends; nothing reconnects before the user sends, or idle
+ * unload would be undone at once.
+ */
+describe('useSubAgentPanel — a send after the tab socket died (#868)', () => {
+  async function focusThenDrop(panel: ReturnType<typeof useSubAgentPanel>) {
+    subAgentsMocks.listSubAgents.mockResolvedValue([summary('a1', { status: 'completed' })]);
+    await panel.refreshChildren();
+    await panel.focusChild('a1');
+    captured[0].callbacks.onError('WebSocket closed unexpectedly: Unknown reason');
+    captured[0].callbacks.onClose!({ wasClean: false, code: 1006, reason: '' });
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+  }
+
+  /**
+   * Makes the next connect fail the way a browser socket does: `onerror` (an error callback, then the
+   * rejection), and in a LATER task the `onclose` of the socket that never opened, which reports an
+   * abnormal close. Resolves once that trailing close has been delivered.
+   */
+  function failNextConnectLikeABrowser(): Promise<void> {
+    let closed!: () => void;
+    const trailingClose = new Promise<void>((resolve) => (closed = resolve));
+    wsSubMocks.connectSubAgent.mockImplementationOnce(
+      async (_parent: string, _agent: string, _thread: string, callbacks: Captured['callbacks']) => {
+        callbacks.onError('WebSocket connection error');
+        setTimeout(() => {
+          callbacks.onError('WebSocket closed unexpectedly: Unknown reason');
+          callbacks.onClose!({ wasClean: false, code: 1006, reason: '' });
+          closed();
+        }, 0);
+        throw new Error('WebSocket connection error');
+      }
+    );
+    return trailingClose;
+  }
+
+  const userBubbles = (panel: ReturnType<typeof useSubAgentPanel>) =>
+    panel.focusedDisplayItems.value
+      .filter((i) => i.type === 'user-message')
+      .map((i) => (i as { content?: { text?: string } }).content?.text);
+
+  it('reconnects the focused child on the next send, sends on the new socket, and clears the stale error', async () => {
+    const panel = useSubAgentPanel(() => 'parent-1');
+    await focusThenDrop(panel);
+    expect(captured, 'nothing reconnects until the user sends').toHaveLength(1);
+    expect(panel.error.value).toContain('closed unexpectedly');
+
+    const sent = await panel.sendToFocusedChild('follow-up');
+
+    expect(captured).toHaveLength(2);
+    expect(captured[1].agentId).toBe('a1');
+    expect(wsMocks.sendWebSocketMessage).toHaveBeenCalledTimes(1);
+    expect(wsMocks.sendWebSocketMessage).toHaveBeenCalledWith(captured[1].connection, 'follow-up', expect.any(String));
+    expect(panel.error.value).toBeNull();
+    expect(sent).toBe(true);
+  });
+
+  it('reports the message as not sent, with the reason, when the reconnect fails', async () => {
+    const panel = useSubAgentPanel(() => 'parent-1');
+    await focusThenDrop(panel);
+    const trailingClose = failNextConnectLikeABrowser();
+
+    const sent = await panel.sendToFocusedChild('follow-up');
+    await trailingClose;
+
+    expect(wsMocks.sendWebSocketMessage).not.toHaveBeenCalled();
+    expect(panel.error.value, 'the failed socket closing afterwards must not replace it').toContain('not sent');
+    expect(panel.error.value).toContain('WebSocket connection error');
+    expect(sent).toBe(false);
+  });
+
+  it('keeps the child focused after a failed send, so the next send tries once more and delivers', async () => {
+    const panel = useSubAgentPanel(() => 'parent-1');
+    await focusThenDrop(panel);
+    const trailingClose = failNextConnectLikeABrowser();
+    expect(await panel.sendToFocusedChild('follow-up')).toBe(false);
+    await trailingClose;
+    expect(panel.focusedAgentId.value, 'the composer stays usable for a retry').toBe('a1');
+    expect(captured, 'no reconnect of its own after the failure').toHaveLength(1);
+
+    expect(await panel.sendToFocusedChild('follow-up')).toBe(true);
+
+    expect(captured).toHaveLength(2);
+    expect(wsMocks.sendWebSocketMessage).toHaveBeenCalledWith(captured[1].connection, 'follow-up', expect.any(String));
+    expect(panel.error.value).toBeNull();
+  });
+
+  it('does not bring the child back into focus when the user left it during the failed attempt', async () => {
+    const panel = useSubAgentPanel(() => 'parent-1');
+    await focusThenDrop(panel);
+    wsSubMocks.connectSubAgent.mockImplementationOnce(async () => {
+      await panel.unfocusChild();
+      throw new Error('WebSocket connection error');
+    });
+
+    expect(await panel.sendToFocusedChild('follow-up')).toBe(false);
+
+    expect(panel.focusedAgentId.value).toBeNull();
+  });
+
+  it('leaves the not-sent error off another child the user moved to during the failed attempt', async () => {
+    const panel = useSubAgentPanel(() => 'parent-1');
+    await focusThenDrop(panel);
+    subAgentsMocks.listSubAgents.mockResolvedValue([
+      summary('a1', { status: 'completed' }),
+      summary('a2', { status: 'completed' }),
+    ]);
+    await panel.refreshChildren();
+    wsSubMocks.connectSubAgent.mockImplementationOnce(async () => {
+      await panel.focusChild('a2');
+      throw new Error('WebSocket connection error');
+    });
+
+    expect(await panel.sendToFocusedChild('follow-up')).toBe(false);
+
+    expect(panel.focusedAgentId.value).toBe('a2');
+    expect(panel.error.value, "a1's failed send is not a2's error").toBeNull();
+  });
+
+  it("does not send on another conversation's child with the same id when the user switched during the reconnect", async () => {
+    let parent = 'parent-A';
+    const panel = useSubAgentPanel(() => parent);
+    await focusThenDrop(panel);
+    let finishHistory!: (messages: unknown[]) => void;
+    convMocks.loadConversationMessages.mockImplementationOnce(
+      () => new Promise((resolve) => (finishHistory = resolve))
+    );
+
+    const sending = panel.sendToFocusedChild('meant for A');
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+    expect(captured, "A's reconnect is waiting on its history").toHaveLength(2);
+
+    // Conversation B also has a child called a1, and it takes focus with an open socket.
+    parent = 'parent-B';
+    subAgentsMocks.listSubAgents.mockResolvedValue([summary('a1', { status: 'completed' })]);
+    await panel.refreshChildren();
+    await panel.focusChild('a1');
+    expect(captured[2].parentThreadId).toBe('parent-B');
+    finishHistory([]);
+
+    expect(await sending).toBe(false);
+    expect(wsMocks.sendWebSocketMessage, "A's text must not reach B's child").not.toHaveBeenCalled();
+    expect(panel.focusedAgentId.value).toBe('a1');
+    expect(panel.error.value, "A's failed send is not B's error").toBeNull();
+  });
+
+  it('keeps the not-sent error through a sub-agent list refresh', async () => {
+    const panel = useSubAgentPanel(() => 'parent-1');
+    await focusThenDrop(panel);
+    const trailingClose = failNextConnectLikeABrowser();
+    expect(await panel.sendToFocusedChild('follow-up')).toBe(false);
+    await trailingClose;
+
+    await panel.refreshChildren();
+
+    expect(panel.error.value).toContain('not sent');
+  });
+
+  it('shows a read_only refusal until the next user action, and hands back the refused text', async () => {
+    const panel = useSubAgentPanel(() => 'parent-1');
+    subAgentsMocks.listSubAgents.mockResolvedValue([summary('a1', { status: 'completed' })]);
+    await panel.refreshChildren();
+    await panel.focusChild('a1');
+    expect(await panel.sendToFocusedChild('hello')).toBe(true);
+    expect(userBubbles(panel)).toEqual(['hello']);
+
+    captured[0].callbacks.onError("Sub-agent 'a1' is read-only here; the message was not sent.", 'read_only');
+
+    expect(panel.error.value).toContain('read-only');
+    expect(userBubbles(panel), 'the refused reply must not look delivered').toEqual([]);
+    expect(panel.refusedText.value).toBe('hello');
+
+    await panel.refreshChildren();
+    expect(panel.error.value, 'a list refresh does not clear it').toContain('read-only');
+
+    await panel.focusChild('a1');
+    expect(panel.error.value, 'selecting the tab again clears it').toBeNull();
+  });
+});
+
+describe('useSubAgentPanel — an error that names the reply it is about', () => {
+  const relayFailed = "Failed to relay the message to sub-agent 'a1'. Please retry.";
+
+  async function focusRunningChild(panel: ReturnType<typeof useSubAgentPanel>) {
+    subAgentsMocks.listSubAgents.mockResolvedValue([summary('a1')]);
+    await panel.refreshChildren();
+    await panel.focusChild('a1');
+  }
+
+  /** The client message id each send carried, in send order. */
+  const sentIds = () => wsMocks.sendWebSocketMessage.mock.calls.map((call: unknown[]) => call[2] as string);
+
+  const userBubbles = (panel: ReturnType<typeof useSubAgentPanel>) =>
+    panel.focusedDisplayItems.value
+      .filter((i) => i.type === 'user-message')
+      .map((i) => (i as { content?: { text?: string } }).content?.text);
+
+  it('a relay_failed naming the second of two replies takes back that reply only', async () => {
+    const panel = useSubAgentPanel(() => 'parent-1');
+    await focusRunningChild(panel);
+    expect(await panel.sendToFocusedChild('first')).toBe(true);
+    expect(await panel.sendToFocusedChild('second')).toBe(true);
+    const [firstId, secondId] = sentIds();
+    expect(firstId, 'each reply carries its own id').not.toBe(secondId);
+
+    captured[0].callbacks.onError(relayFailed, 'relay_failed', secondId);
+
+    expect(userBubbles(panel), 'the delivered first reply stays').toEqual(['first']);
+    expect(panel.refusedText.value, 'the failed reply goes back to the composer').toBe('second');
+    expect(panel.error.value).toContain('not sent');
+    await panel.refreshChildren();
+    expect(panel.error.value, 'a list refresh does not clear it').toContain('not sent');
+  });
+
+  it.each([
+    ['no id (an older server)', undefined],
+    ['an id this tab does not hold', 'local-user-999'],
+  ])('a relay_failed with %s takes nothing back', async (_label, clientMessageId) => {
+    const panel = useSubAgentPanel(() => 'parent-1');
+    await focusRunningChild(panel);
+    expect(await panel.sendToFocusedChild('hello')).toBe(true);
+
+    captured[0].callbacks.onError(relayFailed, 'relay_failed', clientMessageId);
+
+    expect(userBubbles(panel), 'no reply is guessed at').toEqual(['hello']);
+    expect(panel.refusedText.value).toBeNull();
+    expect(panel.error.value).toContain('relay');
+    expect(panel.isFocusedStreaming.value, 'handled as before').toBe(false);
+  });
+
+  it('after a relay_failed the tab stays live: a resend goes out on the same socket and a clean close resumes', async () => {
+    const panel = useSubAgentPanel(() => 'parent-1');
+    await focusRunningChild(panel);
+    expect(await panel.sendToFocusedChild('hello')).toBe(true);
+
+    captured[0].callbacks.onError(relayFailed, 'relay_failed', sentIds()[0]);
+    expect(panel.isFocusedStreaming.value, "the child's own stream goes on").toBe(true);
+
+    expect(await panel.sendToFocusedChild('hello')).toBe(true);
+    expect(wsMocks.sendWebSocketMessage.mock.calls[1][0], 'the resend uses the same socket').toBe(captured[0].connection);
+    expect(userBubbles(panel)).toEqual(['hello']);
+    expect(panel.error.value, 'the resend clears the error').toBeNull();
+
+    // A relay_failed is not a terminal error, so a later backpressure (clean) close still resumes.
+    captured[0].callbacks.onClose!({ wasClean: true, code: 1000, reason: '' });
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+    expect(captured, 'the tab reconnected once').toHaveLength(2);
+  });
+
+  it('a read_only naming the second of two replies takes back that reply, not the oldest', async () => {
+    const panel = useSubAgentPanel(() => 'parent-1');
+    await focusRunningChild(panel);
+    expect(await panel.sendToFocusedChild('first')).toBe(true);
+    expect(await panel.sendToFocusedChild('second')).toBe(true);
+
+    captured[0].callbacks.onError("Sub-agent 'a1' is read-only here; the message was not sent.", 'read_only', sentIds()[1]);
+
+    expect(userBubbles(panel)).toEqual(['first']);
+    expect(panel.refusedText.value).toBe('second');
+    expect(panel.error.value).toContain('read-only');
   });
 });

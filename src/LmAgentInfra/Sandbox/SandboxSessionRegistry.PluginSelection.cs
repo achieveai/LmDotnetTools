@@ -20,7 +20,9 @@ public sealed partial class SandboxSessionRegistry
     /// A single (workspace, caller app) session partition captured before a plugin-selection migration
     /// begins.
     /// </summary>
-    /// <param name="Key">The <c>(WorkspaceId, AppId)</c> cache key this session is published under.</param>
+    /// <param name="Key">
+    /// The <c>(WorkspaceId, AppId, ReadOnlyEgress, OwnerThreadId)</c> cache key this session is published under.
+    /// </param>
     /// <param name="Entry">
     /// The exact cache slot observed at snapshot time. <see cref="SwapPluginSelectionSessions"/> uses it
     /// as the compare-and-swap witness, so a slot that some other code path replaced while the candidate
@@ -35,7 +37,7 @@ public sealed partial class SandboxSessionRegistry
     /// creation falls back to the process default exactly as the original create did.
     /// </param>
     internal sealed record PluginSelectionPartition(
-        (string WorkspaceId, string AppId, string? HomeRelativePath, bool BlockProviderEgress) Key,
+        (string WorkspaceId, string AppId, bool ReadOnlyEgress, string? OwnerThreadId) Key,
         Lazy<Task<SandboxSession>> Entry,
         SandboxSession Session,
         SandboxCredential? Credential
@@ -111,7 +113,7 @@ public sealed partial class SandboxSessionRegistry
     /// </param>
     internal sealed record PluginSelectionSnapshot(
         IReadOnlyList<PluginSelectionPartition> Partitions,
-        IReadOnlyList<(string WorkspaceId, string AppId, string? HomeRelativePath, bool BlockProviderEgress)> Unsettled
+        IReadOnlyList<(string WorkspaceId, string AppId, bool ReadOnlyEgress, string? OwnerThreadId)> Unsettled
     );
 
     /// <summary>
@@ -195,12 +197,9 @@ public sealed partial class SandboxSessionRegistry
         // every materialized entry for this workspace is in exactly one of the two, whatever its
         // completion state. A materialized entry whose creation FAULTED is included and is harmless —
         // it has no session, so the reconcile pass's own capture simply will not see it.
-        var captured = new HashSet<(
-            string WorkspaceId,
-            string AppId,
-            string? HomeRelativePath,
-            bool BlockProviderEgress
-        )>(partitions.Select(partition => partition.Key));
+        var captured = new HashSet<(string WorkspaceId, string AppId, bool ReadOnlyEgress, string? OwnerThreadId)>(
+            partitions.Select(partition => partition.Key)
+        );
 
         var unsettled = _sessions
             .Where(entry =>
@@ -323,8 +322,6 @@ public sealed partial class SandboxSessionRegistry
         var candidateRef = newRef with
         {
             Id = partition.Key.WorkspaceId,
-            BlockProviderEgress = partition.Session.BlockProviderEgress,
-            HomeRelativePath = partition.Key.HomeRelativePath,
             // Feeding the session's own resolved leaf back in is idempotent: it is exactly what
             // SandboxGatewayOptions.ResolveWorkspace produced for the original create, and
             // ResolveWorkspace(leaf) returns that same leaf. A blank leaf means the original create
@@ -335,9 +332,20 @@ public sealed partial class SandboxSessionRegistry
             // Matches CreateSessionAsync's own "non-empty wins" test, so an empty list here is treated
             // as "not specified" on both sides rather than meaning two different things.
             Marketplaces = newRef.Marketplaces is { Count: > 0 } ? newRef.Marketplaces : partition.Session.Marketplaces,
+            // Pinned from the partition key like the id: newRef comes from the workspace catalog, which does
+            // not carry the read-only bit, so an unpinned candidate for a read-only partition would be a
+            // full-write sandbox swapped into the read-only slot.
+            ReadOnlyEgress = partition.Key.ReadOnlyEgress,
+            // A dedicated sandbox keeps its owner and its own working directory (the catalog carries neither), so the
+            // candidate stays the owner's alone and stays write-jailed.
+            OwnerThreadId = partition.Key.OwnerThreadId,
+            WorkingDir = partition.Key.OwnerThreadId is null
+                ? newRef.WorkingDir
+                : partition.Session.WorkspaceWorkingDir,
         };
 
-        var candidate = await CreateSessionAsync(candidateRef, ct, partition.Credential).ConfigureAwait(false);
+        var candidate = await CreateSessionAsync(candidateRef, ct, partition.Credential, pluginCandidate: true)
+            .ConfigureAwait(false);
 
         // Drain the creation stash here. This path deliberately bypasses AwaitAndEvictOnFailureAsync —
         // there is no cache slot to evict on failure, because a candidate is not published until the
@@ -405,6 +413,9 @@ public sealed partial class SandboxSessionRegistry
                 () => Task.FromResult(replacement),
                 LazyThreadSafetyMode.ExecutionAndPublication
             );
+            // Evaluate it now: the replacement already exists on the gateway, and teardown skips a slot whose
+            // value was never created (for a fresh slot, that means no sandbox yet).
+            _ = republished.Value;
 
             // Reference comparison against the snapshotted Lazy: succeeds only if nothing replaced the
             // slot since the snapshot.
@@ -443,6 +454,8 @@ public sealed partial class SandboxSessionRegistry
     /// <summary>
     /// Destroys <paramref name="session"/> on the gateway and drops its per-session state, swallowing
     /// every failure. Shared by the abort and retire paths, whose contracts both promise not to throw.
+    /// A dedicated sandbox is recorded as retired first; when the gateway does not confirm it gone, its
+    /// record and webhook secret stay, so the conversation's delete still reaches it.
     /// </summary>
     /// <remarks>
     /// Two things here are load-bearing.
@@ -465,8 +478,10 @@ public sealed partial class SandboxSessionRegistry
     {
         try
         {
-            await DestroySessionAsync(session, CancellationToken.None).ConfigureAwait(false);
-            await EvictSessionStateAsync(session).ConfigureAwait(false);
+            // Before the DELETE: a restart between the two must not reuse a sandbox the swap replaced.
+            var recorded = await RetireOwnedRecordAsync(session).ConfigureAwait(false);
+            var gone = await DestroySessionAsync(session, CancellationToken.None).ConfigureAwait(false);
+            await EvictSessionStateAsync(session, retire: recorded && !gone).ConfigureAwait(false);
         }
         catch (Exception ex)
         {

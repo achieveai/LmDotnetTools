@@ -32,6 +32,13 @@ public static class SubAgentFailureCodes
     /// process, and no later run of this child can ever resume it.
     /// </summary>
     public const string HostShutdown = "host_shutdown";
+
+    /// <summary>
+    /// The child was still running when the host replaced its parent's agent (for example, a provider
+    /// switch the parent could not take in place). The process is still up, but the parent loop that
+    /// owned the child was disposed, and the replacement has no way to resume it.
+    /// </summary>
+    public const string ParentRecreated = "parent_recreated";
 }
 
 /// <summary>Thrown when the bounded deferred-spawn queue has no remaining capacity.</summary>
@@ -207,7 +214,8 @@ internal class SubAgentState
     // (SwapLiveAgentAndSignalReplaced) or the agent is torn down (SignalAgentReplaced(null)). It lets
     // DecideAfterStreamEnd tell a genuine restart (replacement signal guaranteed to arrive — wait for it,
     // no timeout) apart from a backpressure DROP (no signal coming — end promptly), deterministically and
-    // WITHOUT any elapsed-time heuristic. Only ever true across a single dispose->swap window.
+    // WITHOUT any elapsed-time heuristic. True across a single dispose->swap window, or, for a loop
+    // released while idle (InstallReleasedAgent), until the next continuation rebuilds it.
     private bool _restartInProgress;
 
     /// <summary>
@@ -589,6 +597,71 @@ internal class SubAgentState
     }
 
     /// <summary>
+    /// Run completions whose side effects (the terminal store push, the status publish, the parent relay)
+    /// the monitor still owes. They run off the run-transition gate and on the monitor's token, so an idle
+    /// release or unload that cancelled the monitor meanwhile would drop them - a background sub-agent's
+    /// only answer with them (#830). The monitor reserves one BEFORE the completion can settle the run, so
+    /// <see cref="IsSettled"/> never reports a child that still owes them.
+    /// </summary>
+    private int _pendingCompletionEffects;
+
+    /// <summary>Reserves a run completion's side effects; pair with <see cref="EndCompletionEffects"/>.</summary>
+    internal void BeginCompletionEffects() => Interlocked.Increment(ref _pendingCompletionEffects);
+
+    /// <summary>Releases a reservation taken by <see cref="BeginCompletionEffects"/>.</summary>
+    internal void EndCompletionEffects() => Interlocked.Decrement(ref _pendingCompletionEffects);
+
+    /// <summary>
+    /// Claims this FINISHED sub-agent for an idle release (#830): the manager disposes its loop to free
+    /// memory, and the next continuation rebuilds it from its transcript. The claim is the restart slot
+    /// <see cref="BeginContinuation"/> hands out, so a continuation arriving during the release awaits
+    /// it (<see cref="ContinuationMode.AwaitRestart"/>) and then restarts the released agent rather than
+    /// injecting into a loop being disposed. Release the claim with <see cref="EndRestart"/>.
+    /// </summary>
+    /// <returns>
+    /// <see langword="false"/> unless the run is terminal, no restart or terminal settle is under way, no
+    /// send is in flight, the monitor has finished the run's completion side effects, and the loop has not
+    /// already been released.
+    /// </returns>
+    internal bool TryBeginRelease()
+    {
+        lock (_lifecycleLock)
+        {
+            if (!IsSettledLocked() || Volatile.Read(ref _agentLoopDisposed))
+            {
+                return false;
+            }
+
+            _restarting = true;
+            _restartCompleted = NewLifecycleSignal();
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Whether this sub-agent is finished and nothing is under way on it: its run is terminal, and no
+    /// restart, release, terminal settle, send, or completion side effect is in progress. See
+    /// <see cref="SubAgentManager.TryQuiesce"/>.
+    /// </summary>
+    internal bool IsSettled
+    {
+        get
+        {
+            lock (_lifecycleLock)
+            {
+                return IsSettledLocked();
+            }
+        }
+    }
+
+    private bool IsSettledLocked() =>
+        _status is SubAgentStatus.Completed or SubAgentStatus.Error or SubAgentStatus.Stopped
+        && !_restarting
+        && !_terminating
+        && _activeSendLeases == 0
+        && Volatile.Read(ref _pendingCompletionEffects) == 0;
+
+    /// <summary>
     /// Settles a run against continuation admission. Blocks new owned-provider inject admissions and
     /// drains outstanding sends before publishing its outcome. A lifecycle-cancelled send is retried
     /// by the manager. The provider remains owned by the reusable loop until runtime teardown.
@@ -769,6 +842,58 @@ internal class SubAgentState
             _failureCode = failureCode;
             lifecycleEpoch = ++_lifecycleEpoch;
             return true;
+        }
+    }
+
+    /// <summary>
+    /// Seeds a sub-agent restored from its record after its parent was rebuilt (#868) with the state an
+    /// idle release leaves behind: finished, its run's completion resolved, and its answer already
+    /// delivered (the parent's transcript holds it). Call before the state is registered.
+    /// </summary>
+    /// <param name="status">The finished status the record holds.</param>
+    /// <param name="terminalAtUtc">When the recorded run finished.</param>
+    /// <param name="failureCode">The recorded run's failure code, if any.</param>
+    /// <param name="lastResult">The recorded run's last answer, if any.</param>
+    /// <param name="errorMessage">The message the recorded run's completion failed with, if it failed.</param>
+    internal void RestoreFinished(
+        SubAgentStatus status,
+        DateTimeOffset? terminalAtUtc,
+        string? failureCode,
+        string? lastResult,
+        string? errorMessage
+    )
+    {
+        lock (_lifecycleLock)
+        {
+            _terminalGeneration = _runGeneration;
+            _status = status;
+            _terminalAtUtc = terminalAtUtc;
+            _failureCode = failureCode;
+            _lifecycleEpoch++;
+        }
+
+        LastResult = lastResult;
+
+        // Resolved as the finished run left it, so a waiter returns at once rather than hanging on a run
+        // that already ended, and sees the error it would have seen before the rebuild. A record without an
+        // error message says only that the run failed.
+        _ =
+            status == SubAgentStatus.Completed ? TryCompleteWithResult(lastResult ?? "(no text response)")
+            : errorMessage is not null
+                ? TryCompleteWithException(SubAgentExecutionException.Restored(AgentId, TemplateName, errorMessage))
+            : TryCompleteWithException(
+                new SubAgentExecutionException(
+                    AgentId,
+                    TemplateName,
+                    "the run failed before its parent was reloaded"
+                        + (failureCode is null ? string.Empty : $" ({failureCode})")
+                )
+            );
+
+        lock (_completionRelayLock)
+        {
+            _notifyParentOnCompletion = false;
+            _completionRelayDispatched = true;
         }
     }
 
@@ -1116,9 +1241,10 @@ internal class SubAgentState
     /// triggered when the observer's stream ends on the dispose — deterministically sees a restart is in
     /// flight and awaits the replacement signal (which the imminent <see cref="SwapLiveAgentAndSignalReplaced"/>
     /// will complete) rather than treating the end as a backpressure drop. Cleared exactly when the
-    /// replacement is delivered or the agent is torn down. Called ONLY on the owned-provider restart path
-    /// (the borrowed-provider path never swaps/disposes, so it must never set this flag or it would never
-    /// be cleared).
+    /// replacement is delivered or the agent is torn down. Called ONLY on paths that end in a swap: the
+    /// owned-provider restart, and an idle release, whose disposed loop forces the next restart to rebuild
+    /// and swap (the borrowed-provider restart never swaps/disposes, so it must never set this flag or it
+    /// would never be cleared).
     /// </summary>
     public void SignalRestartStarting()
     {
@@ -1182,6 +1308,25 @@ internal class SubAgentState
             // The replacement is live, so whatever disposed the previous loop no longer forces a rebuild.
             Volatile.Write(ref _agentLoopDisposed, false);
             SignalAgentReplacedLocked(replacement);
+        }
+    }
+
+    /// <summary>
+    /// Idle release (#830): installs <paramref name="placeholder"/> in place of the loop the release has
+    /// just disposed, so this registration stops holding that loop's memory, and forces the next
+    /// continuation to rebuild (<see cref="HasDisposedAgentLoop"/>). Observers are NOT signalled: the
+    /// release called <see cref="SignalRestartStarting"/> before the dispose, so a viewer waits for the
+    /// rebuilt loop that <see cref="SwapLiveAgentAndSignalReplaced"/> will deliver, or for teardown.
+    /// </summary>
+    /// <param name="placeholder">A stand-in that reports itself disposed to every caller.</param>
+    internal void InstallReleasedAgent(IMultiTurnAgent placeholder)
+    {
+        ArgumentNullException.ThrowIfNull(placeholder);
+        lock (_observationLock)
+        {
+            _restartInProgress = true;
+            Agent = placeholder;
+            Volatile.Write(ref _agentLoopDisposed, true);
         }
     }
 

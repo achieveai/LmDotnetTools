@@ -75,6 +75,28 @@ public record ConversationSummary
     /// </remarks>
     public required bool CanShare { get; init; }
 
+    /// <summary>Where this conversation was forked from; null when it is not a fork.</summary>
+    public ForkOrigin? ForkedFrom { get; init; }
+
+    /// <summary>
+    /// The original conversation of this fork family - the one every fork, including a fork of a
+    /// fork, nests under in the sidebar. Null when it is not a fork.
+    /// </summary>
+    public string? RootThreadId { get; init; }
+
+    /// <summary>
+    /// True for a deleted original kept only because forks still read its messages. The sidebar shows
+    /// it as a greyed header over its forks and offers nothing else.
+    /// </summary>
+    public bool Deleted { get; init; }
+
+    /// <summary>
+    /// True when the conversation was provisioned headless (<c>ProvisionConversationRequest.DisableClientTools</c>),
+    /// so its agent tree has neither <c>AskUserQuestion</c> nor <c>NotifyClient</c>. Always written: a caller
+    /// that reuses conversations (Reviewd) treats an absent field, from a host that predates it, as false.
+    /// </summary>
+    public bool ClientToolsDisabled { get; init; }
+
     /// <summary>
     /// Renders a stored visibility for the wire. Hand-mapped the way the sharing routes hand-map
     /// <c>GrantRole</c> to <c>viewer</c>/<c>editor</c>: the enum carries no
@@ -136,7 +158,8 @@ public record SwitchModeRequest
 /// <summary>
 /// Response to a successful mode switch. <see cref="Warning"/> is populated (otherwise null) when the
 /// switched-away agent had an armed <c>Wait</c> that the recreate discarded, so a headless caller can
-/// surface that a pending park-and-wake was dropped.
+/// surface that a pending park-and-wake was dropped, and when the mode's skill tiers did not fully take
+/// (both texts, joined by a space, when both apply).
 /// </summary>
 public record SwitchModeResponse
 {
@@ -161,7 +184,8 @@ public record SwitchProviderRequest
 
 /// <summary>
 /// Response to a successful provider switch. <see cref="Warning"/> mirrors <see cref="SwitchModeResponse.Warning"/>:
-/// non-null when the recreate discarded an armed <c>Wait</c> on the thread.
+/// non-null when the recreate discarded an armed <c>Wait</c> on the thread, or when the mode's skill tiers did not
+/// fully take on the rebuild.
 /// </summary>
 public record SwitchProviderResponse
 {
@@ -182,6 +206,9 @@ public record ProvisionConversationRequest
     public required string WorkspaceId { get; init; }
     public required string ProviderId { get; init; }
     public required string ModeId { get; init; }
+
+    /// <summary>Optional workspace-relative POSIX cwd for this conversation's shell/file tools. Not a filesystem jail.</summary>
+    public string? WorkingDirectoryRelPath { get; init; }
 
     /// <summary>
     /// Optional webhook URL the sample forwards auth-required/completed/denied notifications to
@@ -241,29 +268,29 @@ public record ProvisionConversationRequest
     public IReadOnlyDictionary<string, string>? Env { get; init; }
 
     /// <summary>
-    /// Optional workspace-relative directory <i>inside</i> the mounted <see cref="WorkspaceId"/> that THIS
-    /// conversation's Gateway MCP tools use as their native home. Trusted orchestration metadata —
-    /// never model output. Home partitions sessions, not mounted storage or catalog identity;
-    /// the file browser remains workspace-relative.
-    /// <para>
-    /// The case it exists for is one shared workspace holding several isolated checkouts: the code-review
-    /// daemon mounts one <c>nova-reviews</c> workspace and defaults each review to its own leased
-    /// <c>.worktrees/&lt;Repo&gt;-&lt;N&gt;</c> linked worktree. Encoding that in the workspace's own
-    /// <c>DirectoryRelPath</c> instead would mint a separate Gateway workspace per slot and defeat the
-    /// shared object store the whole layout exists for.
-    /// </para>
-    /// <para>
-    /// Normalized and validated <b>before</b> the thread is minted (rooted paths, Windows drive prefixes,
-    /// backslashes, NUL bytes and <c>..</c> segments are refused), then persisted immutably: a later
-    /// provision that names a different directory for the same thread is rejected rather than silently
-    /// relocating an agent. Gateway validates canonical containment and acknowledges its actual stored home;
-    /// missing or mismatched acknowledgement fails closed. Home is a default, not confinement, and Gateway
-    /// creating the directory does not prove a review checkout was prepared. Callers must check
-    /// <see cref="ConversationCapabilitiesResponse.ConversationWorkingDirectory"/> first; a host that
-    /// predates this field ignores it and would start the agent at the workspace root.
-    /// </para>
+    /// True for a headless conversation: no client is attached, so the agent and every sub-agent it spawns
+    /// get neither <c>AskUserQuestion</c> nor <c>NotifyClient</c>. A question asked with nobody to answer it
+    /// parks the run forever; without the tool the model has to carry on and report what it could not
+    /// decide. Default false keeps both tools, as before. Not changeable after provision.
     /// </summary>
-    public string? WorkingDirectoryRelPath { get; init; }
+    public bool DisableClientTools { get; init; }
+
+    /// <summary>
+    /// True for a thread whose sandbox may only read ADO: every allow rule that reaches an ADO host keeps only
+    /// GET and HEAD. The thread gets its own sandbox, apart from the normal one on the same workspace and app
+    /// id. Needs a sandbox-backed mode on a host with a sandbox registry (else 400
+    /// <c>read_only_egress_unsupported</c>). Default false keeps today's egress. Not changeable after provision.
+    /// </summary>
+    public bool ReadOnlyEgress { get; init; }
+
+    /// <summary>
+    /// True for a thread that gets its own sandbox, never shared with another conversation, created with
+    /// <see cref="WorkingDirectoryRelPath"/> as the gateway working directory: the agent and its sub-agents write
+    /// only there, and the rest of the workspace is read-only to them. Requires a working directory and the same
+    /// support (else 400 <c>working_directory_invalid</c>). <c>POST api/conversations/{threadId}/sandbox/release</c>
+    /// deletes the sandbox and may move the directory. Default false keeps the shared workspace sandbox.
+    /// </summary>
+    public bool DedicatedSandbox { get; init; }
 }
 
 /// <summary>
@@ -279,6 +306,26 @@ public record ProvisionConversationResponse
     /// non-null effort can use this acknowledgement to reject a pre-contract host that silently ignored it.
     /// </summary>
     public bool ReasoningEffortAccepted { get; init; }
+
+    /// <summary>
+    /// True when this host stored <see cref="ProvisionConversationRequest.ReadOnlyEgress"/> for the thread. A
+    /// caller that asked for read-only egress must refuse a reply without it: a host that predates the field
+    /// ignores it and would give the thread full egress.
+    /// </summary>
+    public bool ReadOnlyEgressAccepted { get; init; }
+
+    /// <summary>
+    /// True when the read-only egress this host stored also narrows GitHub to GET and HEAD. A caller that asked
+    /// for read-only egress must refuse a reply without it: an earlier host narrowed only ADO, so the thread could
+    /// still push to GitHub.
+    /// </summary>
+    public bool ReadOnlyGitHubAccepted { get; init; }
+
+    /// <summary>
+    /// True when this host stored <see cref="ProvisionConversationRequest.DedicatedSandbox"/>. A caller that asked
+    /// for one must refuse a reply without it: an older host would run the thread in the shared sandbox.
+    /// </summary>
+    public bool DedicatedSandboxAccepted { get; init; }
 }
 
 /// <summary>
@@ -328,6 +375,17 @@ public record ConversationCapabilitiesResponse
     /// </summary>
     public required bool RootReasoningEffort { get; init; }
 
+    /// <summary>True when usage estimates account for Responses cache writes and mark missing observations incomplete.</summary>
+    public bool ResponsesCacheWritePricing { get; init; }
+
+    /// <summary>
+    /// Normalized source provider ids with at least one configured, available and resolvable fallback target.
+    /// This signals a potential model change for fixed-model callers. It does not promise that every target
+    /// can be built or satisfy mode-specific tool requirements at runtime. An empty list means no available,
+    /// resolvable configured targets were found.
+    /// </summary>
+    public IReadOnlyList<string> ModelFallbackSourceProviders { get; init; } = [];
+
     /// <summary>
     /// True when <see cref="ProvisionConversationRequest.Env"/> is understood and persisted before the
     /// hosted root agent is built, and applied as the provision-layer sandbox env (spec §5). Callers
@@ -337,20 +395,36 @@ public record ConversationCapabilitiesResponse
     public required bool SandboxEnv { get; init; }
 
     /// <summary>
-    /// True when <see cref="ProvisionConversationRequest.WorkingDirectoryRelPath"/> is understood:
-    /// validated and persisted at provision, and resolved beneath the mounted workspace when the hosted
-    /// agent is built. Callers check this side-effect-free capability before provisioning because the
-    /// failure it guards against is silent — a host that ignores the field mints a perfectly healthy
-    /// conversation whose agent simply runs at the workspace root instead of the assigned worktree, and
-    /// nothing in the response says so.
-    /// </summary>
-    public required bool ConversationWorkingDirectory { get; init; }
-
-    /// <summary>
     /// True when <c>POST api/conversations/{threadId}/compaction</c> can be honored: some route runs compaction in
     /// Compact mode and the kill switch is off. Each request can still be refused for its own conversation.
     /// </summary>
     public bool ManualCompaction { get; init; }
+
+    /// <summary>Recognizes explicit conversation cwd; unsupported providers/tools fail closed.</summary>
+    public bool ConversationWorkingDirectory { get; init; }
+
+    /// <summary>
+    /// True when <see cref="ProvisionConversationRequest.DedicatedSandbox"/> and
+    /// <c>POST api/conversations/{threadId}/sandbox/release</c> are supported.
+    /// </summary>
+    public bool DedicatedSandbox { get; init; }
+}
+
+/// <summary>Body of <c>POST api/conversations/{threadId}/sandbox/release</c>.</summary>
+public record ReleaseSandboxRequest
+{
+    /// <summary>
+    /// The working directory the conversation's next sandbox works in, relative to the workspace root, or
+    /// <see langword="null"/> to keep the current one.
+    /// </summary>
+    public string? WorkingDirectoryRelPath { get; init; }
+}
+
+/// <summary>Reply of <c>POST api/conversations/{threadId}/sandbox/release</c>.</summary>
+public record ReleaseSandboxResponse
+{
+    /// <summary>The working directory the conversation's next sandbox works in.</summary>
+    public required string WorkingDirectoryRelPath { get; init; }
 }
 
 /// <summary>Body of <c>POST api/conversations/{threadId}/compaction</c>.</summary>
@@ -459,4 +533,73 @@ public record ConversationStatusResponse
     public string? RunId { get; init; }
     public required string Status { get; init; }
     public object? Response { get; init; }
+}
+
+/// <summary>The conversation and message a fork starts from.</summary>
+public record ForkOrigin
+{
+    public required string ThreadId { get; init; }
+
+    /// <summary>The last shared message; null when the fork shares nothing (it edits the first question).</summary>
+    public string? MessageId { get; init; }
+
+    /// <summary>The last shared message's Seq; 0 when the fork shares nothing.</summary>
+    public required long Seq { get; init; }
+}
+
+/// <summary>
+/// Body of <c>POST /api/conversations/{threadId}/fork</c>. Exactly one anchor is set.
+/// </summary>
+public record ForkConversationRequest
+{
+    /// <summary>"Fork from here": after the last message of this run.</summary>
+    public string? AfterRunId { get; init; }
+
+    /// <summary>After exactly this persisted message.</summary>
+    public string? AfterMessageId { get; init; }
+
+    /// <summary>"Edit in fork": just before this user message, whose text comes back as the prefill.</summary>
+    public string? BeforeMessageId { get; init; }
+
+    /// <summary>The fork's title; defaults to the source's title with " (fork)".</summary>
+    public string? Title { get; init; }
+}
+
+/// <summary>201 body of <c>POST /api/conversations/{threadId}/fork</c>.</summary>
+public record ForkConversationResponse
+{
+    public required string ThreadId { get; init; }
+    public required string Title { get; init; }
+    public required ForkOrigin ForkedFrom { get; init; }
+    public required string RootThreadId { get; init; }
+
+    /// <summary>The edited user message's text, for an edit-in-fork; null otherwise.</summary>
+    public string? PrefillText { get; init; }
+}
+
+/// <summary>Body of <c>GET /api/conversations/{threadId}/branches</c>.</summary>
+public record ConversationBranchesResponse
+{
+    public required IReadOnlyList<ConversationBranchPoint> Points { get; init; }
+}
+
+/// <summary>A message after which two or more conversations the viewer can open continue.</summary>
+public record ConversationBranchPoint
+{
+    /// <summary>Null only for a point before the first message.</summary>
+    public string? AfterMessageId { get; init; }
+
+    /// <summary>Always sent: the client places the switcher by it when the message itself is not rendered.</summary>
+    public required long AfterSeq { get; init; }
+
+    /// <summary>Ordered: the conversation that owns the message first, then its forks by creation.</summary>
+    public required IReadOnlyList<ConversationBranchOption> Options { get; init; }
+}
+
+/// <summary>One continuation at a branch point. Exactly one per point is current.</summary>
+public record ConversationBranchOption
+{
+    public required string ThreadId { get; init; }
+    public required string Title { get; init; }
+    public required bool Current { get; init; }
 }

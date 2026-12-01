@@ -13,6 +13,7 @@ import type {
   ConversationTodoMessage,
   ContextPressureMessage,
   CompactionStatusMessage,
+  ProviderRetryMessage,
 } from '@/types';
 import {
   MessageType,
@@ -38,10 +39,11 @@ import {
   isConversationTodoMessage,
   isContextPressureMessage,
   isCompactionStatusMessage,
+  isProviderRetryMessage,
   normalizeReasoningVisibility,
 } from '@/types';
 import { sendChatMessage } from '@/api/chatClient';
-import type { ConversationUsageAggregate } from '@/api/conversationsApi';
+import type { ConversationUsageAggregate, PersistedMessage } from '@/api/conversationsApi';
 import { useMessageMerger } from './useMessageMerger';
 import { collectAnsweredQuestionIds, isEarlySettledQuestionResult } from '@/utils/pendingQuestions';
 import { getMergeKey } from './messageMergeKey';
@@ -90,6 +92,14 @@ interface InternalChatMessage {
   messageOrderIdx?: number | null;
   timestamp: number;
   isStreaming?: boolean;
+  /**
+   * The stored message id. Kept apart from `id`, which is the display/merge key and must stay as it
+   * is. Known for rehydrated messages; a live user message learns it once its run completes (see
+   * `refreshLiveUserPersistedIds`). Fork actions that name a message need it.
+   */
+  persistedId?: string | null;
+  /** The stored append order, when known. Places the branch switcher. */
+  seq?: number | null;
 }
 
 /**
@@ -246,6 +256,14 @@ export function useChat(options: UseChatOptions = {}) {
    * state and watches this ref. Progress metadata, never transcript content — no display item.
    */
   const compactionStatus = ref<CompactionStatusMessage | null>(null);
+
+  /**
+   * The retry the server is waiting out right now, from the newest `provider_retry` frame (#930), or
+   * null. Cleared by the run's next frame (model output, or run completion), and when the stream ends,
+   * fails or is stopped. Notify and agent messages do not clear it: they can arrive mid-wait from
+   * outside the provider call. Status metadata, never transcript content — no display item.
+   */
+  const providerRetry = ref<ProviderRetryMessage | null>(null);
   /**
    * Bumped each time a WebSocket is installed (first open, reconnect, resync). Transient frames sent
    * while no socket was listening are gone, so consumers of such frames re-read state on a change.
@@ -893,8 +911,54 @@ export function useChat(options: UseChatOptions = {}) {
     // hybrid). Fire-and-forget: banner reconciliation must not block run-completion handling.
     const reconcileId = threadId.value;
     if (reconcileId) {
+      void refreshLiveUserPersistedIds(reconcileId, completedRunId);
       void reconcileUsageFromServer(reconcileId);
     }
+  }
+
+  /**
+   * Teaches the live user messages of a completed run their stored ids, so "Edit in fork" can name
+   * them without a reload. A live user message is keyed by its input id, which is not the stored id.
+   *
+   * Matching is by run id plus order within the run: the stored user rows of `runId`, in stored
+   * order, pair up with the live user messages of `runId`, in arrival order. Only rows that render as
+   * a user bubble are counted (a notification or agent message also serializes as role user).
+   * Best-effort: a failed or late read leaves the button hidden, never wrong.
+   */
+  async function refreshLiveUserPersistedIds(forThreadId: string, runId: string): Promise<void> {
+    const liveUsers = messageOrder.value
+      .map((key) => messageIndex.value.get(key))
+      .filter((m): m is InternalChatMessage => !!m && m.role === 'user' && m.runId === runId);
+    if (liveUsers.length === 0 || liveUsers.every((m) => m.persistedId)) return;
+
+    const epochAtEntry = conversationEpoch;
+    let persisted: PersistedMessage[];
+    try {
+      const { loadConversationMessages } = await import('@/api/conversationsApi');
+      persisted = await loadConversationMessages(forThreadId);
+    } catch (e) {
+      log.debug('Could not refresh persisted user message ids', { error: String(e) });
+      return;
+    }
+    if (epochAtEntry !== conversationEpoch || threadId.value !== forThreadId || !Array.isArray(persisted)) return;
+
+    const storedUsers = persisted.filter((pm) => {
+      // The row's role is the server enum's name ("User"), not the lowercase role inside messageJson.
+      if (pm.runId !== runId || pm.role.toLowerCase() !== 'user') return false;
+      try {
+        const parsed = JSON.parse(pm.messageJson) as Message;
+        return isTextMessage(parsed) && parsed.context_discovery == null;
+      } catch {
+        return false;
+      }
+    });
+    liveUsers.forEach((message, index) => {
+      const stored = storedUsers[index];
+      if (stored && !message.persistedId) {
+        message.persistedId = stored.id;
+        message.seq = stored.seq ?? null;
+      }
+    });
   }
 
   /**
@@ -1021,6 +1085,20 @@ export function useChat(options: UseChatOptions = {}) {
     if (isCompactionStatusMessage(msg)) {
       compactionStatus.value = msg;
       return;
+    }
+
+    // Live provider retry frame (#930). SET on a retry for the open conversation. A later frame from
+    // the run (model output, or the run ending) clears it. Notify and agent messages do not: they
+    // come from outside the provider call (another agent, a notification) and can arrive while the
+    // provider wait is still running.
+    if (isProviderRetryMessage(msg)) {
+      if (!msg.threadId || !threadId.value || msg.threadId === threadId.value) {
+        providerRetry.value = msg;
+      }
+      return;
+    }
+    if (!isNotifyMessage(msg) && !isAgentMessage(msg)) {
+      providerRetry.value = null;
     }
 
     // Handle lifecycle messages
@@ -1402,11 +1480,13 @@ export function useChat(options: UseChatOptions = {}) {
         }
 
         finalize();
+        providerRetry.value = null;
         isLoading.value = false;
       },
       onError: (err: string) => {
         log.error('Stream error', { error: err, transport: transport.value });
         error.value = err;
+        providerRetry.value = null;
         isLoading.value = false;
       },
     };
@@ -1524,7 +1604,13 @@ export function useChat(options: UseChatOptions = {}) {
       // Overrides the spread above. Every message kind reaches the transcript through here — text,
       // reasoning, tool calls and their results, run lifecycle, usage — so ONE gate covers them all
       // while an in-place `replay_truncated` fill is rewriting the index underneath us.
-      onMessage: (msg: Message) => applyOrDefer(socketState, () => callbacks.onMessage(msg)),
+      onMessage: (msg: Message) =>
+        applyOrDefer(socketState, () => {
+          // A retry notice held by that fill can drain after the run ended. Stop or a server error has
+          // already cleared the banner, and nothing later on this socket would clear it again.
+          if (isProviderRetryMessage(msg) && (socketState.closedByClient || socketState.terminalError)) return;
+          callbacks.onMessage(msg);
+        }),
       onAuthEvent: handleAuthEvent,
       onGenerationAbandoned: handleGenerationAbandoned,
       onSandboxSessionRefresh: async (deferred) => {
@@ -2043,6 +2129,7 @@ export function useChat(options: UseChatOptions = {}) {
     cumulativeCost.value = { estimatedCostMicros: null, providerReportedCostMicros: null, currency: 'USD' };
     contextPressure.value = null;
     compactionStatus.value = null;
+    providerRetry.value = null;
     error.value = null;
     threadId.value = null;
     currentRunId.value = null;
@@ -2097,6 +2184,7 @@ export function useChat(options: UseChatOptions = {}) {
     }
 
     finalize();
+    providerRetry.value = null;
     isLoading.value = false;
     isSending.value = false;
   }
@@ -2218,6 +2306,8 @@ export function useChat(options: UseChatOptions = {}) {
           messageOrderIdx: pm.messageOrderIdx,
           timestamp: pm.timestamp,
           isStreaming: false,
+          persistedId: pm.id,
+          seq: pm.seq ?? null,
         };
 
         // Stream persistence can hold several records that collapse to one logical merge key
@@ -2304,6 +2394,7 @@ export function useChat(options: UseChatOptions = {}) {
     conversationTodo,
     contextPressure,
     compactionStatus,
+    providerRetry,
     connectionEpoch,
     transport,
     threadId,

@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using AchieveAi.LmDotnetTools.LmAgentInfra.Sandbox;
 using AchieveAi.LmDotnetTools.LmTestUtils.Logging;
 using CodeReviewDaemon.Sample.Configuration;
@@ -6,6 +7,7 @@ using CodeReviewDaemon.Sample.Tests.Infrastructure;
 using CodeReviewDaemon.Sample.Workspace.Sandbox;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Time.Testing;
 
 namespace CodeReviewDaemon.Sample.Tests.Scenarios;
 
@@ -26,8 +28,9 @@ public sealed class SandboxSessionAdapterTests
     private const string Session = "sess-1";
 
     private static SandboxSessionAdapter CreateAdapter(
-        ScriptedSandboxGateway gateway,
+        HttpMessageHandler gateway,
         SandboxLimits? limits = null,
+        TimeProvider? commandClock = null,
         ILogger<SandboxSessionAdapter>? logger = null
     ) =>
         new(
@@ -37,7 +40,10 @@ public sealed class SandboxSessionAdapterTests
             new SandboxCredential("codereview-daemon", string.Empty),
             limits,
             gateway
-        );
+        )
+        {
+            CommandClock = commandClock ?? TimeProvider.System,
+        };
 
     [Fact]
     public async Task RunAsync_returns_the_real_captured_exit_code_and_streams()
@@ -74,6 +80,133 @@ public sealed class SandboxSessionAdapterTests
 
         result.Succeeded.Should().BeTrue();
         result.Stdout.Should().Be("ok");
+    }
+
+    [Fact]
+    public async Task RunAsync_forwards_the_commands_environment_to_the_gateway_as_the_env_overlay()
+    {
+        var gateway = new ScriptedSandboxGateway { CommandExitCode = 0 };
+        await using var adapter = CreateAdapter(gateway);
+
+        var result = await adapter.RunAsync(
+            new SandboxCommand(
+                ["git", "rev-parse", "--show-toplevel"],
+                "/workspace/review_repo",
+                new Dictionary<string, string> { ["GIT_CONFIG_COUNT"] = "1", ["PYTHONDONTWRITEBYTECODE"] = "1" }
+            ),
+            CancellationToken.None
+        );
+
+        result.Succeeded.Should().BeTrue();
+        using var body = JsonDocument.Parse(gateway.LastSubmitBody!);
+        var env = body.RootElement.GetProperty("env");
+        env.GetProperty("GIT_CONFIG_COUNT").GetString().Should().Be("1");
+        env.GetProperty("PYTHONDONTWRITEBYTECODE").GetString().Should().Be("1");
+        env.EnumerateObject().Should().HaveCount(2);
+        body.RootElement.GetProperty("cwd").GetProperty("path").GetString().Should().Be("review_repo");
+    }
+
+    [Fact]
+    public async Task RunAsync_without_an_environment_sends_no_env_field()
+    {
+        var gateway = new ScriptedSandboxGateway { CommandExitCode = 0 };
+        await using var adapter = CreateAdapter(gateway);
+
+        _ = await adapter.RunAsync(new SandboxCommand(["git", "status"]), CancellationToken.None);
+
+        using var body = JsonDocument.Parse(gateway.LastSubmitBody!);
+        body.RootElement.TryGetProperty("env", out _).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task RunAsync_sends_a_per_command_timeout_as_that_operations_gateway_execution_timeout()
+    {
+        var gateway = new ScriptedSandboxGateway { CommandExitCode = 0 };
+        await using var adapter = CreateAdapter(
+            gateway,
+            new SandboxLimits { CommandTimeout = TimeSpan.FromMinutes(5) }
+        );
+
+        _ = await adapter.RunAsync(
+            new SandboxCommand(["python3", "setup.py"], Timeout: TimeSpan.FromMinutes(11)),
+            CancellationToken.None
+        );
+
+        using var body = JsonDocument.Parse(gateway.LastSubmitBody!);
+        body.RootElement.GetProperty("timeout_secs").GetInt64().Should().Be(660);
+    }
+
+    [Fact]
+    public async Task RunAsync_without_a_timeout_sends_the_configured_command_timeout()
+    {
+        var gateway = new ScriptedSandboxGateway { CommandExitCode = 0 };
+        await using var adapter = CreateAdapter(
+            gateway,
+            new SandboxLimits { CommandTimeout = TimeSpan.FromMinutes(7) }
+        );
+
+        _ = await adapter.RunAsync(new SandboxCommand(["git", "status"]), CancellationToken.None);
+
+        using var body = JsonDocument.Parse(gateway.LastSubmitBody!);
+        body.RootElement.GetProperty("timeout_secs").GetInt64().Should().Be(420);
+    }
+
+    [Fact]
+    public async Task RunAsync_cancels_client_side_at_the_per_command_timeout_not_the_configured_one()
+    {
+        // Command-submit entry proves the deadline is armed. No operation response is returned, so the
+        // SDK's separate poll deadline cannot satisfy the assertion. Setup consumes no fake time.
+        var clock = new FakeTimeProvider();
+        using var gateway = new CancellationObservingTransport(token =>
+        {
+            clock.Advance(TimeSpan.FromMilliseconds(99));
+            token.IsCancellationRequested.Should().BeFalse("the command still has one millisecond left");
+            clock.Advance(TimeSpan.FromMilliseconds(1));
+            token.IsCancellationRequested.Should().BeTrue("the command's 100 ms deadline must reach the HTTP request");
+        });
+        await using var adapter = CreateAdapter(
+            gateway,
+            new SandboxLimits { CommandTimeout = TimeSpan.FromMinutes(5) },
+            clock
+        );
+
+        var act = () =>
+            adapter.RunAsync(
+                new SandboxCommand(["sleep", "600"], Timeout: TimeSpan.FromMilliseconds(100)),
+                CancellationToken.None
+            );
+
+        (await act.Should().ThrowAsync<TimeoutException>()).Which.Message.Should().Contain("00:00:00.1000000");
+        gateway.RequestObserved.Should().BeTrue("the request must reach the transport before cancellation");
+    }
+
+    [Fact]
+    public async Task RunAsync_preserves_caller_cancellation_when_the_command_deadline_also_expires()
+    {
+        var clock = new FakeTimeProvider();
+        using var caller = new CancellationTokenSource();
+        using var gateway = new CancellationObservingTransport(token =>
+        {
+            clock.Advance(TimeSpan.FromMilliseconds(99));
+            token.IsCancellationRequested.Should().BeFalse();
+            caller.Cancel();
+            token.IsCancellationRequested.Should().BeTrue("caller cancellation must reach the active HTTP request");
+            clock.Advance(TimeSpan.FromMilliseconds(1));
+        });
+        await using var adapter = CreateAdapter(
+            gateway,
+            new SandboxLimits { CommandTimeout = TimeSpan.FromMinutes(5) },
+            clock
+        );
+
+        var act = () =>
+            adapter.RunAsync(
+                new SandboxCommand(["sleep", "600"], Timeout: TimeSpan.FromMilliseconds(100)),
+                caller.Token
+            );
+
+        await act.Should().ThrowAsync<OperationCanceledException>();
+        gateway.RequestObserved.Should().BeTrue();
     }
 
     [Fact]
@@ -310,5 +443,31 @@ public sealed class SandboxSessionAdapterTests
         var act = () => adapter.WriteFileAsync("/workspace/reviewbot/README.md", "content", CancellationToken.None);
 
         (await act.Should().ThrowAsync<IOException>()).Which.Message.Should().Contain("/workspace/reviewbot/README.md");
+    }
+
+    private sealed class CancellationObservingTransport(Action<CancellationToken> observe)
+        : DelegatingHandler(new ScriptedSandboxGateway())
+    {
+        internal bool RequestObserved { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken
+        )
+        {
+            // Mount discovery is shared by the SDK and deliberately uses its own cancellation budget.
+            if (
+                request.Method != HttpMethod.Post
+                || !request.RequestUri!.AbsolutePath.EndsWith("/operations", StringComparison.Ordinal)
+            )
+            {
+                return base.SendAsync(request, cancellationToken);
+            }
+
+            RequestObserved = true;
+            observe(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new InvalidOperationException("The command must cancel before a gateway response is returned.");
+        }
     }
 }

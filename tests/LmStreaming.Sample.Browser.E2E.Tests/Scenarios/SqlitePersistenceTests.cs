@@ -11,7 +11,8 @@ namespace LmStreaming.Sample.Browser.E2E.Tests.Scenarios;
 /// conversation through the real chat client, then opens the host's SQLite database directly and asserts
 /// the merged messages and thread metadata landed in the <c>messages</c> / <c>thread_metadata</c> tables.
 /// The former <c>FileConversationStore</c> would have produced a <c>conversations/</c> directory tree
-/// instead, so this test fails closed if the wiring ever regresses back to files.
+/// instead, so this test fails closed if the wiring ever regresses back to files. SQLite here is wrapped
+/// by <c>IndexedConversationStore</c>, so this also proves the decorator forwards persistence to SQLite.
 /// </summary>
 [Collection(PlaywrightCollection.Name)]
 public sealed class SqlitePersistenceTests

@@ -81,13 +81,17 @@ public sealed class ActionToolSuppressionTests
             }
         );
         var result = Assert.IsType<ConversationCapabilitiesResponse>(
-            Assert.IsType<OkObjectResult>(controller.GetCapabilities(provider, "code-review-daemon")).Value
+            Assert
+                .IsType<OkObjectResult>(controller.GetCapabilities(providerId: provider, modeId: "code-review-daemon"))
+                .Value
         );
         result.WorkflowPublication.Should().Be(supported);
         result.WorkflowPublicationProviderId.Should().Be(supported ? provider : null);
         result.WorkflowPublicationModeId.Should().Be(supported ? "code-review-daemon" : null);
         var otherMode = Assert.IsType<ConversationCapabilitiesResponse>(
-            Assert.IsType<OkObjectResult>(controller.GetCapabilities(provider, "workspace-agent")).Value
+            Assert
+                .IsType<OkObjectResult>(controller.GetCapabilities(providerId: provider, modeId: "workspace-agent"))
+                .Value
         );
         otherMode.WorkflowPublication.Should().BeFalse();
     }

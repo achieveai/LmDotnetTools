@@ -7,6 +7,233 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Sandbox: unreadable charsets in the REST replies listed below now map to `Protocol` (#1026).** A Content-Type
+  charset the runtime cannot decode (unknown, such as `x-bogus`, which throws `InvalidOperationException`; or disabled,
+  such as UTF-7, which throws `NotSupportedException`) now gives `SandboxException` `Protocol` ("malformed") with the
+  decoder's exception as the inner exception, instead of escaping raw. Covers `ListAsync`, `ListAgentsAsync`,
+  `GetMcpServersAsync`, `GetSkillsAsync`, `PreviewMarketplacesAsync`, `ListDiscoveredAsync`, the backup calls, command
+  submit (the error keeps its `OperationId`), and the file write and directory list reads. A caller cancel that lands
+  as such a reply ends is `OperationCanceledException`, not `Protocol`. Without a caller cancel,
+  `GetGatewayVersionAsync` returns null for such a reply, as for one that is not JSON. The gateway submodule pin moves
+  to v0.1.23 (`cab783d6`), the release contract CI runs.
+- **Sandbox: private app marketplaces and source preparation (#1004, #1005).** `RegisterAppMarketplaceAsync(alias,
+  SandboxAppMarketplaceRegistration)` sends an opaque `connectionId`; the old `(alias, url, gitRef, ct)` overload is
+  unchanged. `PrepareSourcesAsync` captures a selection's exact commits, `ResumeSourcePreparationAsync` resumes a saved
+  operation id with a GET (no new POST), and `SandboxCreateRequest.ExpectedSourceVersion` / `RequireFresh` guard a
+  create. Needs gateway 0.1.23 or later (PR #375). `ToString()` prints as `[REDACTED]` the repository URL and
+  `LastError` of a `SandboxAppMarketplace`, the URL and connection id of a `SandboxAppMarketplaceRegistration`, and the
+  URL of a `SandboxSourceReceiptEntry`; the properties are unchanged. **Error kinds:**
+  `410 source_snapshot_expired` (a create guarded by an archive preparation) is `Conflict`;
+  `429 preparation_capacity` is `Unavailable`; a `failed` status from
+  `PrepareMarketplacePluginSelectionAsync` / `PrepareMarketplaceArchiveSelectionAsync` takes the kind of its
+  `error_code` (for example `preparation_expired` is `Conflict`, `marketplace_access_denied` is `Authorization`);
+  a `403 marketplace_access_denied` carries `ErrorCode`. Other `403`s stay code-less, and so does one whose
+  `error_code` cannot be decoded. An undecodable member name can leave a `403` code-less too: the `error_code`
+  lookup reads members from the last one back, so a name after `error_code` can drop the code (when the lookup
+  has to decode it) and one before it never does. Those two
+  selection calls also follow a restored operation id, and their errors carry
+  `OperationId` once the gateway named one, including a terminal reply they reject. Every capped SDK body read takes at
+  most one byte past its cap from the stream. A control-plane (REST) call whose connection breaks, before the headers
+  or while a success body streams, throws `SandboxException` `TransportTimeout`. A break while the body streams
+  (or a raw `IOException` from the transport) names the route that failed, not the configured gateway address; a
+  failure the transport reports as `HttpRequestException` (the usual one before the headers) still names the
+  gateway address. The transport's
+  `IOException` is retained in the exception chain: it is the inner exception, and source preparation recovery may
+  add another `SandboxException` layer (the one carrying `OperationId`) above it. A source preparation's error keeps
+  its `OperationId`, including an accepted (`202`) first reply that is otherwise malformed (an unknown, missing or
+  undecodable `status`) but names one valid `operationId`. That first reply has no handle when its id is missing,
+  null, empty, undecodable or invalid; it is then `Protocol`, with `OperationId` null and no GET, unless it is
+  `failed` with an `error_code`, which sets its kind. Two `operationId` members that differ leave no handle either,
+  and are `Protocol` before the status or `error_code` is read. Repeated
+  members with the same text read as that id, and a member name that cannot be decoded is never one. An undecodable
+  string (an escaped lone surrogate) in a preparation reply field, in `sourceMode`, or in the source receipt or
+  resolved revisions of a create or GET echo is `Protocol`, and so is an undecodable property name met while one of
+  those fields is looked up (on create, the sandbox is deleted first, even when the caller cancels meanwhile). An
+  escaped lone surrogate in a create reply's `sourceVersion` is `Protocol` too, and that sandbox is deleted.
+  `MaxWait` and the resume `maxWait` must be positive and at most `uint.MaxValue - 1` milliseconds (about 49.7 days),
+  else `ArgumentOutOfRangeException` naming `request` or `maxWait`. A `ready` or `unversioned` reply is not returned when the
+  caller's own token is cancelled by the time its response is disposed, or once `MaxWait` has elapsed (measured on
+  the monotonic timestamp, so a wall-clock step does not count): cancellation propagates, and an elapsed `MaxWait`
+  is `TransportTimeout` with the `OperationId` once the gateway named one (a `200` first reply names none). A
+  rejected create whose cleanup `DELETE` breaks keeps the session id and both causes, and so does one whose cleanup
+  `DELETE` answers an error body with an alias the SDK cannot decode: such an alias is left out of
+  `AvailableMarketplaces`, on any call. An unknown charset in a
+  successful app-marketplace JSON response yields a `SandboxException` of kind `Protocol`, and a disabled encoding
+  such as UTF-7 does too; successful preparation, resume, create and GET responses do the same, including the GET that resolves the
+  workspace mount, and keep the decoder's exception in the inner chain: as the direct inner exception, except on resume
+  and on a poll once an operation id is known, where it is wrapped once more with that id. A create reply in such a charset may name a
+  session id, but the SDK cannot read it, so nothing is deleted. A create reply that names its
+  `session_id` but has another response field the SDK validates and rejects as malformed, even an optional one (for
+  example `"sourceVersion":42`, `"sourceMode":42` or `"volumes":42`), an undecodable top-level member name
+  in the reply, or that parses but fails a content check (a null inventory item, an incomplete image report, an invalid
+  skills policy, webhook, partition or plugin resolution), is `Protocol`, and its sandbox is deleted first. The
+  `session_id` is read on its own, and an undecodable member name is never it. Every `session_id` member must be
+  readable: one malformed member is `Protocol` and deletes nothing, before or after a readable one. The
+  optional `mcp` acknowledgment is deliberately tolerated: an unreadable block yields `Mcp == null` without deleting
+  the session. A reply whose `session_id` is missing or unreadable deletes nothing.
+- **LmStreaming: committed conversation deletes finish after cancellation.** Once the sandbox registry
+  commits a delete, the host finishes it even if the caller stops waiting. This also applies when the
+  registry finds no sandboxes. A conversation with forks is hidden so they can still read inherited messages.
+
+- **LmStreaming: a sandbox release refuses a mode switch it sees land, and a failed workspace destroy no longer forgets
+  a released sandbox.** The release route now checks the conversation's mode again in the same step that stores the
+  move (a compare-and-set on the stored mode id, up to three tries). When a switch into a Mini App debugging or browser
+  debugging mode is stored during a shared-to-dedicated release, the release answers `400
+  dedicated_sandbox_mode_unsupported` and stores nothing; the switch itself answers `200` and stands. Before, the
+  release committed the move and every later send answered `409`. A mode that keeps changing makes the release answer
+  `503 sandbox_release_failed`. A mode switch that waited for such a move now answers that `400` instead of a server
+  error. Two races remain: a switch whose mode is stored only after the move, and a switch into a mode without a
+  sandbox, can still leave a dedicated thread in a mode it cannot build in.
+  `SandboxSessionRegistry.DestroyWorkspaceSessionAsync` keeps a retiring dedicated sandbox tracked until the gateway
+  confirms its DELETE. Before, a refused DELETE dropped it, so the owner's next move committed while it still ran. A
+  404 counts as gone. The destroy stays best-effort: a failed DELETE is logged and does not throw, though a caller's
+  cancellation still does.
+
+- **LmStreaming: dedicated per-conversation sandboxes and a sandbox release route.** A conversation provisioned with
+  `dedicatedSandbox: true` and a working directory gets its own sandbox, jailed to that directory by the gateway
+  (ADR 0044); other conversations on the workspace keep sharing one. `GET /api/conversations/capabilities` reports
+  `dedicatedSandbox`. New route `POST /api/conversations/{threadId}/sandbox/release` retires the conversation's
+  sandbox and, once the retirement is recorded, can move it to a new directory (`200`). Retiring sends the gateway
+  no DELETE: the sandbox stays recorded on the conversation, asleep on the gateway, until the conversation is
+  deleted. The route refuses with `409 sandbox_release_while_running` while the conversation has work in hand or
+  holds work only the host keeps. A failed write of the retirement record or of the move fails the request (`503
+  sandbox_release_failed`). A fork of a dedicated
+  conversation gets its own jailed sandbox. `SandboxSessionRegistry` gains `ReleaseOwnedSessionsAsync` and
+  `WaitForOwnerMoveAsync`; `MultiTurnAgentPool` gains `TryUnloadAgentAsync` and `AgentReleaseOutcome.HoldsWork`.
+  Rolling a host back to a build without this ignores the stored flag and runs those conversations in the shared,
+  writable sandbox, so rollback is not supported. See `samples/LmStreaming.Sample/SandboxWorkspaceGuide.md`.
+
+- **Sandbox: `ListDiscoveredAsync` reads every page.** The gateway pages `/discovered` (gateway issue #285), and the
+  client sent one request, so rows past the first page were missed. Both overloads now follow `next_cursor` as
+  `?after=` until it is null, sending the same `agent_id` on every page and continuing through an empty page that
+  still has a cursor (gateway master's skipped-row cap, gateway #290, can send one; at `0ba1746` an empty page always
+  ends the walk). A repeated cursor or more than 4096 pages is `SandboxErrorKind.Protocol`. It returns every row the
+  gateway could read (the gateway skips rows it cannot read); a row the gateway sends but the client cannot parse
+  fails the whole call with `SandboxErrorKind.Protocol`. Paging needs a gateway with commit `0ba1746` (gateway #285),
+  which is not in `v0.1.22`. An older gateway sends no
+  `next_cursor`, so the call makes one request, as before.
+
+- **Anthropic requests keep a screenshot's tool-result text.** When a tool result's `ContentBlocks` hold images but no
+  text block, `AnthropicRequest` now puts the result's `Result` text first in the `tool_result` array, on all four paths
+  (standalone, aggregate, plural and provider-server composite results). `MultiTurnAgentLoop` re-attaches only a
+  result's images, and the array replaces the string, so before this the model got the image and never the text beside
+  it (for example a browser handle). A blank `Result` adds nothing; blocks with their own text are sent unchanged. The
+  OpenAI mappers already sent both.
+
+- **A run reports completion only once its transcript rows are saved.** `MultiTurnAgentBase` saved each history row
+  without waiting and published `RunCompletedMessage` while those saves could still be in flight. A sub-agent's roster
+  marks the child finished from that message, so a focus view that then replayed the child's transcript could read an
+  empty or partial one. Completion now waits for the row saves already issued (with compaction on, the ordered saver is
+  drained, which stops at a row that keeps failing). A slow store delays completion by the time its writes take.
+
+- **`ToolOutputSpillOptions.TimeProvider`.** The clock `SaveTimeout` is measured on; defaults to `TimeProvider.System`.
+
+- **Auth webhook: managed OAuth and predefined-key allows are cached host-wide.** `AuthWebhookResponse` gains an optional
+  `cache_scope` field, left out of the JSON when null. Managed OAuth and predefined-key allows now send
+  `cache_scope: "host"`, so a gateway from v0.1.20 reuses one allow for every method and path on the same host and port
+  instead of asking the webhook again for each new path. Configured-provider (`cfg-`) allows and MCP allows still omit
+  the field, since their decisions depend on method and path, and keep the gateway's exact-path default. Older gateways
+  ignore the field.
+
+- **Anthropic requests pair each tool result with its own call.** `AnthropicRequest.FromMessages` matches a tool-call
+  aggregate's results to its calls by `ToolCallId`, not by position, and drops (with a warning naming the thread and
+  generation) a `tool_result` that answers no `tool_use` in the turn before it, or answers one a second time. Before, a
+  generation whose last result was stored after a user message sent one call's result under another call's id and then
+  answered that call twice, so Anthropic rejected every later turn with 400 "each tool_use must have a single result".
+  `MessageTransformationMiddleware` also rejoins such a late result to its calls. A tool-call aggregate holding a local
+  tool result (any `ExecutionTarget` other than `ProviderServer`) with no `ToolCallId` now throws `ArgumentException`
+  instead of being paired by position. A call with no `ToolCallId` is left out of the request with a warning, even when
+  a provider-server result with an empty id sits beside it. A provider-server call or result with an empty id is still
+  left out silently, as before.
+
+- **Anthropic: 1-hour prompt cache, `PromptCachingMode.AutoOneHour`, off by default.** It places the same breakpoints as
+  `Auto` with `ttl: "1h"`. A 1-hour write costs 2x base input against 1.25x, so it pays only when a conversation pauses for 5
+  to 60 minutes. LmStreaming.Sample turns it on per model with `LmStreaming:PromptCache:{modelId}:Ttl=1h`; every other model
+  stays on `Auto`. A sub-agent that inherits 1 hour drops to 5 minutes, and a fallback hop follows its own model's setting.
+  Usage carries `ephemeral_1h_input_tokens` from the response's `cache_creation` split. On a 1-hour request with no split,
+  or a split whose 5-minute and 1-hour counts do not add up to the write total, the field is left out: that write is still priced at the 5-minute rate, and the estimate is marked Partial
+  (`cache_write_ttl_unknown`), a lower bound. In a stream, a `message_delta` that carries its own split wins over
+  `message_start`'s. The compaction cache lifetime follows the mode unless `CompactionOptions.CacheTtl` is set, and
+  `ContextObservation` gains `PromptCacheTtlSeconds`. Configuration binding can write the 5-minute default to `CacheTtl` even
+  when the key is absent, so a library host that binds `CompactionOptions` must call `WithCacheTtlUnset()` when the key is
+  missing; LmStreaming.Sample does (`CompactionHostSetup`).
+
+- **OpenAI Responses: replay encrypted reasoning to the same model, behind a switch (#769).** Turn it on with
+  `new OpenAiResponsesAgent(..., replayReasoning: true)`, or in LmStreaming.Sample with
+  `LmStreaming:ReasoningReplay:{providerId}` set to true. It is off by default. With it on, the agent asks for
+  `reasoning.encrypted_content`, saves the blob as a `ReasoningMessage` with the new `EncryptedOrigin`, and sends it back,
+  in order, to the model that made it. Other providers, subscribers and the browser never get it, and reasoning from a
+  retried attempt is not sent. **Rollback:** the blob is saved under its own `$type`, `reasoning_replay`, so an older build
+  skips the row and replay history is lost, not resent. After a rollback, the old build can't compact a thread with
+  replay rows once it outgrows the window: each request then fails with `ContextOverflowException` whose `Reason` is
+  `overflow_after_compaction`. The thread keeps working until then, and rolling forward clears it.
+
+- **Stopping a run now cancels its pending MCP tool calls.** Tools from `McpClientFunctionProvider` pass the run's token to
+  `CallToolAsync`, so a stalled call no longer keeps the run alive past `StopAsync`. `LegacyHandlerAdapter.ToNewHandler` gains
+  overloads for handlers that take a token.
+
+- **Skill search moves to the gateway when the session offers it.** A tiered session whose gateway lists `SearchSkills`
+  uses it in place of LMDT's `SearchSkill`; `SearchPlugin` and overflow advice follow the selected search. Other tiered
+  sessions keep `SearchSkill`; untiered tool lists remain unchanged. `SearchAgent` is unchanged everywhere. The gateway's `SearchAgents` is never offered to
+  a model. `SandboxGatewayOptions.OfferSearchTools` (default false) asks new sandboxes for skill search and not agent
+  search; `LmStreaming.Sample` sets it to true. The request needs gateway 0.1.21 or later, and an older or unreadable
+  version gets a create without the flags. `SandboxSkillsPolicy` gains `searchTool` and `agentsSearchTool`;
+  `SandboxCreateRequest.WithSkills` and `SandboxClient.GetGatewayVersionAsync` are new.
+
+- **Sandbox: explicit marketplace lists and the gateway's available aliases.** `SandboxCreateRequest.ExplicitMarketplaces`
+  sends `Marketplaces` as given, so an empty (or omitted) list sends `"marketplaces": []` and mounts none;
+  without it an empty list still omits the field and the gateway mounts its default set. `SandboxException.AvailableMarketplaces`
+  carries the `available` aliases of an unknown-alias or unknown-item 400, and stays null for the unknown-plugin 400, whose
+  `available` lists plugin refs. The error-body read limit rises from 64 KiB to 4 MiB, so a long alias list still parses.
+
+- **LmMultiTurn: `SubAgentManager.TryResolveToolCallAsync(threadId, toolCallId, result, isError)`.** Answers a call parked on a
+  sub-agent at any depth after a restart. A sub-agent parked on `AskUserQuestion` was running at shutdown, so a rebuilt root
+  never restored it and its question could not be answered. The method uses a live loop when one exists. Otherwise it checks
+  the saved transcript first: only a call still parked there wakes anything. It then registers the sub-agent and each parent
+  between it and the manager from their records, rebuilds their loops from their transcripts, and resolves on the exact thread.
+  An unknown thread or call answers `NotFound`, an answered one `Duplicate` or `Conflict`; none of them registers or restarts
+  a sub-agent. A question settled early (other input arrived while it was parked) is still open: the answer wakes the
+  sub-agent and is redirected into its conversation, as on a live loop. Once that has happened, a repeat answer is
+  `Duplicate` or `Conflict` and wakes nothing. Startup restore rules are unchanged.
+
+- **Sandbox SDK: every create sends `network.default_action: "deny"`.** The gateway applies that action to any request no rule allows, and uses its own default when the field is missing. Before, the SDK never sent it, so a gateway build whose default was allow would open all sandbox egress. A create with no rules now sends `network: {"default_action": "deny"}` instead of no `network` block; the gateway treats both the same today.
+
+- **LmMultiTurn: `SqliteConversationStore` schema v7 (#821).** The first call on a v6 database upgrades it, and every call waits until that finishes. The upgrade adds compact listing columns and the `conversation_usage_state` / `conversation_usage_records` tables. It took about 2 minutes for 13.5k conversations and about 23 minutes on a 10x copy. It commits in 100-row batches and resumes after a restart. Older builds refuse a v7 database, so back it up first.
+  - Usage moves out of SQLite `metadata_json`: the `usage.aggregate` / `usage.records` properties are removed there. Read usage through `ConversationUsageProjection.LoadAsync`, `LoadRecordsAsync` or `LoadSnapshotAsync`, not the metadata properties. File and in-memory stores keep usage in metadata.
+  - A thread whose metadata or usage cannot be parsed stops the upgrade with an error that names it, and nothing in its batch is written. There is no quarantine option; restore the backup, or repair that row by hand, then restart.
+  - A usage save takes its records and its aggregate in one snapshot. Before, a sub-agent's final usage that committed between the two could be left out of SQLite for good.
+
+- **LmAgentInfra: `WebhookOptions.RegisterEventWebhook` (default `true`).** When off, `SandboxSessionRegistry` registers neither the unified `webhook` nor the legacy `discovery` block, and `DiscoveryEnabled` reports `false`. A blank `PublicBaseUrl` now also registers neither, instead of sending a relative URL. LmStreaming.Sample's E2E host turns it off. That host is an in-memory `TestServer`, so the gateway could never reach it. It sent the E2E sandboxes' events to whatever else ran on `127.0.0.1:5000`, which answered 404.
+
+- **Sandbox SDK / LmAgentInfra / LmStreaming.Sample synced to gateway `origin/master` `46be47df`**:
+  - Per-app git marketplaces cite gateway ADR 0045 (the merged number). The `400 invalid_app_id` and the new `422 unsafe_checkout` (the checkout contains a symbolic link) and `422 no_default_branch` refusals classify as `SandboxErrorKind.Protocol` with their `ErrorCode` kept. A sandbox keeps the commit it mounted; one created while the store was on cannot be resumed on a gateway restarted without it.
+  - New `SandboxGatewayOptions.MarketplaceStorePath` (becomes `MARKETPLACE_STORE_PATH`, made absolute against the app's binaries folder) and `LocalSandboxPython` (becomes `LOCAL_SANDBOX_PYTHON`, the interpreter for Windows workspace `.py` mini apps). Both apply to an auto-spawned gateway only.
+  - `SANDBOX_PYTHON`, `SBX_AGENT_ID` and `GIT_SSL_CAINFO` are protected env names (SDK rules and the sample's env editor).
+  - LmStreaming.Sample turns git marketplaces on (`SandboxGateway:MarketplaceStorePath = "marketplace-store"`). The Marketplaces panel says what each gateway refusal code means, and names the setting to change when the store is off. `SandboxWorkspaceGuide.md` documents the feature; the Sandbox README notes that the working directory's Windows AppContainer split is not a security boundary while an operation runs.
+
+- **CopilotAnthropicProxy.Sample: no longer serves `mai-code-*` routers under any vendor.** Copilot now lists
+  `mai-code-2-flash` under vendor `Experimental`, which the `Google`/`Microsoft` vendor veto missed; every request to it
+  answered an upstream 500.
+
+- **Sandbox SDK synced to gateway `origin/master` `8547483f` (after v0.1.16)**:
+  - Breaking rename: `SandboxCreateRequest.Home` → `WorkingDir` (`home:` → `workingDir:`), `SandboxInfo.WorkspaceHome` → `WorkspaceWorkingDir`, and in LmAgentInfra `WorkspaceRef.Home` → `WorkingDir`, `SandboxSession.WorkspaceHome` → `WorkspaceWorkingDir`. The wire field is now `working_dir`, and it makes the rest of the workspace read-only for agents (gateway ADR 0044). A gateway that acknowledges only the legacy `home` (v0.1.16) fails the create.
+  - Added: sandbox properties and partitions (`Properties` on create/info, `GetPropertiesAsync`, `UpdatePropertiesAsync`, partition-aware backup overloads), skill tiers (`SandboxSkillsPolicy`, `GetSkillsAsync`, `UpdateSkillTiersAsync`, `SandboxAgentInfo.IncludedSkills`), and the unified sandbox webhook (`SandboxWebhookSettings`, `SandboxInfo.Webhook`).
+  - `SANDBOX_WORKDIR` is a protected env name. LmStreaming.Sample's workspace "home" is now "working directory"; workspaces saved with the old `home` key keep their value.
+
+- **LmAgentInfra / LmStreaming.Sample: unified sandbox webhook** (gateway ADR 0043):
+  - New `WebhookOptions.UseSandboxWebhook`. When on, `SandboxSessionRegistry` registers `{PublicBaseUrl}/api/sandbox/webhook` for `context_discovery` and `task_completed` instead of the legacy discovery webhook. It never registers both. Default off, so CodeReviewDaemon and v0.1.16 gateways are unchanged.
+  - The sample turns it on. New `SandboxWebhookController` checks the session secret, skips repeated `event_id`s, sends discoveries through the shared `ContextDiscoveryBatchHandler`, and acknowledges other events.
+  - New `SandboxTaskCompletionNotifier` tells the agent that started a background task that it ended: a `background-task` notice with status, duration and output tails. It says the exit code is not real, since the gateway reports 0 for every self-ended task. A sub-agent's task goes to that sub-agent. A primary agent sends no agent id, so `SandboxBackgroundTaskTracker` records which conversation's tool call returned the task id (waiting up to 2 s for it, since the gateway sends the event as soon as the task ends); without a record (a restart), the notice goes to the session's only conversation or is dropped.
+  - With the switch on, the registry reads a new sandbox back once and warns when the gateway did not register the webhook.
+  - For a gateway at or below v0.1.16, set `Auth:Webhook:UseSandboxWebhook=false`: it ignores the unified webhook.
+
+- **Sandbox SDK synced to gateway v0.1.16 (+ per-app marketplaces at gateway `bac5a32`)** — public changes a consumer must know about:
+  - `SandboxClient.CloseBrowserAsync` returns `Task`, not `Task<bool>` (source and binary break). The gateway answers `204` even for an unknown id, so the old `false` never meant "not found"; a `404` now throws `BrowserUnsupported`.
+  - Error kinds reclassified. Control-plane `409` is `Conflict` (was `Protocol`), `503` is `Unavailable`, `410`/`workspace_purged` is `WorkspacePurged`, image refusals are `ImageRejected`. An operation that ends `failed` without an exit code, `internal_failure` or `cancelled` is `OperationFailed` (was `Protocol`); `executable_not_runnable` is `ExecutableNotRunnable`.
+  - `ExecuteStreamingAsync` sends the command's `ExecutionTimeout` as the gateway's `timeout_secs` instead of a fixed 30 s, and throws `ArgumentOutOfRangeException` outside 1–120 s.
+  - `SandboxInfo` and `SandboxCreateRequest` constructors and LmAgentInfra `GatewayAuthHeaders.ForMcp` gain optional parameters (binary-signature change; source-compatible).
+  - LmAgentInfra `SandboxSessionRegistry.DestroyWorkspaceSessionAsync` now awaits a create still in flight and destroys it, instead of skipping it.
+
 - **LmAgentInfra 1.0.x compatibility for the in-place switch**: the richer switch result moved to new entry points, `MultiTurnAgentPool.SwitchModeAsync` and `SwitchProviderAsync` (`Task<AgentSwitchResult>`, which also reports whether the switch was served in place or by a recreate). `RecreateAgentWithModeAsync` and `RecreateAgentWithProviderAsync` keep their published `Task<IMultiTurnAgent>` signatures as thin delegates, and `AgentCreationContext` keeps its published positional constructor and `Deconstruct` — `Existing` is an init-only property rather than a positional parameter. Both binary and source consumers of 1.0.33 bind unchanged.
 
 - **LmMultiTurn provider ownership on reconfigure**: `AgentReconfiguration.OwnsProviderAgent` (default false) lets a host hand the loop the lifetime of the bare provider it supplies. An owned provider is disposed exactly once — when a later successful reconfiguration supersedes it, or at loop teardown — preferring `IAsyncDisposable`; a refused or failed reconfiguration disposes nothing. A provider supplied at construction stays un-owned, as before.
@@ -186,6 +413,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **CodeReviewDaemon.Sample (behaviour) — the eval corpus credited the model a review run was seeded with, not the one that escalation actually ran.** `review_run.model_id` is written once, on `INSERT`; no `UPDATE` in `ReviewStore` touches it. When a review overflows its context window the primary loop escalates to `OverflowEscalationModelId` on a fresh thread, and that column keeps naming the model the run started on — so `DaemonCorpusReader` stamped every candidate harvested from an escalated run with the wrong generator, and `GeneratorFamily`, derived from the same value, inherited it. The failure is silent by construction: at that layer a wrong model id is indistinguishable from a right one, and the correct value was never carried forward for anything downstream to notice. No schema change was needed — the executor already writes `modelOverride ?? run.ModelId` into the `ReviewLifecycleIdentity` on the `review-provisional` checkpoint, which sits in the artifact list the reader already fetched and then ignored. The reader now prefers that id, taking the latest checkpoint: every checkpoint an attempt writes carries that attempt's model and the ladder runs its rungs in order, so the last row recorded belongs to the rung whose output was kept. It **falls back** rather than overrides: no checkpoint, or a checkpoint whose model is null or blank, keeps the run's own id, so adding a checkpoint can never lose attribution that was already correct, and a whitespace-only id is not mistaken for a recorded one. Scoped to the primary arm, whose conversation that checkpoint describes — `VariantReviewer` runs one collect-only turn with no ladder and records its own model on its own `b-variant-review` artifact. What the id records is the model the daemon **selected for** the attempt, and it is now written only where the transport can be told: `S2SReviewAgentLoopFactory.Create` never forwards a per-call model id (provision carries no model field), so a new `IReviewAgentLoopFactory.HonoursRequestedModelId` answers `false` there and the executor stamps the escalation target on the checkpoint only when a factory answers `true`, keeping `review_run.model_id` otherwise. Without that gate an escalated run on the S2S path — which `Program` makes a boot invariant — would have credited the whole candidate to `OverflowEscalationModelId`, naming a model the review host was never asked for. The gate sits on the write side because only the executor knows which transport carried a given attempt; the reader walks history across configurations and could only re-decide that from today's settings. `ResolveEffectiveModelId` is untouched, so the judge artifact's `SelfGraded` axis still compares two factory-resolved ids. Two companion comments were corrected against the same evidence: `ModelFamilies` claimed the daemon's own ids are `vendor/model`, when under a configuration of bare slugs the family rule is inert rather than armed; and `JudgeArtifactPayload.GeneratorModelId` now states that it is a *provisioning* identity from `ResolveEffectiveModelId` and deliberately not the value the corpus reader stamps. (#510)
 
 ---
+
+- **Run end and host logging fixes**:
+  - LmMultiTurn: a run is no longer in progress when `RunCompletedMessage` is published. A subscriber that switches mode or calls `Reconfigure` on completion was refused as busy; the sample's `POST /mode` answered `409 mode_switch_while_streaming`.
+  - LmStreaming.Sample: the entry point disposes only the logger it installed instead of calling `Log.CloseAndFlush()`. A process that runs several hosts in turn (a test `WebApplicationFactory` per class) no longer silences the next host's logs.
+
+- **Deferred tools, plugin MCP servers and validator error text** — public changes a consumer must know about:
+  - LmCore: new `IDeferredToolProvider` and `ToolCallUnwrap` (`AchieveAi.LmDotnetTools.LmCore.Middleware`). `FunctionRegistry.BuildContracts()` leaves out every contract that a registered `IDeferredToolProvider` does not advertise; `Build()` still returns every handler. `MultiTurnAgentLoop` asks `TryUnwrap` about each tool call before handler lookup and approval, so the target, not the wrapper, is approved, run and reported. With no such provider registered, nothing changes.
+  - LmCore: `JsonSchemaValidator.ValidateDetailed` reports one line per error anywhere in the result, `"<instance location>: <message>"` (`/` for the root), instead of each top-level detail's `error` text or `Validation failed at '<location>'`. A valid result has no errors. Code that matches the old text must change.
+  - OpenAIProvider: an object parameter keeps its own `additionalProperties` in the chat-completions tool schema. It was always sent as `false`, so an open object told the model to send `{}`. This applies to every request with an object parameter.
+  - Sandbox SDK: new `SandboxClient.GetMcpServersAsync(sessionId)` lists the MCP servers a session's plugins declare (`GET /api/v1/sandboxes/{id}/mcp-servers`). It needs gateway v0.1.18 or later; an older gateway answers `NotFound`. See the Sandbox README.
 
 ## [1.0.33] - 2026-05-23
 

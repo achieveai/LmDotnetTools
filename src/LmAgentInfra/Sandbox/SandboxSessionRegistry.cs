@@ -37,8 +37,10 @@ public sealed record SubAgentSessionBinding(MutableSubAgentTemplateSource Source
 /// calls.</param>
 /// <param name="WorkspaceRelPath">Workspace path relative to the gateway's workspace base, as
 /// requested at creation time.</param>
-/// <param name="HostPath">Legacy name for the remote container workspace path returned by Gateway.
-/// Never use it as a local host path or probe it through local filesystem APIs.</param>
+/// <param name="HostPath">Despite the name, the workspace path INSIDE the sandbox container as the gateway
+/// reported it (<see cref="SandboxInfo.WorkspaceContainerPath"/>, e.g. <c>/workspace</c>, long-path <c>\\?\</c>
+/// prefix stripped), never a local host path: the path the model uses for absolute-path file tools. Read files
+/// under it through the gateway, not the local file system.</param>
 /// <param name="PluginResolution">How the gateway resolved this session's plugin selection, exactly
 /// as it reported at creation. <see langword="null"/> when the gateway reported no resolution block
 /// at all — a strictly weaker claim than a resolution saying filtering is unsupported, and the two
@@ -48,21 +50,30 @@ public sealed record SubAgentSessionBinding(MutableSubAgentTemplateSource Source
 /// same session (today: a plugin-selection migration) can reproduce its marketplace scope instead of
 /// re-deriving it from whatever the global default happens to be by then. <see langword="null"/> when
 /// the create omitted the field and let the gateway pick its own default.</param>
+/// <param name="Image">The image ref the gateway acknowledged on create (its default when the workspace
+/// named none); <see langword="null"/> from a gateway that predates client images.</param>
+/// <param name="ImageDigest">The resolved image digest, when the gateway could resolve one.</param>
+/// <param name="ImageReport">The gateway's conformance report for the image, including its warnings.</param>
+/// <param name="WorkspaceWorkingDir">The workspace-relative working directory the gateway acknowledged (the
+/// only place agents can write; ADR 0044), or <see langword="null"/> when none is set.</param>
+/// <param name="ReadOnlyEgress">True when this session was created with read-only ADO and GitHub egress (see
+/// <see cref="WorkspaceRef.ReadOnlyEgress"/>): set from the same value that built its network rules.</param>
+/// <param name="OwnerThreadId">The one conversation this sandbox belongs to (see <see cref="WorkspaceRef.OwnerThreadId"/>),
+/// or <see langword="null"/> for the workspace's shared sandbox.</param>
 public sealed record SandboxSession(
     string WorkspaceId,
     string SessionId,
     string WorkspaceRelPath,
     string HostPath,
     SandboxPluginResolution? PluginResolution = null,
-    IReadOnlyList<string>? Marketplaces = null
-)
-{
-    /// <summary>Whether provider egress was denied in this session's creation network policy.</summary>
-    public bool BlockProviderEgress { get; init; }
-
-    /// <summary>Immutable workspace-relative Gateway tool home, separate from the mounted workspace.</summary>
-    public string? HomeRelativePath { get; init; }
-}
+    IReadOnlyList<string>? Marketplaces = null,
+    string? Image = null,
+    string? ImageDigest = null,
+    SandboxImageReport? ImageReport = null,
+    string? WorkspaceWorkingDir = null,
+    bool ReadOnlyEgress = false,
+    string? OwnerThreadId = null
+);
 
 /// <summary>
 /// Identifies the workspace a sandbox session is being requested for: the logical
@@ -90,20 +101,33 @@ public sealed record SandboxSession(
 /// also wants an app layer applied must top the recreated session up itself via
 /// <c>EnsureSessionEnvAsync</c> after acquiring it.
 /// </param>
+/// <param name="Image">Client image ref for the sandbox (gateway allow-list applies), or <see langword="null"/>
+/// for the gateway default. See <see cref="SandboxCreateRequest.Image"/>.</param>
+/// <param name="WorkingDir">Workspace-relative working directory for the sandbox, or <see langword="null"/> for
+/// none. When set, the rest of the workspace is read-only for agents. See <see cref="SandboxCreateRequest.WorkingDir"/>.</param>
+/// <param name="ReadOnlyEgress">True for a sandbox whose ADO and GitHub egress may only read: every allow rule that
+/// reaches an ADO or GitHub host keeps only GET and HEAD, so a GitHub fetch (a POST) is refused too. Part of the
+/// session-cache key, so a read-only thread and a normal thread
+/// on the same workspace and app id never share a sandbox. A conversation property, not workspace
+/// configuration: a ref rebuilt from the workspace catalog does not carry it, so every rebuild path pins it.</param>
+/// <param name="OwnerThreadId">The conversation that owns a dedicated sandbox, or <see langword="null"/> for the
+/// workspace's shared one. Part of the session-cache key, so no other conversation is ever handed this sandbox; it
+/// lives until the conversation's delete
+/// (<see cref="SandboxSessionRegistry.ReleaseOwnedSessionsAsync(string, CancellationToken)"/>) deletes it; a move only
+/// retires it (<see cref="SandboxSessionRegistry.RetireOwnedSessionsAsync(string, CancellationToken)"/>). A conversation property
+/// like <paramref name="ReadOnlyEgress"/>, and pinned on every rebuild path together with its
+/// <paramref name="WorkingDir"/>.</param>
 public sealed record WorkspaceRef(
     string Id,
     string? DirectoryRelPath = null,
     IReadOnlyList<string>? Marketplaces = null,
     IReadOnlyList<SandboxPluginRef>? PluginSelection = null,
-    IReadOnlyDictionary<string, string>? Env = null
-)
-{
-    /// <summary>Host-owned isolation for review sessions whose provider operations use native callbacks.</summary>
-    public bool BlockProviderEgress { get; init; }
-
-    /// <summary>Immutable workspace-relative Gateway tool home, separate from the mounted workspace.</summary>
-    public string? HomeRelativePath { get; init; }
-}
+    IReadOnlyDictionary<string, string>? Env = null,
+    string? Image = null,
+    string? WorkingDir = null,
+    bool ReadOnlyEgress = false,
+    string? OwnerThreadId = null
+);
 
 /// <summary>
 /// A conversation's sandbox-established binding: the exact <see cref="WorkspaceRef"/> and creating
@@ -130,9 +154,10 @@ public sealed record SandboxEstablishedBinding(
 );
 
 /// <summary>
-/// The seam the agent pool uses to publish/clear a conversation's <see cref="SandboxEstablishedBinding"/>
-/// without holding a reference to the whole registry. Implemented by <see cref="SandboxSessionRegistry"/>.
-/// Both operations are lock-free and safe to call while the pool holds its per-thread lock.
+/// The seam the agent pool uses to publish/clear a conversation's <see cref="SandboxEstablishedBinding"/>,
+/// and to ask about its sandbox work, without holding a reference to the whole registry. Implemented by
+/// <see cref="SandboxSessionRegistry"/>. Every operation is lock-free and safe to call while the pool holds
+/// its per-thread lock.
 /// </summary>
 public interface ISandboxBindingSink
 {
@@ -141,6 +166,12 @@ public interface ISandboxBindingSink
 
     /// <summary>Clears any binding for <paramref name="threadId"/>. Idempotent; never destroys a live session.</summary>
     void ClearEstablishedBinding(string threadId);
+
+    /// <summary>
+    /// Whether <paramref name="threadId"/> started a sandbox background task that has not yet reported its
+    /// end. Its completion notice reaches the conversation only while the conversation is loaded (#830).
+    /// </summary>
+    bool HasPendingBackgroundTask(string threadId);
 }
 
 /// <summary>The outcome of resolving a conversation thread to its sandbox workspace session.</summary>
@@ -172,8 +203,8 @@ public sealed record SandboxSessionResolution(
 
 /// <summary>
 /// Owns sandbox sessions for the sample app. Sessions are created lazily and exactly once per
-/// workspace id, then destroyed on application shutdown when the DI container disposes this
-/// singleton.
+/// workspace id. Application shutdown, when the DI container disposes this singleton, forgets them without deleting
+/// them on the gateway (see <see cref="DisposeAsync"/>).
 /// </summary>
 /// <remarks>
 /// <para>
@@ -273,12 +304,14 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
     /// <summary>
     /// Sandbox sessions, partitioned by the (workspace id, caller app id) pair — see the class
     /// remarks — so two different callers requesting the SAME logical workspace never collide on
-    /// one shared session. Keyed by the <c>AppId</c> only, NEVER the secret <c>AppKey</c>. The
-    /// default equality comparer for a <c>(string, string)</c> value tuple already compares each
-    /// element with ordinal string equality, so no explicit comparer is needed.
+    /// one shared session. Keyed by the <c>AppId</c> only, NEVER the secret <c>AppKey</c>. The third
+    /// part, <see cref="WorkspaceRef.ReadOnlyEgress"/>, keeps a read-only-egress sandbox apart from the
+    /// normal one on the same workspace and app id: the two have different network rules. The
+    /// default equality comparer for the value tuple already compares each string element with
+    /// ordinal equality, so no explicit comparer is needed.
     /// </summary>
     private readonly ConcurrentDictionary<
-        (string WorkspaceId, string AppId, string? HomeRelativePath, bool BlockProviderEgress),
+        (string WorkspaceId, string AppId, bool ReadOnlyEgress, string? OwnerThreadId),
         Lazy<Task<SandboxSession>>
     > _sessions = new();
 
@@ -302,9 +335,10 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
 
     /// <summary>
     /// Reverse map from gateway session id to the <see cref="SandboxSession"/> it represents.
-    /// Populated by <see cref="CreateSessionAsync"/> after a session is created so the
-    /// context-discovery webhook (which only knows the session id) can resolve back to the
-    /// session's <c>HostPath</c> for path-containment checks.
+    /// Populated by <see cref="CreateSessionAsync"/> after a session is created so a caller that
+    /// knows only the session id (the context-discovery webhook, the env applier, diagnostics) can
+    /// resolve the session through <see cref="TryGetSessionById"/>, and so
+    /// <see cref="ToWorkspaceRelativePath"/> can strip the session's <c>HostPath</c>.
     /// </summary>
     private readonly ConcurrentDictionary<string, SandboxSession> _sessionsById = new(StringComparer.Ordinal);
 
@@ -328,6 +362,24 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
     /// on <see cref="DisposeAsync"/>.
     /// </summary>
     private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, byte>> _discoverySeen = new(
+        StringComparer.Ordinal
+    );
+
+    /// <summary>
+    /// Per-session ledger of unified-webhook <c>event_id</c>s already accepted (gateway ADR 0043): the
+    /// gateway delivers at least once and retries a notification once, with the same
+    /// <c>Idempotency-Key</c> (<c>session_id/event_id</c>). Same lifetime as <see cref="_discoverySeen"/>.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, byte>> _webhookEventsSeen = new(
+        StringComparer.Ordinal
+    );
+
+    /// <summary>
+    /// Per-session map of a primary agent's background task id to the conversation that started it. The
+    /// primary sends no agent id, so the gateway's <c>task_completed</c> for it carries <c>""</c> and only this
+    /// map says which conversation to tell. Same lifetime as <see cref="_webhookEventsSeen"/>.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, string>> _backgroundTaskOwners = new(
         StringComparer.Ordinal
     );
 
@@ -378,6 +430,16 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
     /// and cleared wherever <see cref="_sessionsById"/> is cleared.
     /// </summary>
     private readonly ConcurrentDictionary<string, SandboxCredential> _sessionCredentials = new(StringComparer.Ordinal);
+
+    private readonly ConcurrentDictionary<string, SandboxMcpSessionContext> _sessionMcpContexts = new(
+        StringComparer.Ordinal
+    );
+
+    internal bool TryGetMcpContext(string sessionId, out SandboxMcpSessionContext? context) =>
+        _sessionMcpContexts.TryGetValue(sessionId, out context);
+
+    internal bool IsCurrentMcpContext(string sessionId, SandboxMcpSessionContext context) =>
+        !_disposed && _sessionMcpContexts.TryGetValue(sessionId, out var current) && ReferenceEquals(current, context);
 
     /// <summary>
     /// When each live session was last confirmed alive by a gateway probe, as UTC ticks. Read by
@@ -452,7 +514,7 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
     /// caller that noticed the eviction.
     /// </remarks>
     private readonly ConcurrentDictionary<
-        (string WorkspaceId, string AppId, string? HomeRelativePath, bool BlockProviderEgress),
+        (string WorkspaceId, string AppId, bool ReadOnlyEgress, string? OwnerThreadId),
         string
     > _replacedSessions = new();
 
@@ -485,6 +547,9 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
     /// <param name="timeProvider">Clock behind the liveness freshness window (<see cref="SessionLivenessFreshness"/>).
     /// Defaults to <see cref="TimeProvider.System"/>; a test injects one so it can expire the window
     /// without sleeping.</param>
+    /// <param name="ownedSandboxes">Where each conversation's dedicated sandboxes are remembered across restarts
+    /// (see <see cref="IOwnedSandboxStore"/>). Null keeps them in memory only: a restarted host then creates a fresh
+    /// one and cannot reach the old one, which is every construction site's behaviour before it.</param>
     public SandboxSessionRegistry(
         SandboxGatewayLifetime gateway,
         SandboxGatewayOptions options,
@@ -495,10 +560,12 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
         PredefinedKeyRegistry? predefinedKeys = null,
         MultiTurnLifecycleServices? lifecycle = null,
         Func<string, CancellationToken, Task<WorkspaceRef?>>? reloadWorkspaceRef = null,
-        TimeProvider? timeProvider = null
+        TimeProvider? timeProvider = null,
+        IOwnedSandboxStore? ownedSandboxes = null
     )
     {
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _ownedSandboxes = ownedSandboxes;
         _gateway = gateway ?? throw new ArgumentNullException(nameof(gateway));
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
@@ -918,6 +985,32 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
         return GetOrCreateSessionAsync(new WorkspaceRef(workspaceId), ct, credential);
     }
 
+    /// <summary>Returns an already-created default-caller session without starting a sandbox.</summary>
+    /// <remarks>Only the normal (not read-only-egress) slot: callers are host-side readers.</remarks>
+    public SandboxSession? TryGetExistingSession(string workspaceId) => TryGetExistingSession(workspaceId, false);
+
+    /// <summary>
+    /// Returns an already-created default-caller session in the given slot without starting a sandbox. A thread
+    /// provisioned with read-only egress (<see cref="WorkspaceRef.ReadOnlyEgress"/>) runs in the read-only slot,
+    /// so a reader answering for one thread passes that thread's flag.
+    /// </summary>
+    public SandboxSession? TryGetExistingSession(string workspaceId, bool readOnlyEgress) =>
+        TryGetExistingSession(workspaceId, readOnlyEgress, ownerThreadId: null);
+
+    /// <summary>
+    /// As <see cref="TryGetExistingSession(string, bool)"/>, for the slot of the conversation that owns a dedicated
+    /// sandbox (<see cref="WorkspaceRef.OwnerThreadId"/>), or the workspace's shared slot when
+    /// <paramref name="ownerThreadId"/> is <see langword="null"/>. Never creates one.
+    /// </summary>
+    public SandboxSession? TryGetExistingSession(string workspaceId, bool readOnlyEgress, string? ownerThreadId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(workspaceId);
+        var key = (workspaceId, _defaultCredential.AppId, readOnlyEgress, ownerThreadId);
+        return _sessions.TryGetValue(key, out var lazy) && lazy.IsValueCreated && lazy.Value.IsCompletedSuccessfully
+            ? lazy.Value.Result
+            : null;
+    }
+
     /// <summary>
     /// Returns the sandbox session for <paramref name="workspaceRef"/>, creating it on first use.
     /// The cache is keyed by (<see cref="WorkspaceRef.Id"/>, the effective caller app id); on first
@@ -934,7 +1027,7 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
     /// whose <c>AppId</c> partitions the session cache. <c>null</c> resolves to the process-wide
     /// default credential (unchanged behavior for interactive/daemon callers, which never pass
     /// one).</param>
-    public async Task<SandboxSession> GetOrCreateSessionAsync(
+    public Task<SandboxSession> GetOrCreateSessionAsync(
         WorkspaceRef workspaceRef,
         CancellationToken ct = default,
         SandboxCredential? credential = null
@@ -944,41 +1037,52 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
         ArgumentNullException.ThrowIfNull(workspaceRef);
 
         var workspaceId = string.IsNullOrWhiteSpace(workspaceRef.Id) ? DefaultWorkspaceId : workspaceRef.Id;
-        var normalizedHome = AchieveAi.LmDotnetTools.Sandbox.Command.WorkspaceRelativePath.Normalize(
-            workspaceRef.HomeRelativePath,
-            nameof(workspaceRef.HomeRelativePath)
-        );
-        var effectiveRef = workspaceRef with
-        {
-            Id = workspaceId,
-            HomeRelativePath = normalizedHome.Length == 0 ? null : normalizedHome,
-        };
+        var effectiveRef = workspaceRef with { Id = workspaceId };
         var effectiveCredential = credential ?? _defaultCredential;
-        var key = (
-            workspaceId,
-            effectiveCredential.AppId,
-            effectiveRef.HomeRelativePath,
-            effectiveRef.BlockProviderEgress
-        );
+        var key = (workspaceId, effectiveCredential.AppId, effectiveRef.ReadOnlyEgress, effectiveRef.OwnerThreadId);
 
+        if (effectiveRef.OwnerThreadId is not { } owner)
+        {
+            return AwaitAndEvictOnFailureAsync(key, GetOrAddSlot(key, effectiveRef, effectiveCredential));
+        }
+
+        // An owner's slot is looked up under the release lock, so an owner release's take-out falls wholly before
+        // this lookup (and then its fence holds this create back) or wholly after it (and then it takes out what this
+        // added). A release that moves the conversation holds the owner's next sandbox back until it is done, and a
+        // ref captured before that move is re-resolved to the directory it committed: either way the sandbox is
+        // created from the committed settings, whichever path asks (a fresh build, a refresh, a liveness recreate).
+        Task? fence;
+        Lazy<Task<SandboxSession>>? lazy = null;
+        lock (_ownerReleaseLock)
+        {
+            if (!_ownerFences.TryGetValue(owner, out fence) || fence.IsCompleted)
+            {
+                fence = null;
+                lazy = GetOrAddSlot(key, ResolveOwnerMove(effectiveRef), effectiveCredential);
+            }
+        }
+
+        return fence is not null
+            ? GetOrCreateAfterOwnerFenceAsync(fence, workspaceRef, ct, credential)
+            : AwaitAndEvictOnFailureAsync(key, lazy!);
+    }
+
+    /// <summary>The slot for <paramref name="key"/>, adding a creation from <paramref name="workspaceRef"/> when empty.</summary>
+    private Lazy<Task<SandboxSession>> GetOrAddSlot(
+        (string WorkspaceId, string AppId, bool ReadOnlyEgress, string? OwnerThreadId) key,
+        WorkspaceRef workspaceRef,
+        SandboxCredential credential
+    ) =>
         // Use CancellationToken.None inside the single-flight Lazy factory: the shared creation task
         // must not be poisoned by the first caller's request-scoped token being cancelled (e.g. that
         // caller disconnecting), which would otherwise fail it for all concurrent waiters.
-        var lazy = _sessions.GetOrAdd(
+        _sessions.GetOrAdd(
             key,
             _ => new Lazy<Task<SandboxSession>>(
-                () => CreateSessionAsync(effectiveRef, CancellationToken.None, effectiveCredential),
+                () => CreateSessionAsync(workspaceRef, CancellationToken.None, credential),
                 LazyThreadSafetyMode.ExecutionAndPublication
             )
         );
-
-        var session = await AwaitAndEvictOnFailureAsync(key, lazy).ConfigureAwait(false);
-        if (session.BlockProviderEgress != effectiveRef.BlockProviderEgress)
-            throw new InvalidOperationException(
-                "Existing sandbox session has a different provider network policy; it cannot be reused for this conversation."
-            );
-        return session;
-    }
 
     /// <summary>
     /// Awaits the cached creation task. On failure the cached <see cref="Lazy{T}"/> is evicted so a
@@ -988,7 +1092,7 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
     /// creation itself.
     /// </summary>
     private async Task<SandboxSession> AwaitAndEvictOnFailureAsync(
-        (string WorkspaceId, string AppId, string? HomeRelativePath, bool BlockProviderEgress) key,
+        (string WorkspaceId, string AppId, bool ReadOnlyEgress, string? OwnerThreadId) key,
         Lazy<Task<SandboxSession>> lazy
     )
     {
@@ -1003,14 +1107,14 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
             _ = (
                 (ICollection<
                     KeyValuePair<
-                        (string WorkspaceId, string AppId, string? HomeRelativePath, bool BlockProviderEgress),
+                        (string WorkspaceId, string AppId, bool ReadOnlyEgress, string? OwnerThreadId),
                         Lazy<Task<SandboxSession>>
                     >
                 >)
                     _sessions
             ).Remove(
                 new KeyValuePair<
-                    (string WorkspaceId, string AppId, string? HomeRelativePath, bool BlockProviderEgress),
+                    (string WorkspaceId, string AppId, bool ReadOnlyEgress, string? OwnerThreadId),
                     Lazy<Task<SandboxSession>>
                 >(key, lazy)
             );
@@ -1136,15 +1240,7 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
         ArgumentNullException.ThrowIfNull(workspaceRef);
 
         var workspaceId = string.IsNullOrWhiteSpace(workspaceRef.Id) ? DefaultWorkspaceId : workspaceRef.Id;
-        var normalizedHome = AchieveAi.LmDotnetTools.Sandbox.Command.WorkspaceRelativePath.Normalize(
-            workspaceRef.HomeRelativePath,
-            nameof(workspaceRef.HomeRelativePath)
-        );
-        var effectiveRef = workspaceRef with
-        {
-            Id = workspaceId,
-            HomeRelativePath = normalizedHome.Length == 0 ? null : normalizedHome,
-        };
+        var effectiveRef = workspaceRef with { Id = workspaceId };
         var effectiveCredential = credential ?? _defaultCredential;
 
         var session = await GetOrCreateSessionAsync(effectiveRef, ct, effectiveCredential).ConfigureAwait(false);
@@ -1216,38 +1312,35 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
         }
 
         await InvalidateSessionAsync(
-                (
-                    workspaceId,
-                    effectiveCredential.AppId,
-                    effectiveRef.HomeRelativePath,
-                    effectiveRef.BlockProviderEgress
-                ),
+                (workspaceId, effectiveCredential.AppId, effectiveRef.ReadOnlyEgress, effectiveRef.OwnerThreadId),
                 session
             )
             .ConfigureAwait(false);
 
         // Pin the id: the recreate must land on the SAME (workspaceId, appId) partition that was just
-        // invalidated, whatever id the store happens to echo back.
+        // invalidated, whatever id the store happens to echo back. Pin the read-only bit too: the reload
+        // hook rebuilds the ref from the workspace catalog, which does not carry it, so an unpinned
+        // recreate of a read-only session would ask for a full-write sandbox.
+        // A dedicated sandbox's owner and working directory are conversation settings the catalog does not carry
+        // either, so they are pinned the same way: unpinned, the recreate would land in the shared sandbox, writable
+        // everywhere.
         var refreshedRef = reloaded is null
             ? effectiveRef
             : reloaded with
             {
                 Id = workspaceId,
-                BlockProviderEgress = effectiveRef.BlockProviderEgress,
-                HomeRelativePath = effectiveRef.HomeRelativePath,
+                ReadOnlyEgress = effectiveRef.ReadOnlyEgress,
+                OwnerThreadId = effectiveRef.OwnerThreadId,
+                WorkingDir = effectiveRef.OwnerThreadId is null ? reloaded.WorkingDir : effectiveRef.WorkingDir,
             };
 
         return await GetOrCreateSessionAsync(refreshedRef, ct, effectiveCredential).ConfigureAwait(false);
     }
 
-    private sealed class SandboxHomeAcknowledgementException()
-        : InvalidOperationException(
-            "Gateway no longer acknowledges the established native workspace home; refusing review tools. Upgrade or reconcile the Gateway session."
-        );
-
     /// <summary>
-    /// Probes the gateway. Only a definitive 404 authorizes recreation. Explicit home mismatch fails
-    /// closed; transient transport errors do not authorize replay or recreation.
+    /// Probes the gateway for <paramref name="sessionId"/>. Returns <c>false</c> only on a definitive
+    /// <c>404</c> (the gateway has forgotten the session); any other status — success OR a transient
+    /// error — is reported as alive so a flaky gateway never triggers needless recreation.
     /// </summary>
     private async Task<bool> IsSessionAliveAsync(string sessionId, CancellationToken ct)
     {
@@ -1263,15 +1356,7 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
         probeCts.CancelAfter(SessionLivenessProbeTimeout);
         try
         {
-            var info = await ClientFor(CredentialFor(sessionId))
-                .GetAsync(sessionId, probeCts.Token)
-                .ConfigureAwait(false);
-            if (
-                _sessionsById.TryGetValue(sessionId, out var established)
-                && established.HomeRelativePath is not null
-                && !string.Equals(established.HomeRelativePath, info.HomeRelativePath, StringComparison.Ordinal)
-            )
-                throw new SandboxHomeAcknowledgementException();
+            _ = await ClientFor(CredentialFor(sessionId)).GetAsync(sessionId, probeCts.Token).ConfigureAwait(false);
             // The gateway just confirmed this session, so the next acquisitions within the freshness
             // window can skip the round-trip. Only this branch stamps: the catch-all below reports
             // "alive" without having heard from the gateway at all.
@@ -1296,18 +1381,6 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             throw; // genuine caller cancellation — propagate
-        }
-        catch (SandboxHomeAcknowledgementException)
-        {
-            throw;
-        }
-        catch (SandboxException ex)
-            when (ex.Kind == SandboxErrorKind.Protocol
-                && _sessionsById.TryGetValue(sessionId, out var established)
-                && established.HomeRelativePath is not null
-            )
-        {
-            throw new SandboxHomeAcknowledgementException();
         }
         catch (Exception ex)
         {
@@ -1359,7 +1432,7 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
     /// here), so no DELETE is issued.
     /// </summary>
     private async Task InvalidateSessionAsync(
-        (string WorkspaceId, string AppId, string? HomeRelativePath, bool BlockProviderEgress) key,
+        (string WorkspaceId, string AppId, bool ReadOnlyEgress, string? OwnerThreadId) key,
         SandboxSession session
     )
     {
@@ -1377,14 +1450,14 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
             _ = (
                 (ICollection<
                     KeyValuePair<
-                        (string WorkspaceId, string AppId, string? HomeRelativePath, bool BlockProviderEgress),
+                        (string WorkspaceId, string AppId, bool ReadOnlyEgress, string? OwnerThreadId),
                         Lazy<Task<SandboxSession>>
                     >
                 >)
                     _sessions
             ).Remove(
                 new KeyValuePair<
-                    (string WorkspaceId, string AppId, string? HomeRelativePath, bool BlockProviderEgress),
+                    (string WorkspaceId, string AppId, bool ReadOnlyEgress, string? OwnerThreadId),
                     Lazy<Task<SandboxSession>>
                 >(key, lazy)
             );
@@ -1409,10 +1482,10 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
     /// stamp, the creating credential
     /// (releasing its per-credential client refcount), and the persisted webhook secret. Both the
     /// liveness-eviction path (<see cref="InvalidateSessionAsync"/>) and the explicit-teardown path
-    /// (<see cref="DestroyWorkspaceSessionAsync"/>) funnel through here so a new per-session collection
+    /// (<see cref="DestroyWorkspaceSessionsCoreAsync"/>) funnel through here so a new per-session collection
     /// can never be wired into one lifecycle path and silently forgotten by the other. Deliberately does
     /// NOT touch the <see cref="_sessions"/> creation slot (its removal differs per caller) and does NOT
-    /// issue the gateway DELETE — only <see cref="DestroyWorkspaceSessionAsync"/> does that, and it calls
+    /// issue the gateway DELETE — only <see cref="DestroyWorkspaceSessionsCoreAsync"/> does that, and it calls
     /// this AFTER the DELETE so the session's creating credential is still resolvable for it.
     /// </summary>
     /// <remarks>
@@ -1424,8 +1497,13 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
     /// <see cref="CreatePluginSelectionCandidateAsync"/> for a plugin-selection candidate, which has no
     /// cache slot and so cannot go through the former. Any future create path that bypasses both MUST
     /// call <see cref="PublishPendingCreationAsync"/> itself.
+    /// <para>
+    /// <paramref name="retire"/> evicts a session that still exists on the gateway (an owner release that retires it):
+    /// its webhook secret stays for a command it still runs, and so does its owner's record of it. Otherwise the
+    /// session is gone, and an owned one is dropped from its owner's records too.
+    /// </para>
     /// </remarks>
-    private async Task EvictSessionStateAsync(SandboxSession session)
+    private async Task EvictSessionStateAsync(SandboxSession session, bool retire = false)
     {
         // Reverse map removal is exact: only drops the entry when it still points at this session, so a
         // concurrent recreation's mapping is never clobbered.
@@ -1435,6 +1513,9 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
         _ = _subAgentBindings.TryRemove(session.SessionId, out _);
         _ = _sessionThreads.TryRemove(session.SessionId, out _);
         _ = _discoverySeen.TryRemove(session.SessionId, out _);
+        _ = _webhookEventsSeen.TryRemove(session.SessionId, out _);
+        _ = _sessionMcpContexts.TryRemove(session.SessionId, out _);
+        _ = _backgroundTaskOwners.TryRemove(session.SessionId, out _);
         // Unreachable rather than wrong once the session is gone - ids are gateway-allocated and never
         // reissued, so nothing can consult this entry again. It is removed because the funnel contract
         // above requires it: a per-session-id map left growing across a long-lived process is a leak.
@@ -1447,6 +1528,12 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
             DecrementSessionRefAndMaybeDispose(credential);
         }
         ForgetSessionEnvState(session.SessionId);
+        if (retire)
+        {
+            return;
+        }
+
+        await ForgetOwnedRecordAsync(session).ConfigureAwait(false);
         // The in-memory eviction above is COMMITTED: the session is now unreachable through every
         // per-session collection. The persisted webhook secret is the last authenticator that could
         // still validate a callback for this dead session, so its removal MUST run to completion under
@@ -1478,10 +1565,13 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
     /// <param name="credential">Caller credential to create the session under; <c>null</c> resolves
     /// to the process-wide default (M1 behavior, still the only path for the daemon and every
     /// contextless caller).</param>
+    /// <param name="pluginCandidate">A plugin-selection candidate, created beside the session it may replace: never an
+    /// adopted one (that would carry the old plugins), and recorded without retiring the one still serving.</param>
     private async Task<SandboxSession> CreateSessionAsync(
         WorkspaceRef workspaceRef,
         CancellationToken ct,
-        SandboxCredential? credential = null
+        SandboxCredential? credential = null,
+        bool pluginCandidate = false
     )
     {
         var workspaceId = workspaceRef.Id;
@@ -1512,24 +1602,18 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
         // session's webhook auth (the secret is persisted to disk below once the session id is
         // known) and so two sessions' secrets can never be cross-validated against each other.
         var sessionSecret = RandomNumberGenerator.GetHexString(64);
-        var (authProviders, network) = BuildAuthProviders(sessionSecret);
-        if (workspaceRef.BlockProviderEgress)
+        var effectiveCredential = credential ?? _defaultCredential;
+        var mcpContext = SandboxMcpConfiguration.Snapshot(_options.Mcp, effectiveCredential.AppId);
+        if (
+            mcpContext is not null
+            && (mcpContext.Policy.Egress == SandboxMcpEgress.Auto || mcpContext.Bindings.Count > 0)
+            && (!_authOptions.Webhook.UseSandboxWebhook || !DiscoveryEnabled)
+        )
         {
-            // Deny before every token-injecting allow rule. This policy is enforced by the gateway
-            // for shell, plugin and descendant traffic alike; cached OAuth headers cannot bypass it.
-            network =
-            [
-                new SandboxNetworkRule(
-                    "workflow-deny-github",
-                    "deny",
-                    hosts: OAuthProviderHosts.For("github"),
-                    priority: 0
-                ),
-                new SandboxNetworkRule("workflow-deny-ado", "deny", hosts: OAuthProviderHosts.For("ado"), priority: 0),
-                .. network ?? [],
-            ];
+            throw new ArgumentException("MCP automatic setup requires an enabled unified sandbox webhook.");
         }
-        var discovery = BuildDiscovery(sessionSecret);
+        var (authProviders, network) = BuildAuthProviders(sessionSecret, mcpContext, workspaceRef.ReadOnlyEgress);
+        var (discovery, webhook) = BuildEventDelivery(sessionSecret, mcpContext is not null);
         // Per-workspace marketplace selection wins; fall back to the global config default when the
         // workspace enables none. Either way `null` means "omit the field, gateway picks its default".
         // Shared with the workspace plugin-selection validator so a selection can never be rejected
@@ -1538,7 +1622,6 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
         // The effective credential for this creation: caller-supplied (M2 per-caller passthrough) or
         // the process-wide default (M1 behavior, still the only path for the daemon and any other
         // contextless caller).
-        var effectiveCredential = credential ?? _defaultCredential;
         // The SDK owns protocol only: it maps this fully-formed request to the wire
         // `app.id` (from the credential-scoped client) / `workspace` / `auth_providers` / `network` /
         // `discovery` / `marketplaces` shape the gateway expects — identical bytes to the hand-rolled
@@ -1554,8 +1637,17 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
             // "load none" that has to reach the wire as an explicit empty array.
             workspaceRef.PluginSelection,
             workspaceRef.Env,
-            home: workspaceRef.HomeRelativePath
-        );
+            pluginMounts:
+            [
+                .. _options.PluginMounts.Select(mount => new SandboxPluginMount(mount.Path, mount.Name, mount.Origin)),
+            ],
+            image: workspaceRef.Image,
+            workingDir: workspaceRef.WorkingDir,
+            webhook: webhook
+        )
+        {
+            Mcp = mcpContext?.Policy,
+        };
 
         if (createRequest.Env.Count > 0)
         {
@@ -1588,6 +1680,22 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
             );
         }
 
+        if (workspaceRef.ReadOnlyEgress)
+        {
+            // Rule ids and methods only: the evidence that this create asked for read-only ADO and GitHub egress.
+            _logger.LogInformation(
+                "Creating read-only-egress sandbox session for workspace {WorkspaceId} (app {AppId}); rules: {Rules}",
+                workspaceId,
+                effectiveCredential.AppId,
+                string.Join(
+                    ", ",
+                    (network ?? []).Select(rule =>
+                        $"{rule.Id}[{(rule.Methods.Count == 0 ? "*" : string.Join("/", rule.Methods))}]"
+                    )
+                )
+            );
+        }
+
         // Reserve the per-credential client's session refcount BEFORE using it for the create, so a
         // concurrent last-session destroy under the SAME credential cannot decrement to zero and dispose
         // the transport while this create is still in flight (two workspaces under one credential — the
@@ -1597,9 +1705,67 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
         var reservationCommitted = false;
         try
         {
+            // A conversation's own sandbox from before a restart is reused while the gateway still has it, so the
+            // restart creates nothing and the old one is not left to sleep untracked.
+            if (
+                !pluginCandidate
+                && await TryAdoptOwnedSessionAsync(
+                        workspaceRef,
+                        workspaceRelPath,
+                        effectiveCredential,
+                        client,
+                        mcpContext,
+                        ct
+                    )
+                    .ConfigureAwait(false)
+                    is { } adopted
+            )
+            {
+                reservationCommitted = true;
+                return adopted;
+            }
+
             SandboxInfo info;
             try
             {
+                if (_options.OfferSearchTools)
+                {
+                    Version? gatewayVersion = null;
+                    try
+                    {
+                        gatewayVersion = await client.GetGatewayVersionAsync(ct).ConfigureAwait(false);
+                    }
+                    catch (SandboxException ex) when (!ct.IsCancellationRequested)
+                    {
+                        // The version only decides whether to ask for the search tools, and a GET that timed out does
+                        // not prove the POST would. A gateway that is really down fails the create below, which reports
+                        // it with the right error, so a stalled gateway can cost two budgets here: the probe's, then
+                        // the create's own fresh one.
+                        _logger.LogWarning(
+                            ex,
+                            "Sandbox gateway version probe failed for workspace {WorkspaceId}",
+                            workspaceId
+                        );
+                    }
+
+                    if (SandboxClient.SupportsSearchTools(gatewayVersion))
+                    {
+                        createRequest = createRequest.WithSkills(
+                            new SandboxSkillsPolicy(searchTool: true, agentsSearchTool: false)
+                        );
+                    }
+                    else
+                    {
+                        _logger.LogWarning(
+                            "Sandbox gateway version {GatewayVersion} is older than {MinimumVersion} or unknown: "
+                                + "the create for workspace {WorkspaceId} omits the search-tool request flags",
+                            gatewayVersion,
+                            SandboxClient.SearchToolsMinimumVersion,
+                            workspaceId
+                        );
+                    }
+                }
+
                 info = await client.CreateAsync(createRequest, ct).ConfigureAwait(false);
             }
             catch (SandboxException ex) when (ex.Kind == SandboxErrorKind.TransportTimeout)
@@ -1621,37 +1787,6 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
                     $"Could not reach the sandbox gateway at {_gateway.GatewayBaseUrl} to create a session "
                         + $"for workspace '{workspaceId}'.",
                     ex
-                );
-            }
-            catch (AchieveAi.LmDotnetTools.Sandbox.SandboxHomeAcknowledgementException ex)
-            {
-                try
-                {
-                    // This ID was just allocated by this create, not obtained from a GET or cache.
-                    // Use its creator directly: session credential tracking has not been published yet.
-                    await client.DeleteAsync(ex.CreatedSessionId, CancellationToken.None).ConfigureAwait(false);
-                }
-                catch (Exception cleanupFailure)
-                {
-                    _logger.LogError(
-                        "Failed to delete newly created sandbox {SessionId} after native home acknowledgement failed for app {AppId}: {FailureType}.",
-                        ex.CreatedSessionId,
-                        effectiveCredential.AppId,
-                        cleanupFailure.GetType().Name
-                    );
-                    throw new AchieveAi.LmDotnetTools.Sandbox.SandboxHomeAcknowledgementException(
-                        ex.CreatedSessionId,
-                        ex.RequestedHome,
-                        ex.AcknowledgedHome,
-                        false,
-                        cleanupFailure
-                    );
-                }
-                throw new AchieveAi.LmDotnetTools.Sandbox.SandboxHomeAcknowledgementException(
-                    ex.CreatedSessionId,
-                    ex.RequestedHome,
-                    ex.AcknowledgedHome,
-                    true
                 );
             }
             catch (SandboxException ex) when (ex.Kind == SandboxErrorKind.Authorization)
@@ -1683,8 +1818,11 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
                 // A success status with an unusable body (missing session id or malformed JSON), which the
                 // SDK classifies as Protocol. Mirrors the pre-SDK "success but no session id"
                 // InvalidOperationException.
+                // The SDK message is carried because it is the only place that says WHICH part was unusable
+                // (no session id, or a home the gateway did not acknowledge — a sandbox it already deleted).
                 throw new InvalidOperationException(
-                    $"Sandbox gateway returned a success status but no session id for workspace '{workspaceId}'.",
+                    $"Sandbox gateway returned a success status but an unusable response for workspace "
+                        + $"'{workspaceId}': {ex.Message}",
                     ex
                 );
             }
@@ -1694,15 +1832,20 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
                 // surfaces the gateway body, so the previous body-in-log/message diagnostic is dropped in
                 // favour of the status code; the observable outcome (SandboxSessionUnavailableException
                 // carrying the gateway status) is unchanged.
+                // The gateway's machine-readable error_code (e.g. image_not_allowed) names the reason without
+                // echoing the free-text body, so it is safe to log and to surface.
                 _logger.LogError(
-                    "Sandbox create failed for workspace {WorkspaceId}: {StatusCode}",
+                    "Sandbox create failed for workspace {WorkspaceId}: {StatusCode} {ErrorCode}",
                     workspaceId,
-                    ex.StatusCode
+                    ex.StatusCode,
+                    ex.ErrorCode
                 );
                 throw new SandboxSessionUnavailableException(
                     workspaceId,
                     ex.StatusCode,
-                    $"Sandbox gateway returned {ex.StatusCode} creating a session for " + $"workspace '{workspaceId}'."
+                    $"Sandbox gateway returned {ex.StatusCode}"
+                        + (ex.ErrorCode is { } errorCode ? $" ({errorCode})" : string.Empty)
+                        + $" creating a session for workspace '{workspaceId}'."
                 );
             }
 
@@ -1718,12 +1861,16 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
                 info.PluginResolution,
                 // The EFFECTIVE list resolved above, so a replacement session can be created with the
                 // same marketplace scope without re-reading the global default.
-                marketplaces
-            )
-            {
-                BlockProviderEgress = workspaceRef.BlockProviderEgress,
-                HomeRelativePath = info.HomeRelativePath,
-            };
+                marketplaces,
+                info.Image,
+                info.ImageDigest,
+                info.ImageReport,
+                info.WorkspaceWorkingDir,
+                // The same value that built this create's network rules above, so the factory's
+                // session/thread check compares against what the gateway was actually sent.
+                workspaceRef.ReadOnlyEgress,
+                workspaceRef.OwnerThreadId
+            );
 
             // The gateway session now exists remotely. Publish its maps and persist its secret as one
             // unit: if ANY step fails (e.g. SaveAsync throws or is cancelled), the remote session and
@@ -1741,6 +1888,10 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
                 // destroy, discovery) resolve the SAME credential via CredentialFor, not the process
                 // default (relevant once M2 lets callers create under a per-caller credential).
                 _sessionCredentials[session.SessionId] = effectiveCredential;
+                if (mcpContext is not null)
+                {
+                    _sessionMcpContexts[session.SessionId] = mcpContext;
+                }
                 // Seed the env-state cache with exactly what was just sent on create, so the first
                 // EnsureSessionEnvAsync call for this session diffs against reality instead of issuing a
                 // redundant GET.
@@ -1760,6 +1911,16 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
                 // its secret hitting disk. On failure the catch below tears the half-built session down
                 // rather than leaving a session whose webhooks can never authenticate.
                 await _sessionSecretStore.SaveAsync(session.SessionId, sessionSecret, ct).ConfigureAwait(false);
+                // Recorded before returning for the same reason: a sandbox its owner does not record would outlive a
+                // restart unreachable, and its conversation's delete would never reach it.
+                await RecordOwnedSessionAsync(
+                        session,
+                        effectiveCredential,
+                        workspaceRef.WorkingDir,
+                        retireSameSlot: !pluginCandidate,
+                        ct
+                    )
+                    .ConfigureAwait(false);
             }
             catch
             {
@@ -1767,7 +1928,7 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
                 // credential via _sessionCredentials, so the DELETE must carry the owner's app id while
                 // that entry is still present (a default/foreign id is rejected 404, leaking the remote
                 // session). Uses CancellationToken.None so a cancelled create still attempts teardown.
-                await DestroySessionAsync(session, CancellationToken.None).ConfigureAwait(false);
+                _ = await DestroySessionAsync(session, CancellationToken.None).ConfigureAwait(false);
                 // Remove ONLY the entries this attempt added, and only while they still point at THIS
                 // session, so a concurrent recreation is never clobbered (mirrors InvalidateSessionAsync).
                 _ = ((ICollection<KeyValuePair<string, SandboxSession>>)_sessionsById).Remove(
@@ -1777,6 +1938,24 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
                     new KeyValuePair<string, SandboxCredential>(session.SessionId, effectiveCredential)
                 );
                 ForgetSessionEnvState(session.SessionId);
+                _ = _sessionMcpContexts.TryRemove(session.SessionId, out _);
+                // The secret may already be on disk (a failed owner record comes after it). No-op when it is not. A
+                // failure here is logged, so the create's own failure is what propagates.
+                try
+                {
+                    await _sessionSecretStore
+                        .RemoveAsync(session.SessionId, CancellationToken.None)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception removeFailure)
+                {
+                    _logger.LogWarning(
+                        removeFailure,
+                        "Failed to remove webhook secret for rolled-back session {SessionId}",
+                        session.SessionId
+                    );
+                }
+
                 throw;
             }
             // The reservation acquired above IS this session's refcount — commit it (no extra increment),
@@ -1790,12 +1969,7 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
             if (_lifecycle.PublishesEvents)
             {
                 _ = _replacedSessions.TryRemove(
-                    (
-                        workspaceId,
-                        effectiveCredential.AppId,
-                        workspaceRef.HomeRelativePath,
-                        workspaceRef.BlockProviderEgress
-                    ),
+                    (workspaceId, effectiveCredential.AppId, workspaceRef.ReadOnlyEgress, workspaceRef.OwnerThreadId),
                     out var replacedSessionId
                 );
                 _unreportedCreations[session.SessionId] = new SandboxCreatedPayload
@@ -1807,6 +1981,11 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
                     Status = info.Status,
                     Inventory = ToInventorySummary(info.Inventory),
                 };
+            }
+
+            if (webhook is not null && info.Webhook is null)
+            {
+                await WarnIfWebhookNotRegisteredAsync(client, session.SessionId, workspaceId, ct).ConfigureAwait(false);
             }
 
             _logger.LogInformation(
@@ -1836,18 +2015,143 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
     /// review daemon's per-run cleanup) still get complete teardown this way, rather than leaking
     /// every non-default-credential session forever. Evicts each entry's creation slot + reverse
     /// maps, then issues the gateway DELETE. Idempotent — a no-op when nothing is cached for the id.
-    /// Best-effort: gateway failures are logged inside <see cref="DestroySessionAsync"/> and
-    /// swallowed so run teardown never throws. Cancellation is observed only BEFORE each entry is
+    /// Released dedicated sandboxes still retiring on the workspace (an owner release the gateway
+    /// refused) are deleted too, but each is evicted only once the gateway confirms it gone (a 404
+    /// counts): one whose DELETE is refused or fails stays tracked, so the owner's next release, a
+    /// workspace release retries it. Best-effort: gateway failures are logged and
+    /// swallowed so run teardown never throws on a failed DELETE; a caller's cancellation still
+    /// propagates. Cancellation is observed only BEFORE each entry is
     /// removed from the cache (the point of no return); once an entry is committed to teardown its
     /// remote DELETE + secret removal run under <see cref="CancellationToken.None"/> so a cancellation
-    /// can never orphan the remote session or its persisted secret.
+    /// can never orphan the remote session or its persisted secret. A creation still in flight is awaited
+    /// and then destroyed, never skipped: skipped, it would finish into a removed slot and live on untracked.
     /// </summary>
-    public async Task DestroyWorkspaceSessionAsync(string workspaceId, CancellationToken ct = default)
+    public Task DestroyWorkspaceSessionAsync(string workspaceId, CancellationToken ct = default) =>
+        DestroyWorkspaceSessionsCoreAsync(workspaceId, appId: null, ct);
+
+    /// <summary>
+    /// As <see cref="DestroyWorkspaceSessionAsync(string, CancellationToken)"/>, but only for the sessions created
+    /// under <paramref name="appId"/>: other apps' sandboxes on the same workspace are left running.
+    /// </summary>
+    public Task DestroyWorkspaceSessionAsync(string workspaceId, string appId, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(appId);
+        return DestroyWorkspaceSessionsCoreAsync(workspaceId, appId, ct);
+    }
+
+    /// <summary>
+    /// Stops this app's sandboxes on <paramref name="workspaceId"/> and confirms each one is gone, for a caller
+    /// that needs the workspace free (a backup restore). Unlike
+    /// <see cref="DestroyWorkspaceSessionAsync(string, string, CancellationToken)"/> it is not best-effort: a
+    /// session is forgotten only after its DELETE succeeds (a <c>404</c> counts as gone). A session whose DELETE
+    /// fails stays cached, so a retry deletes it, and the call then throws.
+    /// </summary>
+    /// <exception cref="SandboxException">At least one sandbox could not be stopped; it is still tracked.</exception>
+    public async Task ReleaseWorkspaceSessionsAsync(string workspaceId, string appId, CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentException.ThrowIfNullOrWhiteSpace(workspaceId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(appId);
+
+        bool Matches((string WorkspaceId, string AppId, bool ReadOnlyEgress, string? OwnerThreadId) key) =>
+            key.WorkspaceId == workspaceId && string.Equals(key.AppId, appId, StringComparison.Ordinal);
+
+        var entries = _sessions.Where(entry => Matches(entry.Key)).ToList();
+        var failures = 0;
+        SandboxException? lastFailure = null;
+
+        // A released dedicated sandbox whose DELETE is not confirmed yet still mounts the workspace.
+        foreach (var (retiring, key) in _retiringSessions.Where(entry => Matches(entry.Value)).ToList())
+        {
+            ct.ThrowIfCancellationRequested();
+            if (await TryDeleteRetiringAsync(retiring, key).ConfigureAwait(false) is { } refused)
+            {
+                failures++;
+                lastFailure = refused;
+            }
+        }
+
+        foreach (var entry in entries)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!entry.Value.IsValueCreated)
+            {
+                // A create that has not started yet: there is no sandbox to stop.
+                continue;
+            }
+
+            SandboxSession session;
+            try
+            {
+                session = await entry.Value.Value.ConfigureAwait(false);
+            }
+            catch
+            {
+                // A create that failed or was cancelled left no sandbox.
+                continue;
+            }
+
+            try
+            {
+                await ClientFor(CredentialFor(session.SessionId))
+                    .DeleteAsync(session.SessionId, ct)
+                    .ConfigureAwait(false);
+            }
+            catch (SandboxException ex) when (ex.StatusCode == 404)
+            {
+                // Already gone (deleted elsewhere, expired, or purged).
+            }
+            catch (SandboxException ex)
+            {
+                _logger.LogWarning(
+                    "Sandbox release returned {StatusCode} for session {SessionId}; it stays tracked for a retry",
+                    ex.StatusCode,
+                    session.SessionId
+                );
+                failures++;
+                lastFailure = ex;
+                continue;
+            }
+
+            _logger.LogInformation("Released sandbox session {SessionId}", session.SessionId);
+            // Confirmed gone. Exact removal, so a slot republished meanwhile is kept.
+            if (_sessions.TryRemove(entry))
+            {
+                _ = _replacedSessions.TryRemove(entry.Key, out _);
+            }
+            await EvictSessionStateAsync(session).ConfigureAwait(false);
+        }
+
+        if (lastFailure is not null)
+        {
+            throw ReleaseFailure(failures, $"on workspace '{workspaceId}'", lastFailure);
+        }
+    }
+
+    private static SandboxException ReleaseFailure(int failures, string scope, SandboxException lastFailure) =>
+        new(
+            lastFailure.Kind,
+            $"{failures} sandbox(es) {scope} could not be stopped: {lastFailure.Message}",
+            lastFailure.StatusCode,
+            lastFailure
+        )
+        {
+            ErrorCode = lastFailure.ErrorCode,
+            Retryable = lastFailure.Retryable,
+            RetryAfter = lastFailure.RetryAfter,
+        };
+
+    private async Task DestroyWorkspaceSessionsCoreAsync(string workspaceId, string? appId, CancellationToken ct)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(workspaceId);
 
-        var matchingKeys = _sessions.Keys.Where(key => key.WorkspaceId == workspaceId).ToList();
+        var matchingKeys = _sessions
+            .Keys.Where(key =>
+                key.WorkspaceId == workspaceId
+                && (appId is null || string.Equals(key.AppId, appId, StringComparison.Ordinal))
+            )
+            .ToList();
 
         foreach (var key in matchingKeys)
         {
@@ -1864,12 +2168,23 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
             // rather than as the successor of one the caller asked to be destroyed.
             _ = _replacedSessions.TryRemove(key, out _);
 
-            if (!_sessions.TryRemove(key, out var lazy) || !lazy.IsValueCreated || !lazy.Value.IsCompletedSuccessfully)
+            if (!_sessions.TryRemove(key, out var lazy) || !lazy.IsValueCreated)
             {
                 continue;
             }
 
-            var session = lazy.Value.Result;
+            SandboxSession session;
+            try
+            {
+                // Usually already complete. When a create is still in flight, wait for it: skipped, the create
+                // would finish into the removed slot and leave a gateway sandbox nothing here tracks.
+                session = await lazy.Value.ConfigureAwait(false);
+            }
+            catch
+            {
+                // A create that failed or was cancelled left no session to tear down.
+                continue;
+            }
 
             // The cache entry is now removed — teardown is COMMITTED. Run the gateway DELETE and the
             // per-session state eviction under CancellationToken.None so a cancellation cannot orphan the
@@ -1881,65 +2196,76 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
             // creating credential via CredentialFor(sessionId), so the DELETE must carry the owner's
             // X-Sbx-App-Id (a foreign/default id would be rejected 404, leaking the gateway session) —
             // and CredentialFor reads _sessionCredentials, which EvictSessionStateAsync clears.
-            await DestroySessionAsync(session, CancellationToken.None).ConfigureAwait(false);
+            _ = await DestroySessionAsync(session, CancellationToken.None).ConfigureAwait(false);
             // Clear every per-session collection (reverse map, sub-agent bindings, thread routing,
             // discovery ledger, credential + client refcount, persisted secret) via the shared helper —
             // the same one InvalidateSessionAsync uses, so the two teardown paths can never diverge.
             await EvictSessionStateAsync(session).ConfigureAwait(false);
         }
+
+        // Released dedicated sandboxes whose DELETE was refused still run on this workspace. Each stays tracked until
+        // the gateway confirms it gone: forgotten after a refused DELETE, it would let the owner's next move commit
+        // while it still runs. The owner's next release and a workspace release retry it.
+        foreach (var (retiring, key) in _retiringSessions.ToList())
+        {
+            if (
+                key.WorkspaceId != workspaceId
+                || (appId is not null && !string.Equals(key.AppId, appId, StringComparison.Ordinal))
+            )
+            {
+                continue;
+            }
+
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                // A refusal is logged there and left tracked; this teardown stays best-effort.
+                _ = await TryDeleteRetiringAsync(retiring, key).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "Deleting retiring sandbox of owner {OwnerThreadId} on workspace {WorkspaceId} failed; it stays "
+                        + "tracked for a retry",
+                    key.OwnerThreadId,
+                    workspaceId
+                );
+            }
+        }
     }
 
     /// <summary>
-    /// Best-effort destroys every successfully-created session on shutdown. Errors are logged and
-    /// swallowed so disposal never throws.
+    /// Forgets every session on shutdown WITHOUT deleting any on the gateway: a sandbox stays paired with its
+    /// conversation and retires there (the gateway stops an idle container by itself). A gateway DELETE also wipes the
+    /// workspace's command output for every other sandbox on it (SBX#372). Their webhook secrets stay on disk too.
+    /// Errors are logged and swallowed so disposal never throws.
     /// </summary>
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
         if (_disposed)
         {
-            return;
+            return ValueTask.CompletedTask;
         }
 
         _disposed = true;
 
         try
         {
-            foreach (var entry in _sessions.Values)
-            {
-                // Only destroy sessions that were actually created and completed successfully.
-                if (!entry.IsValueCreated || !entry.Value.IsCompletedSuccessfully)
-                {
-                    continue;
-                }
-
-                await DestroySessionAsync(entry.Value.Result, CancellationToken.None).ConfigureAwait(false);
-                // Best-effort secret cleanup: a single filesystem failure here must not abort disposal of
-                // the remaining sessions, per-credential clients, and the shared transport below. Isolate it
-                // (DestroySessionAsync already swallows its own errors) so disposal always reaches the
-                // guaranteed final resource cleanup in the finally.
-                try
-                {
-                    await _sessionSecretStore
-                        .RemoveAsync(entry.Value.Result.SessionId, CancellationToken.None)
-                        .ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(
-                        ex,
-                        "Failed to remove webhook secret for session {SessionId} during disposal; continuing teardown.",
-                        entry.Value.Result.SessionId
-                    );
-                }
-            }
-
+            // No webhook secret is removed either: the sandbox outlives this host, and so may a command it runs. A
+            // restarted host reloads the secret from disk to authenticate that command's calls. Deleting the
+            // session (its conversation's delete, a workspace release) removes it.
             _sessions.Clear();
+            _retiringSessions.Clear();
             _subAgentBindings.Clear();
             _sessionsById.Clear();
             _sessionVerifiedAtUtcTicks.Clear();
             _sessionThreads.Clear();
             _discoverySeen.Clear();
+            _webhookEventsSeen.Clear();
+            _backgroundTaskOwners.Clear();
             _sessionCredentials.Clear();
+            _sessionMcpContexts.Clear();
             _sessionEnv.Clear();
             _unreportedCreations.Clear();
             _replacedSessions.Clear();
@@ -1997,6 +2323,8 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
                 _httpClient.Dispose();
             }
         }
+
+        return ValueTask.CompletedTask;
     }
 
     /// <summary>
@@ -2172,6 +2500,45 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
         ArgumentNullException.ThrowIfNull(command);
         return ClientFor(CredentialFor(sessionId)).ExecuteAsync(sessionId, command, ct);
+    }
+
+    /// <summary>Reads byte-exact native output through the session's stored gateway credential.</summary>
+    public Task<SandboxCommandBytesResult> ExecuteWorkspaceCommandBytesAsync(
+        string sessionId,
+        SandboxCommand command,
+        CancellationToken ct = default
+    )
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
+        ArgumentNullException.ThrowIfNull(command);
+        return ClientFor(CredentialFor(sessionId)).ExecuteBytesAsync(sessionId, command, ct);
+    }
+
+    /// <summary>Streams a native command through the session's stored gateway credential.</summary>
+    public Task<SandboxStreamResult> ExecuteWorkspaceCommandStreamingAsync(
+        string sessionId,
+        SandboxCommand command,
+        Func<SandboxOutputChunk, CancellationToken, ValueTask> onOutput,
+        ReadOnlyMemory<byte> stdin = default,
+        IReadOnlyDictionary<string, string>? environment = null,
+        long maxOutputBytes = 8L * 1024 * 1024,
+        CancellationToken ct = default
+    )
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
+        ArgumentNullException.ThrowIfNull(command);
+        ArgumentNullException.ThrowIfNull(onOutput);
+        return ClientFor(CredentialFor(sessionId))
+            .ExecuteStreamingAsync(sessionId, command, onOutput, stdin, environment, maxOutputBytes, ct);
+    }
+
+    public Task<bool> SupportsStreamingAsync(string sessionId, CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
+        return ClientFor(CredentialFor(sessionId)).SupportsStreamingAsync(sessionId, ct);
     }
 
     /// <summary>
@@ -2606,21 +2973,120 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
     private static string DiscoverySeenKey(string target, string kind, string path) => $"{target}\0{kind}\0{path}";
 
     /// <summary>
+    /// Atomically marks unified-webhook event <paramref name="eventId"/> as accepted for
+    /// <paramref name="sessionId"/>. True on the first call; false for a redelivery of the same event,
+    /// which the caller acknowledges without processing again.
+    /// </summary>
+    public bool TryMarkWebhookEventSeen(string sessionId, string eventId)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (string.IsNullOrWhiteSpace(sessionId) || string.IsNullOrWhiteSpace(eventId))
+        {
+            return false;
+        }
+
+        var set = _webhookEventsSeen.GetOrAdd(
+            sessionId,
+            _ => new ConcurrentDictionary<string, byte>(StringComparer.Ordinal)
+        );
+        return set.TryAdd(eventId, 0);
+    }
+
+    /// <summary>
+    /// Undoes one <see cref="TryMarkWebhookEventSeen"/> mark, so the gateway's retry of an event whose
+    /// processing failed is handled instead of being dropped as a duplicate. No-op when unknown.
+    /// </summary>
+    public void UnmarkWebhookEventSeen(string sessionId, string eventId)
+    {
+        if (!_disposed && _webhookEventsSeen.TryGetValue(sessionId, out var set))
+        {
+            _ = set.TryRemove(eventId, out _);
+        }
+    }
+
+    /// <summary>
+    /// Records that conversation <paramref name="threadId"/>'s primary agent started background task
+    /// <paramref name="taskId"/> on <paramref name="sessionId"/> (task ids are unique within a sandbox session).
+    /// </summary>
+    public void RecordBackgroundTaskOwner(string sessionId, string taskId, string threadId)
+    {
+        // Called from a tool result; a registry torn down mid-call has nothing left to notify, and without the
+        // sandbox webhook no task_completed arrives to read the record.
+        if (_disposed || !_authOptions.Webhook.UseSandboxWebhook)
+        {
+            return;
+        }
+
+        ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(taskId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(threadId);
+
+        // First record wins: a task's owner is the conversation that started it, and no later result may move it.
+        _ = _backgroundTaskOwners
+            .GetOrAdd(sessionId, _ => new ConcurrentDictionary<string, string>(StringComparer.Ordinal))
+            .TryAdd(taskId, threadId);
+    }
+
+    /// <inheritdoc />
+    public bool HasPendingBackgroundTask(string threadId) =>
+        !_disposed
+        && _backgroundTaskOwners.Values.Any(owners => owners.Values.Contains(threadId, StringComparer.Ordinal));
+
+    /// <summary>
+    /// Removes and returns the conversation recorded by <see cref="RecordBackgroundTaskOwner"/> for a task
+    /// that has ended. False when none was recorded (started before a restart, or by a sub-agent).
+    /// </summary>
+    public bool TryTakeBackgroundTaskOwner(string sessionId, string taskId, out string threadId)
+    {
+        threadId = string.Empty;
+        if (_disposed || !_backgroundTaskOwners.TryGetValue(sessionId, out var owners))
+        {
+            return false;
+        }
+
+        if (!owners.TryRemove(taskId, out var owner))
+        {
+            return false;
+        }
+
+        threadId = owner;
+        return true;
+    }
+
+    /// <summary>
     /// The exact URL the gateway is told to deliver context-discovery webhooks to (the auth-callback
     /// base plus the discovery route). Surfaced by the diagnostics endpoint so an operator can spot
     /// an unreachable/loopback callback host — the silent-failure mode where discoveries are fired
     /// by the gateway but never arrive at the app.
     /// </summary>
-    public string DiscoveryWebhookUrl => $"{_authOptions.Webhook.CallbackBaseUrl}/api/discovery/context_discovery";
+    public string DiscoveryWebhookUrl =>
+        _authOptions.Webhook.UseSandboxWebhook
+            ? SandboxWebhookUrl
+            : $"{_authOptions.Webhook.CallbackBaseUrl}/api/discovery/context_discovery";
 
     /// <summary>
-    /// True when a callback base URL is configured. The default (a loopback host) is non-empty, so
-    /// this is normally true; it only reports false if an operator explicitly blanks the webhook
-    /// PublicBaseUrl. The more actionable "why is nothing arriving?" signal is the host visible in
+    /// The unified sandbox webhook URL (gateway ADR 0043) registered when
+    /// <see cref="WebhookOptions.UseSandboxWebhook"/> is on: every subscribed event for the session is
+    /// POSTed here.
+    /// </summary>
+    public string SandboxWebhookUrl => $"{_authOptions.Webhook.CallbackBaseUrl}/api/sandbox/webhook";
+
+    /// <summary>The events the unified sandbox webhook subscribes to.</summary>
+    internal static readonly IReadOnlyList<string> SandboxWebhookSubscriptions =
+    [
+        SandboxWebhookEvents.ContextDiscovery,
+        SandboxWebhookEvents.TaskCompleted,
+    ];
+
+    /// <summary>
+    /// True when new sandboxes register an event webhook: <see cref="WebhookOptions.RegisterEventWebhook"/>
+    /// is on and a callback base URL is configured. The defaults (on, a loopback host) make this
+    /// normally true. The more actionable "why is nothing arriving?" signal is the host visible in
     /// <see cref="DiscoveryWebhookUrl"/> — a loopback callback the gateway (in a container) often
     /// cannot reach.
     /// </summary>
-    public bool DiscoveryEnabled => !string.IsNullOrWhiteSpace(_authOptions.Webhook.CallbackBaseUrl);
+    public bool DiscoveryEnabled =>
+        _authOptions.Webhook.RegisterEventWebhook && !string.IsNullOrWhiteSpace(_authOptions.Webhook.CallbackBaseUrl);
 
     /// <summary>
     /// Snapshot of the ids of every gateway session currently known to the registry. Used by the
@@ -2632,12 +3098,14 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
         return [.. _sessionsById.Keys];
     }
 
-    private async Task DestroySessionAsync(SandboxSession session, CancellationToken ct = default)
+    /// <returns>Whether the gateway confirmed it gone: deleted, or already absent (<c>404</c>).</returns>
+    private async Task<bool> DestroySessionAsync(SandboxSession session, CancellationToken ct = default)
     {
         try
         {
             await ClientFor(CredentialFor(session.SessionId)).DeleteAsync(session.SessionId, ct).ConfigureAwait(false);
             _logger.LogInformation("Destroyed sandbox session {SessionId}", session.SessionId);
+            return true;
         }
         catch (SandboxException ex)
         {
@@ -2648,10 +3116,12 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
                 ex.StatusCode,
                 session.SessionId
             );
+            return ex.StatusCode == 404;
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failed to destroy sandbox session {SessionId}", session.SessionId);
+            return false;
         }
     }
 
@@ -2692,7 +3162,8 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
     /// each provider (e.g. m365 needs both ClientId + ClientSecret) without standing up the gateway.
     /// </summary>
     internal IReadOnlyList<string> GetAuthProviderIdsForTest() =>
-        BuildAuthProviders("test-secret").Providers?.Select(p => p.Id).ToArray() ?? [];
+        BuildAuthPolicy(_authOptions, _options, "test-secret", _predefinedKeys).Providers?.Select(p => p.Id).ToArray()
+        ?? [];
 
     /// <summary>
     /// Test seam: the full <c>auth_providers</c> + <c>network</c> pair the registry would attach, so a
@@ -2702,18 +3173,145 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
     internal (
         IReadOnlyList<SandboxAuthProvider>? Providers,
         IReadOnlyList<SandboxNetworkRule>? Network
-    ) BuildAuthProvidersForTest() => BuildAuthProviders("test-secret");
+    ) BuildAuthProvidersForTest() => BuildAuthPolicy(_authOptions, _options, "test-secret", _predefinedKeys);
 
     private (
         IReadOnlyList<SandboxAuthProvider>? Providers,
         IReadOnlyList<SandboxNetworkRule>? Network
-    ) BuildAuthProviders(string sessionSecret)
+    ) BuildAuthProviders(string sessionSecret, SandboxMcpSessionContext? mcpContext, bool readOnlyEgress) =>
+        // A read-only thread (a shadow review or a judge) may read GitHub but never write it: its agent can edit
+        // helpers that run with the session's credentials.
+        BuildAuthPolicyCore(
+            _authOptions,
+            _options,
+            sessionSecret,
+            _predefinedKeys,
+            mcpContext,
+            readOnlyEgress,
+            readOnlyGitHub: readOnlyEgress
+        );
+
+    /// <summary>
+    /// Builds the optional auth-provider and network blocks from managed OAuth providers,
+    /// runtime predefined keys, and the configured egress policy. Empty blocks are independently omitted.
+    /// </summary>
+    /// <param name="authOptions">The managed OAuth provider and webhook configuration.</param>
+    /// <param name="options">The sandbox gateway configuration, including the egress policy.</param>
+    /// <param name="sessionSecret">The shared secret authenticating gateway webhook requests.</param>
+    /// <param name="predefinedKeys">Optional runtime predefined egress keys.</param>
+    /// <param name="readOnlyEgress">True to build read-only ADO egress: every allow rule that reaches an ADO
+    /// host keeps only GET and HEAD. False (the default) builds exactly the rules every sandbox had before.</param>
+    /// <param name="readOnlyAdoPostPaths">With <paramref name="readOnlyEgress"/>, exact ADO paths that may still be
+    /// POSTed: only a repository's git fetch and two read-only queries (see <see cref="ReadOnlyAdoPostEndpoints"/>);
+    /// any other path is refused. None of them writes.</param>
+    /// <param name="readOnlyGitHub">With <paramref name="readOnlyEgress"/>, also narrow every allow rule that reaches
+    /// a GitHub host to GET and HEAD, so neither a push (<c>git-receive-pack</c>) nor an API write leaves the sandbox.
+    /// The path grammar cannot name one endpoint on every repository, and a git fetch (<c>git-upload-pack</c>) is a
+    /// POST too, so a GitHub fetch is refused as well. ADO is narrowed as <paramref name="readOnlyEgress"/> says.</param>
+    /// <returns>The auth providers and network rules, with null for each empty block.</returns>
+    public static (
+        IReadOnlyList<SandboxAuthProvider>? Providers,
+        IReadOnlyList<SandboxNetworkRule>? Network
+    ) BuildAuthPolicy(
+        AuthOptions authOptions,
+        SandboxGatewayOptions options,
+        string sessionSecret,
+        PredefinedKeyRegistry? predefinedKeys = null,
+        bool readOnlyEgress = false,
+        IReadOnlyList<string>? readOnlyAdoPostPaths = null,
+        bool readOnlyGitHub = false
+    )
     {
+        ArgumentNullException.ThrowIfNull(options);
+        if (readOnlyGitHub && !readOnlyEgress)
+        {
+            throw new ArgumentException("Read-only GitHub only applies to read-only egress.", nameof(readOnlyGitHub));
+        }
+        if (readOnlyAdoPostPaths is { Count: > 0 })
+        {
+            if (!readOnlyEgress)
+            {
+                throw new ArgumentException(
+                    "Read-only ADO POST paths only apply to read-only egress.",
+                    nameof(readOnlyAdoPostPaths)
+                );
+            }
+            foreach (var path in readOnlyAdoPostPaths)
+            {
+                ValidateReadOnlyAdoPostPath(path);
+            }
+        }
+        return BuildAuthPolicyCore(
+            authOptions,
+            options,
+            sessionSecret,
+            predefinedKeys,
+            SandboxMcpConfiguration.Snapshot(options.Mcp, options.AppId),
+            readOnlyEgress,
+            readOnlyAdoPostPaths,
+            readOnlyGitHub
+        );
+    }
+
+    /// <summary>
+    /// The only ADO POST endpoints a read-only sandbox may keep, each granted at an exact path: a repository's git
+    /// fetch (<c>/{org}/{project}/_git/{repo}/git-upload-pack</c>; push is <c>git-receive-pack</c>), a work-item
+    /// batch read and a commit-to-PR query. They are POSTs only because their requests carry a body.
+    /// </summary>
+    public static readonly IReadOnlyList<string> ReadOnlyAdoPostEndpoints =
+    [
+        "/git-upload-pack",
+        "/_apis/wit/workitemsbatch",
+        "/pullrequestquery",
+    ];
+
+    private static void ValidateReadOnlyAdoPostPath(string path)
+    {
+        var exact =
+            path.StartsWith('/')
+            && path.IndexOfAny(['*', '?', '#', '\\', ' ']) < 0
+            && !path.Split('/').Any(segment => segment is "." or "..");
+        var endpoint = ReadOnlyAdoPostEndpoints.FirstOrDefault(suffix =>
+            path.EndsWith(suffix, StringComparison.Ordinal)
+        );
+        if (
+            !exact
+            || endpoint is null
+            || (endpoint == "/git-upload-pack" && !path.Contains("/_git/", StringComparison.Ordinal))
+        )
+        {
+            throw new ArgumentException(
+                $"'{path}' is not an exact read-only ADO POST path (allowed: "
+                    + string.Join(", ", ReadOnlyAdoPostEndpoints)
+                    + ").",
+                nameof(path)
+            );
+        }
+    }
+
+    private static (
+        IReadOnlyList<SandboxAuthProvider>? Providers,
+        IReadOnlyList<SandboxNetworkRule>? Network
+    ) BuildAuthPolicyCore(
+        AuthOptions authOptions,
+        SandboxGatewayOptions options,
+        string sessionSecret,
+        PredefinedKeyRegistry? predefinedKeys,
+        SandboxMcpSessionContext? mcpContext,
+        bool readOnlyEgress,
+        IReadOnlyList<string>? readOnlyAdoPostPaths = null,
+        bool readOnlyGitHub = false
+    )
+    {
+        ArgumentNullException.ThrowIfNull(authOptions);
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentException.ThrowIfNullOrEmpty(sessionSecret);
+
         var providers = new List<SandboxAuthProvider>();
         var rules = new List<SandboxNetworkRule>();
-        var baseUrl = _authOptions.Webhook.CallbackBaseUrl;
+        var baseUrl = authOptions.Webhook.CallbackBaseUrl;
 
-        if (!string.IsNullOrWhiteSpace(_authOptions.Github.ClientId))
+        if (!string.IsNullOrWhiteSpace(authOptions.Github.ClientId))
         {
             providers.Add(
                 new SandboxAuthProvider(
@@ -2759,7 +3357,7 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
             );
         }
 
-        if (!string.IsNullOrWhiteSpace(_authOptions.Ado.ClientId))
+        if (!string.IsNullOrWhiteSpace(authOptions.Ado.ClientId))
         {
             providers.Add(
                 new SandboxAuthProvider(
@@ -2790,8 +3388,8 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
         // disabled when the secret is missing, so emitting the gateway rule + webhook entry in that
         // case would point to a webhook that always denies — confusing rather than helpful.
         if (
-            !string.IsNullOrWhiteSpace(_authOptions.M365.ClientId)
-            && !string.IsNullOrWhiteSpace(_authOptions.M365.ClientSecret)
+            !string.IsNullOrWhiteSpace(authOptions.M365.ClientId)
+            && !string.IsNullOrWhiteSpace(authOptions.M365.ClientSecret)
         )
         {
             providers.Add(
@@ -2823,9 +3421,9 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
         // configured entry. Custom-header entries carry no token expiry, so the gateway falls back to
         // the provider cache TTL — keep it short so an edited/rotated key takes effect promptly; the
         // token-minting kinds carry the minted token's real expiry regardless.
-        if (_predefinedKeys is not null)
+        if (predefinedKeys is not null)
         {
-            foreach (var entry in _predefinedKeys.Entries)
+            foreach (var entry in predefinedKeys.Entries)
             {
                 var id = $"{PredefinedKeyRegistry.ProviderIdPrefix}{entry.Id}";
                 var cacheTtlSeconds = entry.Kind == PredefinedKeyKind.CustomHeaders ? 30 : 300;
@@ -2855,10 +3453,74 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
             }
         }
 
+        // MCP rules must reach their owner-bound callback, not a broad legacy credential route.
+        // Consider ALL apps' bindings: otherwise app A could inherit the legacy route for app B's key.
+        // Preserve unrelated hosts. A wildcard cannot safely exclude one endpoint, so require an explicit
+        // operator replacement instead of silently dropping its other destinations. Replacements below
+        // remain authoritative and are excluded from this generated-rule adjustment.
+        if (mcpContext is not null)
+        {
+            var replacedIds = new HashSet<string>(
+                options.Network?.Rules.Keys.AsEnumerable() ?? [],
+                StringComparer.OrdinalIgnoreCase
+            );
+            for (var index = rules.Count - 1; index >= 0; index--)
+            {
+                var rule = rules[index];
+                if (
+                    replacedIds.Contains(rule.Id)
+                    || !string.Equals(rule.Action, "allow", StringComparison.OrdinalIgnoreCase)
+                )
+                {
+                    continue;
+                }
+
+                var overlaps = rule
+                    .Hosts.Where(host =>
+                        mcpContext.ProtectedEndpoints.Any(endpoint =>
+                            SandboxEgressPolicyCompiler.HostsOverlap(host, endpoint.IdnHost)
+                            && (rule.Ports.Count == 0 || rule.Ports.Contains(endpoint.Port))
+                        )
+                    )
+                    .ToArray();
+                if (overlaps.Length == 0)
+                {
+                    continue;
+                }
+
+                if (rule.AuthProvider is null || overlaps.Any(host => host.StartsWith("*", StringComparison.Ordinal)))
+                {
+                    throw new ArgumentException(
+                        $"MCP endpoint conflicts with generated egress rule '{rule.Id}'; narrow the predefined key host, or explicitly replace/disable a managed rule through Network:Rules."
+                    );
+                }
+
+                var remaining = rule.Hosts.Except(overlaps, StringComparer.OrdinalIgnoreCase).ToArray();
+                if (remaining.Length == 0)
+                {
+                    rules.RemoveAt(index);
+                }
+                else
+                {
+                    rules[index] = new SandboxNetworkRule(
+                        rule.Id,
+                        rule.Action,
+                        remaining,
+                        rule.Ports,
+                        rule.Methods,
+                        rule.Paths,
+                        rule.AuthProvider,
+                        rule.RequiredScopes,
+                        rule.Priority
+                    );
+                }
+            }
+        }
+
         // Configured egress policy (appsettings). Validated here as well as at host startup: a
         // programmatic consumer that builds SandboxGatewayOptions in code never runs the startup check,
         // and a bad policy must fail closed rather than reach the gateway.
-        if (SandboxEgressPolicyCompiler.Validate(_options) is { Count: > 0 } errors)
+        if (SandboxEgressPolicyCompiler.Validate(options) is { Count: > 0 } errors)
         {
             throw new ArgumentException(
                 "Invalid sandbox egress policy: " + string.Join(" | ", errors),
@@ -2869,14 +3531,21 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
         // A configured rule id that names a managed rule REPLACES it (and a disabled entry REMOVES it),
         // so an operator can retarget or switch off a built-in rule without a code change. Removal is
         // driven by the configured KEYS — enabled or not — while only enabled rules are re-added.
-        if (_options.Network?.Rules is { Count: > 0 } configuredRules)
+        if (options.Network?.Rules is { Count: > 0 } configuredRules)
         {
             var configuredIds = new HashSet<string>(configuredRules.Keys, StringComparer.OrdinalIgnoreCase);
             _ = rules.RemoveAll(r => configuredIds.Contains(r.Id));
-            rules.AddRange(SandboxEgressPolicyCompiler.CompileRules(_options));
+            rules.AddRange(SandboxEgressPolicyCompiler.CompileRules(options));
         }
 
-        providers.AddRange(SandboxEgressPolicyCompiler.CompileProviders(_options, baseUrl, sessionSecret));
+        providers.AddRange(SandboxEgressPolicyCompiler.CompileProviders(options, baseUrl, sessionSecret));
+
+        // Read-only ADO egress narrows the EFFECTIVE (merged) rule set, so a configured rule that replaced
+        // the managed `ado` rule, or any other allow rule that can reach an ADO host, is narrowed too.
+        if (readOnlyEgress)
+        {
+            NarrowToReadOnly(rules, readOnlyAdoPostPaths ?? [], readOnlyGitHub);
+        }
 
         // Precedence over the EFFECTIVE (merged) rule set. The config-only check above cannot see the
         // managed OAuth gates or the runtime predefined-key gates, and a config rule that REPLACES a
@@ -2894,25 +3563,201 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
         return (providers.Count > 0 ? providers : null, rules.Count > 0 ? rules : null);
     }
 
+    /// <summary>The only methods an allow rule that reaches ADO keeps in a read-only-egress sandbox.</summary>
+    private static readonly string[] ReadOnlyMethods = ["GET", "HEAD"];
+
     /// <summary>
-    /// Builds the outbound <c>discovery</c> block telling the gateway where to deliver
-    /// context-discovery events. The URL is the public webhook base (the same one the gateway
-    /// already uses for auth callbacks) plus the discovery route; the auth value is the
-    /// gateway↔webhook shared secret. SECRET — never logged.
+    /// Narrows every allow rule that can reach an ADO host (its hosts are empty, meaning any host, or overlap
+    /// <c>OAuthProviderHosts.For("ado")</c>) to the GET and HEAD it already allowed; empty or <c>*</c> methods
+    /// count as all. A rule left with no method is removed. Id, hosts, ports, paths, auth provider, scopes and
+    /// priority are kept, so credential injection and precedence are unchanged. Deny rules are untouched. An
+    /// allow-list rather than a deny rule: the gateway denies anything no rule allows, so a verb nobody listed
+    /// (or a rule added later) cannot slip through. With <paramref name="github"/>, a rule that can reach a GitHub
+    /// host (<c>OAuthProviderHosts.For("github")</c>) is narrowed the same way; the POST sibling below only ever
+    /// names <c>dev.azure.com</c>.
+    /// <para>
+    /// Each such rule that injects a credential, reaches <c>dev.azure.com</c> and allowed POST on every path also
+    /// gets a sibling, <c>{id}-read-post</c>, that allows POST only to <paramref name="postPaths"/> (exact, validated
+    /// read-only endpoints, all <c>dev.azure.com</c> paths) on exactly <c>dev.azure.com</c>, with the same ports,
+    /// credential and scopes. It sits one priority ahead of the rule: the rule's wildcard hosts make it a broad
+    /// allow, which must come after every credential rule it could match.
+    /// </para>
     /// </summary>
-    private SandboxDiscoverySettings BuildDiscovery(string sessionSecret)
+    internal static void NarrowToReadOnly(
+        List<SandboxNetworkRule> rules,
+        IReadOnlyList<string> postPaths,
+        bool github = false
+    )
     {
+        string[] readOnlyHosts = [.. OAuthProviderHosts.For("ado"), .. github ? OAuthProviderHosts.For("github") : []];
+        for (var index = rules.Count - 1; index >= 0; index--)
+        {
+            var rule = rules[index];
+            var reaches =
+                rule.Hosts.Count == 0
+                || rule.Hosts.Any(host =>
+                    readOnlyHosts.Any(narrowed => SandboxEgressPolicyCompiler.HostsOverlap(host, narrowed))
+                );
+            if (!string.Equals(rule.Action, "allow", StringComparison.OrdinalIgnoreCase) || !reaches)
+            {
+                continue;
+            }
+
+            var anyMethod = rule.Methods.Count == 0 || rule.Methods.Contains("*", StringComparer.Ordinal);
+            string[] methods =
+            [
+                .. ReadOnlyMethods.Where(method =>
+                    anyMethod || rule.Methods.Contains(method, StringComparer.OrdinalIgnoreCase)
+                ),
+            ];
+            if (methods.Length == 0)
+            {
+                rules.RemoveAt(index);
+            }
+            else
+            {
+                rules[index] = new SandboxNetworkRule(
+                    rule.Id,
+                    rule.Action,
+                    rule.Hosts,
+                    rule.Ports,
+                    methods,
+                    rule.Paths,
+                    rule.AuthProvider,
+                    rule.RequiredScopes,
+                    rule.Priority
+                );
+            }
+
+            var anyPath = rule.Paths.Count == 0 || rule.Paths.Contains("*", StringComparer.Ordinal);
+            if (
+                postPaths.Count > 0
+                && rule.AuthProvider is not null
+                && anyPath
+                && (anyMethod || rule.Methods.Contains("POST", StringComparer.OrdinalIgnoreCase))
+                && (
+                    rule.Hosts.Count == 0
+                    || rule.Hosts.Any(host => SandboxEgressPolicyCompiler.HostsOverlap(host, ReadOnlyPostHost))
+                )
+            )
+            {
+                // Inserted before the rule, so the list stays in priority order.
+                rules.Insert(
+                    index,
+                    new SandboxNetworkRule(
+                        rule.Id + "-read-post",
+                        rule.Action,
+                        [ReadOnlyPostHost],
+                        rule.Ports,
+                        ["POST"],
+                        postPaths,
+                        rule.AuthProvider,
+                        rule.RequiredScopes,
+                        rule.Priority - 1
+                    )
+                );
+            }
+        }
+    }
+
+    /// <summary>The one host prepare's fetch and read queries go to; read-only POST paths are its paths.</summary>
+    private const string ReadOnlyPostHost = "dev.azure.com";
+
+    /// <summary>
+    /// Builds where the gateway delivers this session's events: the unified <c>webhook</c> block when
+    /// <see cref="WebhookOptions.UseSandboxWebhook"/> is on, else the legacy <c>discovery</c> block. Never
+    /// both, because the gateway would then send every discovery twice, once per URL. Neither when
+    /// <see cref="DiscoveryEnabled"/> is false. The URL is the public
+    /// webhook base (the same one the gateway already uses for auth callbacks) plus the route; the auth
+    /// value is the gateway↔webhook shared secret, sent verbatim as the <c>Authorization</c> header.
+    /// SECRET — never logged.
+    /// </summary>
+    private (SandboxDiscoverySettings? Discovery, SandboxWebhookSettings? Webhook) BuildEventDelivery(
+        string sessionSecret,
+        bool includeMcp = false
+    )
+    {
+        if (!DiscoveryEnabled)
+        {
+            _logger.LogInformation(
+                "ContextDiscovery: no event webhook registered (Auth:Webhook:RegisterEventWebhook is off or "
+                    + "PublicBaseUrl is blank), so no discovery or background-task event will arrive."
+            );
+            return (null, null);
+        }
+
         var url = DiscoveryWebhookUrl;
         // Registration breadcrumb: logs WHERE the gateway will deliver discoveries so an operator
         // can correlate it against the diagnostics endpoint's received counts. NEVER logs the auth
         // value (the gateway↔webhook shared secret) — only the URL and the enabled flag.
         _logger.LogInformation(
-            "ContextDiscovery: gateway will deliver discoveries to {WebhookUrl} (enabled={Enabled}).",
+            "ContextDiscovery: gateway will deliver discoveries to {WebhookUrl} (enabled={Enabled}, sandboxWebhook={SandboxWebhook}).",
             url,
-            DiscoveryEnabled
+            DiscoveryEnabled,
+            _authOptions.Webhook.UseSandboxWebhook
         );
-        return new SandboxDiscoverySettings(url, sessionSecret);
+        return _authOptions.Webhook.UseSandboxWebhook
+            ? (
+                null,
+                new SandboxWebhookSettings(
+                    url,
+                    sessionSecret,
+                    includeMcp
+                        ?
+                        [
+                            .. SandboxWebhookSubscriptions,
+                            SandboxWebhookEvents.AuthRequest,
+                            SandboxWebhookEvents.AuthPostResponseFailure,
+                        ]
+                        : SandboxWebhookSubscriptions
+                )
+            )
+            : (new SandboxDiscoverySettings(url, sessionSecret), null);
     }
+
+    /// <summary>
+    /// A gateway that predates the unified webhook (v0.1.16 and older) ignores the <c>webhook</c> block, so the
+    /// create succeeds and no event ever arrives. Only GET echoes the registration, so read it back once and
+    /// warn when it is missing. Best effort: a failed read is logged at debug and never fails the create.
+    /// </summary>
+    private async Task WarnIfWebhookNotRegisteredAsync(
+        SandboxClient client,
+        string sessionId,
+        string workspaceId,
+        CancellationToken ct
+    )
+    {
+        SandboxInfo info;
+        try
+        {
+            using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            readCts.CancelAfter(WebhookCheckTimeout);
+            info = await client.GetAsync(sessionId, readCts.Token).ConfigureAwait(false);
+        }
+        // Cancellation is swallowed too: the session is already committed, so the create must still return it.
+        catch (Exception ex) when (ex is SandboxException or OperationCanceledException)
+        {
+            _logger.LogDebug(
+                ex,
+                "Could not read back the sandbox webhook registration of session {SessionId}.",
+                sessionId
+            );
+            return;
+        }
+
+        if (info.Webhook is null)
+        {
+            _logger.LogWarning(
+                "Sandbox session {SessionId} for workspace {WorkspaceId}: the gateway did not register the sandbox "
+                    + "webhook, so no context discovery or background-task event will arrive. The gateway is "
+                    + "probably v0.1.16 or older; set Auth:Webhook:UseSandboxWebhook=false for it.",
+                sessionId,
+                workspaceId
+            );
+        }
+    }
+
+    private static readonly TimeSpan WebhookCheckTimeout = TimeSpan.FromSeconds(5);
 
     /// <summary>One item the gateway has discovered for the workspace (a sub-agent file,
     /// a skill descriptor, …). <see cref="Kind"/> is the discriminator the caller filters by;

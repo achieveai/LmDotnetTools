@@ -1,10 +1,14 @@
+using System.Net;
+using System.Security.Cryptography.X509Certificates;
 using AchieveAi.LmDotnetTools.GithubCopilotProvider.Models;
 using AchieveAi.LmDotnetTools.LmTestUtils.Persistence;
 using LmStreaming.Sample.Persistence;
 using LmStreaming.Sample.Services;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
@@ -43,15 +47,19 @@ public sealed class BrowserWebAppFactory : WebApplicationFactory<Program>
     private readonly string _conversationDbPath;
     private readonly int? _fixedPort;
     private readonly IMarketplaceCatalogClient? _catalogClient;
+    private readonly ISandboxToolCatalogProbe? _sandboxToolCatalogProbe;
     private readonly HttpMessageHandler? _sandboxGatewayHandler;
     private readonly SandboxGatewayOptions? _sandboxOptions;
     private readonly IReadOnlyList<CopilotModelInfo>? _copilotModels;
     private readonly IReadOnlyDictionary<string, string?>? _settings;
+    private readonly X509Certificate2? _httpsCertificate;
+    private readonly string? _localTestSecret;
+    private readonly int? _callbackPort;
     private IHost? _kestrelHost;
     private string? _serverAddress;
 
-    /// <param name="providerMode">Provider-mode key: a scripted mode (<c>test</c> / <c>test-anthropic</c>) or a <c>*-mock</c> variant.</param>
-    /// <param name="builder">Scripted SSE agent builder (required for scripted modes; unused/null for <c>*-mock</c> modes).</param>
+    /// <param name="providerMode">Provider-mode key: a scripted mode, a <c>*-mock</c> variant, or <c>anthropic</c> for opt-in manual testing with a real model.</param>
+    /// <param name="builder">Scripted SSE agent builder (required for scripted modes; unused/null for <c>*-mock</c> and real-provider modes).</param>
     /// <param name="fixedPort">
     /// When set, Kestrel binds <c>http://127.0.0.1:{fixedPort}</c> instead of an ephemeral port.
     /// Needed when an external process (e.g. the sandbox gateway) must call back into this host at a
@@ -87,6 +95,10 @@ public sealed class BrowserWebAppFactory : WebApplicationFactory<Program>
     /// configuration rather than a mock is deliberate: the browser must exercise the same wiring a real
     /// deployment turns on, not a stand-in for it. Left null for every other scenario.
     /// </param>
+    /// <param name="httpsCertificate">Dedicated certificate for the opt-in local HTTPS browser scenario.</param>
+    /// <param name="localTestSecret">Per-run browser cookie secret; valid only with the HTTPS test host.</param>
+    /// <param name="callbackPort">Optional separate loopback HTTP listener for authenticated gateway callbacks in local HTTPS tests.</param>
+    /// <param name="sandboxToolCatalogProbe">Optional per-scenario sandbox discovery stand-in; null keeps the real probe.</param>
     public BrowserWebAppFactory(
         string providerMode,
         ITestAgentBuilder? builder,
@@ -95,9 +107,24 @@ public sealed class BrowserWebAppFactory : WebApplicationFactory<Program>
         HttpMessageHandler? sandboxGatewayHandler = null,
         SandboxGatewayOptions? sandboxOptions = null,
         IReadOnlyList<CopilotModelInfo>? copilotModels = null,
-        IReadOnlyDictionary<string, string?>? settings = null
+        IReadOnlyDictionary<string, string?>? settings = null,
+        X509Certificate2? httpsCertificate = null,
+        string? localTestSecret = null,
+        int? callbackPort = null,
+        ISandboxToolCatalogProbe? sandboxToolCatalogProbe = null
     )
     {
+        if (
+            callbackPort is not null
+            && (httpsCertificate is null || callbackPort is <= 0 or > 65535 || callbackPort == fixedPort)
+        )
+        {
+            throw new ArgumentException(
+                "A callback port requires HTTPS and a separate valid port.",
+                nameof(callbackPort)
+            );
+        }
+        _callbackPort = callbackPort;
         // Scripted SSE modes ('test' / 'test-anthropic') drive a fake handler via ITestAgentBuilder.
         // 'claude-mock' (and other *-mock providers) drive the real CLI against the in-process
         // MockProviderHostLifetime that boots automatically at app startup; for those modes the
@@ -109,11 +136,12 @@ public sealed class BrowserWebAppFactory : WebApplicationFactory<Program>
             string.Equals(providerMode, "claude-mock", StringComparison.OrdinalIgnoreCase)
             || string.Equals(providerMode, "codex-mock", StringComparison.OrdinalIgnoreCase)
             || string.Equals(providerMode, "copilot-mock", StringComparison.OrdinalIgnoreCase);
+        var isRealProviderMode = string.Equals(providerMode, "anthropic", StringComparison.OrdinalIgnoreCase);
 
-        if (!isScriptedMode && !isMockHostMode)
+        if (!isScriptedMode && !isMockHostMode && !isRealProviderMode)
         {
             throw new ArgumentException(
-                $"providerMode must be 'test', 'test-anthropic', or a *-mock variant; got '{providerMode}'",
+                $"providerMode must be 'test', 'test-anthropic', 'anthropic', or a *-mock variant; got '{providerMode}'",
                 nameof(providerMode)
             );
         }
@@ -131,24 +159,34 @@ public sealed class BrowserWebAppFactory : WebApplicationFactory<Program>
             );
         }
 
+        if (
+            (httpsCertificate is null) != (localTestSecret is null)
+            || (httpsCertificate is not null && (fixedPort is null or < 1))
+        )
+        {
+            throw new ArgumentException("Local HTTPS testing requires a certificate, secret, and fixed port together.");
+        }
+
         _providerMode = providerMode;
         _builder = builder;
         _fixedPort = fixedPort;
         _catalogClient = catalogClient;
+        _sandboxToolCatalogProbe = sandboxToolCatalogProbe;
         _sandboxGatewayHandler = sandboxGatewayHandler;
         _sandboxOptions = sandboxOptions;
         _copilotModels = copilotModels;
         _settings = settings;
+        _httpsCertificate = httpsCertificate;
+        _localTestSecret = localTestSecret;
         _conversationPath = Path.Combine(
             Path.GetTempPath(),
             "lm-streaming-browser-e2e",
             Guid.NewGuid().ToString("N"),
             "conversations"
         );
-
         // The sample now persists to a SQLite file (LmStreaming:ConversationDbPath). Keep it INSIDE the
         // per-test temp tree (a sibling of the former conversations/ dir) so the factory temp-dir cleanup
-        // in Dispose removes the .db plus its -wal/-shm sidecars along with everything else.
+        // removes the .db plus its -wal/-shm sidecars and the parent-child index along with everything else.
         _conversationDbPath = Path.Combine(Path.GetDirectoryName(_conversationPath)!, "conversations.db");
 
         // Program.cs reads LM_PROVIDER_MODE at the top-level, well before any host-builder
@@ -189,18 +227,23 @@ public sealed class BrowserWebAppFactory : WebApplicationFactory<Program>
     /// Absolute path to this factory's isolated SQLite conversation database
     /// (<c>LmStreaming:ConversationDbPath</c>). Exposed so a test can read the persisted rows directly
     /// and assert conversations are queryable by thread id. The file plus its <c>-wal</c>/<c>-shm</c>
-    /// sidecars live under the factory temp tree and are removed by <see cref="Dispose(bool)"/>.
+    /// sidecars and the parent-child index live under the factory temp tree and are cleaned on dispose.
     /// </summary>
     public string ConversationDbPath => _conversationDbPath;
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
-        builder.UseEnvironment("Production");
+        builder.UseEnvironment(_httpsCertificate is null ? "Production" : "MiniAppLocalTest");
+        if (_httpsCertificate is not null)
+        {
+            builder.UseContentRoot(Path.GetFullPath("samples/LmStreaming.Sample"));
+        }
 
         // Isolate conversation storage to this factory's temp SQLite file. Set BEFORE the _settings loop
         // so a test that deliberately overrides LmStreaming:ConversationDbPath still wins (UseSetting is
-        // last-wins). Driving the real config key exercises the production store construction path rather
-        // than swapping in a different store instance.
+        // last-wins). Driving the real config key exercises the production store construction path
+        // (SqliteConversationStore inside IndexedConversationStore) rather than swapping in a different
+        // store instance.
         builder.UseSetting("LmStreaming:ConversationDbPath", _conversationDbPath);
 
         // Per-test host configuration, applied before ConfigureTestServices so the options the sample
@@ -215,6 +258,21 @@ public sealed class BrowserWebAppFactory : WebApplicationFactory<Program>
 
         builder.ConfigureTestServices(services =>
         {
+            if (_callbackPort is { } callbackPort)
+            {
+                services.AddSingleton<IStartupFilter>(new GatewayCallbackOnlyStartupFilter(callbackPort));
+            }
+            if (_localTestSecret is not null)
+            {
+                services.AddSingleton<LmStreaming.Sample.Identity.IRequestPrincipalSource>(
+                    sp => new MiniAppLocalTestPrincipalSource(
+                        sp.GetRequiredService<IHostEnvironment>(),
+                        _localTestSecret,
+                        _fixedPort!.Value
+                    )
+                );
+            }
+
             // ConfigureTestServices runs after Program.cs's default registrations, so
             // AddSingleton + RemoveAll last-wins semantics guarantee our builder is resolved.
             // For *-mock modes the builder is unused (real CLI drives the in-process mock host),
@@ -234,6 +292,14 @@ public sealed class BrowserWebAppFactory : WebApplicationFactory<Program>
                 services.AddSingleton(_catalogClient);
                 services.RemoveAll<WorkspaceCatalogCompatibilityService>();
                 services.AddSingleton<WorkspaceCatalogCompatibilityService>();
+            }
+
+            // Keep ToolCatalog and its controller real; isolate only unrelated external discovery
+            // when a scenario explicitly supplies a typed probe.
+            if (_sandboxToolCatalogProbe is not null)
+            {
+                services.RemoveAll<ISandboxToolCatalogProbe>();
+                services.AddSingleton(_sandboxToolCatalogProbe);
             }
 
             // Swap the discovery-backed ProviderRegistry for one seeded with stub Copilot models and
@@ -299,6 +365,36 @@ public sealed class BrowserWebAppFactory : WebApplicationFactory<Program>
         });
     }
 
+    private sealed class GatewayCallbackOnlyStartupFilter(int port) : IStartupFilter
+    {
+        public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) =>
+            app =>
+            {
+                app.Use(
+                    async (context, nextRequest) =>
+                    {
+                        if (
+                            context.Connection.LocalPort == port
+                            && (
+                                !HttpMethods.IsPost(context.Request.Method)
+                                || !string.Equals(
+                                    context.Request.Path.Value,
+                                    "/api/discovery/context_discovery",
+                                    StringComparison.Ordinal
+                                )
+                            )
+                        )
+                        {
+                            context.Response.StatusCode = StatusCodes.Status404NotFound;
+                            return;
+                        }
+                        await nextRequest(context);
+                    }
+                );
+                next(app);
+            };
+    }
+
     protected override IHost CreateHost(IHostBuilder builder)
     {
         // Idempotent — base.EnsureServer may re-enter after its (TestServer) cast fails
@@ -312,8 +408,22 @@ public sealed class BrowserWebAppFactory : WebApplicationFactory<Program>
         // registered last, so it wins when the DI container resolves IServer.
         builder.ConfigureWebHost(webHost =>
         {
-            webHost.UseKestrel();
-            webHost.UseUrls($"http://127.0.0.1:{_fixedPort ?? 0}");
+            if (_httpsCertificate is null)
+            {
+                webHost.UseKestrel();
+                webHost.UseUrls($"http://127.0.0.1:{_fixedPort ?? 0}");
+            }
+            else
+            {
+                webHost.UseKestrel(options =>
+                {
+                    options.Listen(IPAddress.Loopback, _fixedPort!.Value, listen => listen.UseHttps(_httpsCertificate));
+                    if (_callbackPort is { } callbackPort)
+                    {
+                        options.Listen(IPAddress.Loopback, callbackPort);
+                    }
+                });
+            }
         });
 
         var host = builder.Build();
@@ -324,9 +434,10 @@ public sealed class BrowserWebAppFactory : WebApplicationFactory<Program>
             server.Features.Get<IServerAddressesFeature>()
             ?? throw new InvalidOperationException("Kestrel did not expose IServerAddressesFeature.");
 
-        _serverAddress =
-            addressesFeature.Addresses.FirstOrDefault()
-            ?? throw new InvalidOperationException("Kestrel did not bind to any address.");
+        _serverAddress = _httpsCertificate is null
+            ? addressesFeature.Addresses.FirstOrDefault()
+                ?? throw new InvalidOperationException("Kestrel did not bind to any address.")
+            : $"https://site.lvh.me:{_fixedPort}";
         _kestrelHost = host;
 
         return host;

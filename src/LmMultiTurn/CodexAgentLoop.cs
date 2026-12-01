@@ -333,12 +333,13 @@ public sealed class CodexAgentLoop : MultiTurnAgentBase
     {
         while (!ct.IsCancellationRequested)
         {
-            if (!await InputReader.WaitToReadAsync(ct))
+            // Held until it reaches history, so a stop inside StartRunAsync leaves it for the next run.
+            var batch = await TakeNextInputBatchAsync(ct);
+            if (batch == null)
             {
                 break;
             }
 
-            _ = TryDrainInputs(out var batch);
             if (batch.Count == 0)
             {
                 continue;
@@ -374,13 +375,7 @@ public sealed class CodexAgentLoop : MultiTurnAgentBase
                 queueDepth
             );
 
-            foreach (var input in batch)
-            {
-                foreach (var msg in input.Input.Messages)
-                {
-                    AddToHistory(msg);
-                }
-            }
+            AppendRetainedInputsToHistory();
 
             var streamMetrics = new RunStreamMetrics();
             var runTimer = Stopwatch.StartNew();
@@ -690,20 +685,31 @@ public sealed class CodexAgentLoop : MultiTurnAgentBase
                 return;
             }
 
-            var properties = metadata.Properties?.ToBuilder() ?? ImmutableDictionary.CreateBuilder<string, object>();
+            // Atomic, so a property another writer set after the base write is kept; a separate
+            // load then save would write the stale copy back over it.
+            var id = _codexThreadId;
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            await Store.UpdateMetadataAsync(
+                ThreadId,
+                existing =>
+                {
+                    var current = existing ?? metadata;
+                    var properties =
+                        current.Properties?.ToBuilder() ?? ImmutableDictionary.CreateBuilder<string, object>();
 
-            if (!string.IsNullOrWhiteSpace(_codexThreadId))
-            {
-                properties[CodexThreadIdProperty] = _codexThreadId;
-            }
+                    if (!string.IsNullOrWhiteSpace(id))
+                    {
+                        properties[CodexThreadIdProperty] = id;
+                    }
 
-            var updatedMetadata = metadata with
-            {
-                LastUpdated = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                Properties = properties.ToImmutable(),
-            };
-
-            await Store.SaveMetadataAsync(ThreadId, updatedMetadata, ct);
+                    return current with
+                    {
+                        LastUpdated = now,
+                        Properties = properties.ToImmutable(),
+                    };
+                },
+                ct
+            );
 
             Logger.LogInformation(
                 "{event_type} {event_status} {provider} {provider_mode} {thread_id} {codex_thread_id}",

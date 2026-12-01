@@ -31,18 +31,31 @@ public sealed class OpenAiResponsesAgent : IStreamingAgent, IDisposable
     private readonly IOpenAiResponsesClient _client;
     private readonly ILogger<OpenAiResponsesAgent> _logger;
 
+    /// <param name="name">The agent's name.</param>
+    /// <param name="client">The Responses transport.</param>
+    /// <param name="logger">Optional logger.</param>
+    /// <param name="replayReasoning">
+    ///     Ask for the model's encrypted reasoning, keep it, and send it back to the same model (#769). Off by
+    ///     default because a backend may refuse a replayed item. Off means the request and history match the
+    ///     behaviour without this feature, and rows kept earlier are simply not sent.
+    /// </param>
     public OpenAiResponsesAgent(
         string name,
         IOpenAiResponsesClient client,
-        ILogger<OpenAiResponsesAgent>? logger = null
+        ILogger<OpenAiResponsesAgent>? logger = null,
+        bool replayReasoning = false
     )
     {
         Name = name ?? throw new ArgumentNullException(nameof(name));
         _client = client ?? throw new ArgumentNullException(nameof(client));
         _logger = logger ?? NullLogger<OpenAiResponsesAgent>.Instance;
+        ReplaysReasoning = replayReasoning;
     }
 
     public string Name { get; }
+
+    /// <summary>True when this agent was built to keep and replay encrypted reasoning (#769).</summary>
+    public bool ReplaysReasoning { get; }
 
     public void Dispose()
     {
@@ -116,7 +129,7 @@ public sealed class OpenAiResponsesAgent : IStreamingAgent, IDisposable
 
         // The logger is passed so a dropped orphan is not a silent repair: the sweep is a backstop against a
         // defect upstream, and a backstop nobody can see firing is a defect that never gets found.
-        var request = MessageMapper.BuildRequest(messages, options, _logger);
+        var request = MessageMapper.BuildRequest(messages, options, _logger, ReplaysReasoning);
         _logger.LogDebug(
             "OpenAiResponsesAgent.GenerateReplyStreamingAsync model={Model} inputItems={Count} inputTypes=[{InputTypes}] tools={ToolCount}",
             request.Model,
@@ -136,7 +149,13 @@ public sealed class OpenAiResponsesAgent : IStreamingAgent, IDisposable
         dumpWriter?.WriteRequest(request with { Stream = true });
 
         var eventStream = DumpRawEvents(_client.StreamResponseAsync(request, cancellationToken), dumpWriter);
-        var mapped = EventStreamToMessages(eventStream, Name, options?.GenerationId, cancellationToken);
+        var mapped = EventStreamToMessages(
+            eventStream,
+            Name,
+            options?.GenerationId,
+            MessageMapper.ReplayOrigin(ReplaysReasoning, request.Model),
+            cancellationToken
+        );
         // The agent constructs messages itself, so (unlike OpenAgent/AnthropicAgent) it must stamp the
         // run's RunId/ParentRunId/ThreadId explicitly — otherwise every emitted message carries a null
         // RunId and the client merge key (kind, runId, generationId, messageOrderIdx) loses a segment.
@@ -177,6 +196,7 @@ public sealed class OpenAiResponsesAgent : IStreamingAgent, IDisposable
         IAsyncEnumerable<ResponseEvent> events,
         string fromAgent,
         string? runGenerationId,
+        string? replayOrigin,
         [EnumeratorCancellation] CancellationToken cancellationToken
     )
     {
@@ -234,12 +254,35 @@ public sealed class OpenAiResponsesAgent : IStreamingAgent, IDisposable
                     when itemEvent.Type == ResponseEventTypes.OutputItemDone
                         && TryReadString(itemEvent.Item, "type", out var reasoningItemType)
                         && reasoningItemType == "reasoning":
-                    if (TryExtractReasoning(itemEvent.Item, out var reasoning, out var visibility))
+                    // With replay on, an Encrypted result is the blob, and the tagged row below carries it.
+                    if (
+                        TryExtractReasoning(itemEvent.Item, out var reasoning, out var visibility)
+                        && (replayOrigin is null || visibility != ReasoningVisibility.Encrypted)
+                    )
                     {
                         yield return new ReasoningMessage
                         {
                             Reasoning = reasoning,
                             Visibility = visibility,
+                            Role = Role.Assistant,
+                            FromAgent = fromAgent,
+                            GenerationId = generationId,
+                            MessageOrderIdx = itemEvent.OutputIndex,
+                        };
+                    }
+
+                    // TryExtractReasoning stops at the summary, so the blob is read on its own.
+                    if (
+                        replayOrigin is not null
+                        && TryReadString(itemEvent.Item, "encrypted_content", out var blob)
+                        && !string.IsNullOrEmpty(blob)
+                    )
+                    {
+                        yield return new ReasoningMessage
+                        {
+                            Reasoning = blob,
+                            Visibility = ReasoningVisibility.Encrypted,
+                            EncryptedOrigin = replayOrigin,
                             Role = Role.Assistant,
                             FromAgent = fromAgent,
                             GenerationId = generationId,
@@ -504,10 +547,13 @@ public sealed class OpenAiResponsesAgent : IStreamingAgent, IDisposable
             return false;
         }
 
-        var inputTokens =
-            usageEl.TryGetProperty("input_tokens", out var inEl) && inEl.ValueKind == JsonValueKind.Number
-                ? inEl.GetInt32()
-                : 0;
+        var reportedInput = ReadOptionalInt(usageEl, "input_tokens");
+        if (usageEl.TryGetProperty("input_tokens", out _) && reportedInput is null or < 0)
+        {
+            throw new JsonException("Responses usage input_tokens must be a nonnegative 32-bit integer.");
+        }
+
+        var inputTokens = reportedInput ?? 0;
         var outputTokens =
             usageEl.TryGetProperty("output_tokens", out var outEl) && outEl.ValueKind == JsonValueKind.Number
                 ? outEl.GetInt32()
@@ -519,8 +565,10 @@ public sealed class OpenAiResponsesAgent : IStreamingAgent, IDisposable
 
         // The Responses API reports prompt-cache hits and reasoning spend in NESTED detail objects.
         // Surface them so consumers see real cache/reasoning counts (otherwise every cache hit reads 0).
-        var cachedTokens = TryReadNestedInt(usageEl, "input_tokens_details", "cached_tokens");
-        var reasoningTokens = TryReadNestedInt(usageEl, "output_tokens_details", "reasoning_tokens");
+        var inputDetails = ReadObject(usageEl, "input_tokens_details");
+        var reportedCached = ReadNonNegativeCount(inputDetails, "cached_tokens");
+        var cachedTokens = reportedCached is <= int.MaxValue ? (int)reportedCached.Value : 0;
+        var reasoningTokens = ReadOptionalInt(ReadObject(usageEl, "output_tokens_details"), "reasoning_tokens") ?? 0;
 
         usage = new Usage
         {
@@ -528,22 +576,74 @@ public sealed class OpenAiResponsesAgent : IStreamingAgent, IDisposable
             CompletionTokens = outputTokens,
             TotalTokens = totalTokens,
         }.WithTokenDetails(cachedTokens, reasoningTokens);
+
+        // Copilot counts writes inside input_tokens. Preserve them only when the read and write counts
+        // form a valid input partition; an omitted cached_tokens field cannot establish that partition.
+        if (
+            reportedInput is >= 0
+            && reportedCached is { } cached
+            && ReadNonNegativeCount(inputDetails, "cache_write_tokens") is { } writes
+            && writes <= inputTokens - cached
+        )
+        {
+            var write12h = ReadCacheWrite12h(inputDetails, writes);
+            if (writes == 0 && write12h is null)
+            {
+                // A conflicting or malformed split cannot prove there were no writes.
+                return true;
+            }
+
+            usage = usage with
+            {
+                InputTokenDetails = (usage.InputTokenDetails ?? new InputTokenDetails()) with
+                {
+                    ResponsesCacheWriteTokens = writes,
+                    ResponsesCacheWrite12hTokens = write12h,
+                },
+            };
+        }
+
         return true;
     }
 
-    private static int TryReadNestedInt(JsonElement parent, string objectProperty, string numberProperty)
+    private static long? ReadCacheWrite12h(JsonElement inputDetails, long writes)
     {
-        // Non-throwing: optional usage telemetry must never abort an otherwise valid stream just
-        // because a count is encoded in a way GetInt32() would reject (out-of-range / non-int number).
-        return
-            parent.TryGetProperty(objectProperty, out var nestedEl)
-            && nestedEl.ValueKind == JsonValueKind.Object
-            && nestedEl.TryGetProperty(numberProperty, out var valueEl)
-            && valueEl.ValueKind == JsonValueKind.Number
-            && valueEl.TryGetInt32(out var value)
-            ? value
-            : 0;
+        if (!inputDetails.TryGetProperty("cache_write_tokens_details", out var split))
+        {
+            return writes == 0 ? 0 : null;
+        }
+
+        var thirtyMinutes = ReadNonNegativeCount(split, "ttl_30m_tokens");
+        var twelveHours = ReadNonNegativeCount(split, "ttl_12h_tokens");
+        return thirtyMinutes is { } shortWrite && twelveHours == writes - shortWrite ? twelveHours : null;
     }
+
+    private static JsonElement ReadObject(JsonElement parent, string property) =>
+        parent.ValueKind == JsonValueKind.Object
+        && parent.TryGetProperty(property, out var child)
+        && child.ValueKind == JsonValueKind.Object
+            ? child
+            : default;
+
+    private static int? ReadOptionalInt(JsonElement parent, string property)
+    {
+        return
+            parent.ValueKind == JsonValueKind.Object
+            && parent.TryGetProperty(property, out var number)
+            && number.ValueKind == JsonValueKind.Number
+            && number.TryGetInt32(out var value)
+            ? value
+            : null;
+    }
+
+    private static long? ReadNonNegativeCount(JsonElement parent, string property) =>
+        parent.ValueKind == JsonValueKind.Object
+        && parent.TryGetProperty(property, out var number)
+        && number.ValueKind == JsonValueKind.Number
+        && number.TryGetInt64(out var value)
+        && value >= 0
+            ? value
+            : null;
 
     private sealed record PendingFunctionCall(
         string ItemId,

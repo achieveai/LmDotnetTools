@@ -88,6 +88,8 @@ public sealed class AgentHierarchyService(
     SubAgentScanCoverageCache scanCoverageCache
 )
 {
+    private static int s_relationFallbackWarningLogged;
+
     /// <summary>
     ///     Assembles one conversation's agent rows: the live sub-agent/workflow snapshot, unioned with the
     ///     durable tab index, projected through the collaboration hierarchy when it is enabled.
@@ -198,15 +200,18 @@ public sealed class AgentHierarchyService(
         // child the manager stops looking empty and a per-call gate would silently drop every recovered
         // row on the next call, since ordinary collaboration-off rows are never write-through-persisted
         // above):
-        //   - a live agent that is not a MultiTurnAgentLoop (Codex/Copilot CLI loops), or a
-        //     MultiTurnAgentLoop built with no SubAgentManager at all — it can never own an Agent-tool
-        //     child, so scanning on its behalf would only pay a store-wide cost on every hot poll for a
-        //     roster it structurally cannot have. Skip.
+        //   - a live MultiTurnAgentLoop built with no SubAgentManager at all — it can never own an
+        //     Agent-tool child, and no switch leaves one behind for it (a loop is only ever replaced by a
+        //     recreate, which hands the conversation to a new agent). Skip.
         //   - a live MultiTurnAgentLoop with collaboration ON — the write-through above (or the enriched
         //     persisted WorkflowRunRegistry tabs a few lines down) already accounts for every child that
         //     matters. Skip.
-        //   - everything else (no live agent at all, or a live collaboration-OFF MultiTurnAgentLoop with
-        //     a SubAgentManager) — the persisted roster is relevant, but is resolved through
+        //   - everything else (no live agent at all, a live collaboration-OFF MultiTurnAgentLoop with a
+        //     SubAgentManager, or a live agent that is not a MultiTurnAgentLoop at all) — the persisted
+        //     roster is relevant. A CLI agent (Claude/Codex/Copilot) owns no Agent-tool children itself,
+        //     but the API loop it replaced may have (#792): a provider switch onto a CLI arm recreates the
+        //     parent and stops that loop's children, and the saved rows are the only record of them. It is
+        //     resolved through
         //     GetOrScanPersistedSubAgentChildrenAsync below rather than scanned unconditionally: that
         //     helper caches the FIRST answer for this thread's process lifetime (via
         //     SubAgentScanCoverageCache, the one thing shared across the otherwise-fresh
@@ -214,16 +219,20 @@ public sealed class AgentHierarchyService(
         //     genuinely childless loop stops paying for a rescan on every 3-second poll, and a rehydrated
         //     loop's recovered roster survives every later poll — including the one right after it
         //     spawns a new child, when the manager stops looking empty.
-        var subAgentRosterRelevant = !isLive || loop is { Collaboration: null, SubAgentManager: not null };
+        var subAgentRosterRelevant =
+            !isLive || loop is null || loop is { Collaboration: null, SubAgentManager: not null };
         if (subAgentRosterRelevant)
         {
             // The cache entry is keyed on this owner alongside threadId (see SubAgentScanCoverageCache's
-            // remarks): the live SubAgentManager instance when one covers this thread, or the shared
-            // NoLiveManager sentinel otherwise. A mode/provider switch, pool eviction+reopen, or restart
-            // rehydration each construct a brand-new SubAgentManager, so the owner here changes and the
-            // cache is invalidated automatically — no recreation call site needs to remember to do it.
-            var owner = loop is { Collaboration: null, SubAgentManager: { } liveSubAgentManager }
-                ? liveSubAgentManager
+            // remarks): the live SubAgentManager instance when one covers this thread, the live agent
+            // itself when it is not a loop, or the shared NoLiveManager sentinel when nothing is live. A
+            // mode/provider switch, pool eviction+reopen, or restart rehydration each construct a
+            // brand-new agent, so the owner here changes and the cache is invalidated automatically — no
+            // recreation call site needs to remember to do it. For a live CLI agent that makes the scan
+            // run once per hydration, not on every poll: its own children never change the saved roster.
+            object owner =
+                loop is { Collaboration: null, SubAgentManager: { } liveSubAgentManager } ? liveSubAgentManager
+                : isLive && loop is null ? agent!
                 : SubAgentScanCoverageCache.NoLiveManager;
             // AsRetained() for the same reason the persisted WorkflowRunRegistry tabs below get it: a row
             // read back from storage describes an agent that is not running HERE. A child still in flight
@@ -245,7 +254,24 @@ public sealed class AgentHierarchyService(
 
         foreach (var tab in workflowRunRegistry.GetPersistedTabs(threadId))
         {
-            merged[(tab.Kind, tab.AgentId)] = tab;
+            // A tab is written through only while its parent loop is live and polled, so one saved while
+            // the child was still in flight reads back as interrupted. When the child's own saved row says
+            // how it actually ended (#792: stopped, parent_recreated), that is the newer fact; the tab
+            // keeps its hierarchy fields and takes the ending from the row. Only the same transcript's
+            // row counts: with collaboration off the root manager and a workflow controller number their
+            // children separately, so both can own an agent-1.
+            merged[(tab.Kind, tab.AgentId)] =
+                tab.Status == SubAgentSummary.InterruptedStatus
+                && merged.TryGetValue((tab.Kind, tab.AgentId), out var saved)
+                && saved.ThreadId == tab.ThreadId
+                && IsTerminal(saved.Status)
+                    ? tab with
+                    {
+                        Status = saved.Status,
+                        TerminalAtUtc = saved.TerminalAtUtc,
+                        FailureCode = saved.FailureCode,
+                    }
+                    : tab;
         }
 
         foreach (var tab in workflowTabs.Concat(summaries))
@@ -471,12 +497,11 @@ public sealed class AgentHierarchyService(
             ShapedReasoningEffort = s.ShapedReasoningEffort,
         };
 
-    /// <summary>
-    ///     Total cap for the persisted sub-agent scan. <see cref="IConversationStore"/> has
-    ///     no property index, so rebuilding a persisted child roster means scanning thread metadata; the
-    ///     cap bounds the work on a long-lived store rather than scanning it unboundedly per request.
-    /// </summary>
-    private const int SubAgentScanMaxThreads = 2000;
+    private static bool IsTerminal(string status) =>
+        status
+            is AgentCollaborationStatuses.Completed
+                or AgentCollaborationStatuses.Error
+                or AgentCollaborationStatuses.Stopped;
 
     /// <summary>
     ///     Returns the persisted Agent-tool child roster for <paramref name="threadId"/>, scanning the
@@ -494,6 +519,11 @@ public sealed class AgentHierarchyService(
         CancellationToken ct
     )
     {
+        if (store is IndexedConversationStore indexed)
+        {
+            return await indexed.ReadChildrenAsync(threadId, recursive: false, ct);
+        }
+
         if (scanCoverageCache.TryGetRecovered(threadId, owner, out var cached))
         {
             return cached;
@@ -505,7 +535,7 @@ public sealed class AgentHierarchyService(
     }
 
     /// <summary>
-    ///     Bounded, parent-filtered reconstruction of ordinary Agent-tool children from persisted
+    ///     Complete, parent-filtered reconstruction of ordinary Agent-tool children from persisted
     ///     <see cref="SubAgentProvenance"/> metadata — the pre-#244 flat-listing contract this restores
     ///     (see the call site in <see cref="BuildAsync"/>). Scoped to direct children of
     ///     <paramref name="threadId"/> only: unlike the recursive descendant reader
@@ -513,15 +543,16 @@ public sealed class AgentHierarchyService(
     ///     whole persisted graph, just this one conversation's own children.
     /// </summary>
     /// <remarks>
-    ///     <b>One call, deliberately — not a paging loop.</b>
+    ///     <b>One roster call, deliberately — not a paging loop.</b> A compact-capable store returns all
+    ///     parent links in that call and only the direct candidates are point-loaded. Other stores retain
+    ///     the complete metadata-listing fallback.
     ///     <see cref="IConversationStore.ListThreadsAsync(int, int, ConversationListOptions, CancellationToken)"/> is contractually "ordered by last updated
     ///     descending", so paging with a growing offset sorts on a column the live conversations being
     ///     scanned are mutating: a thread touched between two pages moves toward the front and pushes an
     ///     unread neighbour back across the offset boundary, where the next page skips it. The roster that
     ///     loses is then recorded in <see cref="SubAgentScanCoverageCache"/>, which holds its entries for
     ///     the process lifetime — so the skip outlives the scan that caused it. A single call has no
-    ///     boundary to shift across; one more than the cap is requested so a full result stays
-    ///     distinguishable from a truncated one. Kept identical to
+    ///     boundary to shift across and requests every eligible row. Kept identical to
     ///     <c>ConversationDescendantScanner.ScanAllPersistedSubAgentNodesAsync</c> on purpose: same store,
     ///     same hazard, and fixing one of the pair alone is how the other one gets forgotten.
     /// </remarks>
@@ -534,33 +565,59 @@ public sealed class AgentHierarchyService(
         // tenant - see SubAgentScanScope for why a principal is not available here and would be the
         // wrong thing to use if it were. A root with no tenant falls back to the unscoped overload
         // rather than guessing at a sentinel one.
+        logger.LogDebug("Reading complete persisted child roster for {ThreadId}", threadId);
         var scope = await SubAgentScanScope.ForRootAsync(store, threadId, ct);
+        if (store is IConversationRelationStore relations)
+        {
+            var links = await relations.ListSubAgentParentLinksAsync(ct);
+            var metadata = new List<ThreadMetadata>();
+            foreach (
+                var childId in links
+                    .Where(link => string.Equals(link.ParentThreadId, threadId, StringComparison.Ordinal))
+                    .Select(link => link.ThreadId)
+            )
+            {
+                var child = await store.LoadMetadataAsync(childId, ct);
+                if (child is not null && (scope is null || scope.Admits(child)))
+                {
+                    metadata.Add(child);
+                }
+            }
+
+            return
+            [
+                .. metadata
+                    .OrderByDescending(row => row.LastUpdated)
+                    .ThenByDescending(row => row.ThreadId, StringComparer.Ordinal)
+                    .Select(row => SubAgentProvenance.TryProject(row, threadId))
+                    .OfType<SubAgentSummary>(),
+            ];
+        }
+
+        if (Interlocked.Exchange(ref s_relationFallbackWarningLogged, 1) == 0)
+        {
+            logger.LogWarning(
+                "Conversation store {StoreType} does not implement {Capability}; persisted child discovery is falling back to full conversation listing",
+                store.GetType().Name,
+                nameof(IConversationRelationStore)
+            );
+        }
+
         var threads =
             (
                 scope is null
-                    ? await store.ListThreadsAsync(SubAgentScanMaxThreads + 1, 0, ct: ct)
-                    : await store.ListThreadsAsync(scope, SubAgentScanMaxThreads + 1, 0, ct: ct)
+                    ? await store.ListThreadsAsync(int.MaxValue, 0, ct: ct)
+                    : await store.ListThreadsAsync(scope, int.MaxValue, 0, ct: ct)
             ) ?? [];
 
-        var scanned = Math.Min(threads.Count, SubAgentScanMaxThreads);
         var found = new List<SubAgentSummary>();
-        for (var i = 0; i < scanned; i++)
+        foreach (var metadata in threads)
         {
-            var node = SubAgentProvenance.TryProject(threads[i], threadId);
+            var node = SubAgentProvenance.TryProject(metadata, threadId);
             if (node is not null)
             {
                 found.Add(node);
             }
-        }
-
-        if (threads.Count > SubAgentScanMaxThreads)
-        {
-            logger.LogWarning(
-                "Sub-agent scan for {ThreadId} stopped at the {MaxThreads}-thread cap; "
-                    + "children persisted beyond that point are not listed.",
-                threadId,
-                SubAgentScanMaxThreads
-            );
         }
 
         return found;

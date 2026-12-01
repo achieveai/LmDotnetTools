@@ -23,6 +23,55 @@ public class FileWorkspaceStoreTests
     }
 
     [Fact]
+    public async Task CreateAsync_ImageAndWorkingDir_PersistAndReachTheSandboxWorkspaceRef()
+    {
+        var dir = NewTempDir();
+        var created = await new FileWorkspaceStore(dir).CreateAsync(
+            new WorkspaceCreate
+            {
+                Name = "Imaged",
+                Image = " debian:bookworm-slim ",
+                WorkingDir = "  ",
+            }
+        );
+
+        // Re-read from disk, as the session-recreate path does, then build the create-time ref from it.
+        var reloaded = await new FileWorkspaceStore(dir).GetAsync(created.Id);
+        var reference = global::Program.BuildWorkspaceRef(created.Id, reloaded);
+
+        reloaded!.Image.Should().Be("debian:bookworm-slim");
+        reloaded.WorkingDir.Should().BeNull("a blank working directory means none");
+        reference.Image.Should().Be("debian:bookworm-slim");
+        reference.WorkingDir.Should().BeNull();
+
+        var scoped = await new FileWorkspaceStore(dir).CreateAsync(
+            new WorkspaceCreate { Name = "Scoped", WorkingDir = "agents/main" }
+        );
+        var scopedReloaded = await new FileWorkspaceStore(dir).GetAsync(scoped.Id);
+        global::Program.BuildWorkspaceRef(scoped.Id, scopedReloaded).WorkingDir.Should().Be("agents/main");
+        (await File.ReadAllTextAsync(Path.Combine(dir, "workspaces.json")))
+            .Should()
+            .NotContain("\"home\"", "the legacy key is read but never written back");
+    }
+
+    [Fact]
+    public async Task GetAsync_WorkspaceSavedUnderTheLegacyHomeKey_KeepsItsWorkingDir()
+    {
+        // A workspaces.json written before the gateway renamed "home" to "working directory".
+        var dir = NewTempDir();
+        _ = Directory.CreateDirectory(dir);
+        await File.WriteAllTextAsync(
+            Path.Combine(dir, "workspaces.json"),
+            """[{"id":"w-1","name":"Old","directoryRelPath":"old","marketplaces":[],"home":"wt/issue-1"}]"""
+        );
+
+        var reloaded = await new FileWorkspaceStore(dir).GetAsync("w-1");
+
+        reloaded!.WorkingDir.Should().Be("wt/issue-1");
+        global::Program.BuildWorkspaceRef("w-1", reloaded).WorkingDir.Should().Be("wt/issue-1");
+    }
+
+    [Fact]
     public async Task CreateAsync_UsesProvidedDirectory_WhenSupplied()
     {
         var store = new FileWorkspaceStore(NewTempDir());

@@ -13,6 +13,25 @@ const emit = defineEmits<{
 
 const inputText = ref('');
 
+/** Replaces the draft, e.g. with the old text of a message opened for "Edit in fork". */
+function setText(text: string): void {
+  inputText.value = text;
+}
+
+/** The current draft, as typed. */
+function getText(): string {
+  return inputText.value;
+}
+
+const textareaRef = ref<HTMLTextAreaElement | null>(null);
+
+/** Moves keyboard focus to the message box, e.g. after the control that held it was removed. */
+function focus(): void {
+  textareaRef.value?.focus();
+}
+
+defineExpose({ setText, getText, focus });
+
 function handleSubmit() {
   const text = inputText.value.trim();
   if (text && !props.disabled) {
@@ -43,6 +62,7 @@ function handleKeydown(event: KeyboardEvent) {
         <label class="sr-only" for="chat-message-input">Message</label>
         <textarea
           id="chat-message-input"
+          ref="textareaRef"
           v-model="inputText"
           :disabled="disabled"
           aria-describedby="chat-input-hint"

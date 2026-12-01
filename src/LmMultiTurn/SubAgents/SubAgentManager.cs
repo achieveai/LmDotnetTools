@@ -155,6 +155,28 @@ public sealed class SubAgentManager : IAsyncDisposable
     internal Func<SubAgentState, RunCompletedMessage, Task>? BeforeClassifyingRunCompletionForTest;
 
     /// <summary>
+    /// TEST-ONLY seam, fired in the run monitor after a <see cref="RunCompletedMessage"/> has settled the
+    /// run and released the run-transition gate, but before its completion side effects run. Null in
+    /// production. A child paused here is already terminal yet still owes its parent its answer, so it
+    /// must not be released or unloaded (#830); from outside, that window is too short to hit.
+    /// </summary>
+    internal Func<SubAgentState, RunCompletedMessage, Task>? AfterSettlingRunCompletionForTest;
+
+    /// <summary>
+    /// TEST-ONLY seam, fired in an idle release (#830) after the child's loop is disposed and before its
+    /// stand-in is installed. Null in production. A viewer whose stream that dispose ended decides here
+    /// whether to wait for a rebuilt loop, with only the release's restart signal to go on; from outside,
+    /// the stand-in's install almost always lands first.
+    /// </summary>
+    internal Func<SubAgentState, Task>? AfterReleaseDisposeForTest;
+
+    /// <summary>
+    /// TEST-ONLY seam, fired by <see cref="SubscribeToAgentAcrossRestartsAsync"/> with what it decided
+    /// when the instance it followed ended its stream. Null in production.
+    /// </summary>
+    internal Action<ObservationContinuation>? ObservationDecidedForTest;
+
+    /// <summary>
     /// Ceiling for awaiting a background task this manager no longer wants to wait on unboundedly
     /// (#373, widened in the #396 review pass): <see cref="DisposeAsync"/>'s per-agent teardown loop
     /// (RunTask/MonitorTask, and the spawn pump itself), and <see cref="CleanupFailedSpawnAsync"/>'s
@@ -176,6 +198,14 @@ public sealed class SubAgentManager : IAsyncDisposable
     private readonly ConcurrentDictionary<string, string> _namesToIds = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _concurrencyGate;
     private int _disposeStarted;
+
+    // Set by TryQuiesce once the pool has decided to unload this conversation (#830): from then on no
+    // message or spawn is accepted, as the disposal that follows would refuse them. _messagesInFlight
+    // and _spawnsStarting (queued spawns the pump has dequeued but not yet registered) count the work
+    // TryQuiesce must wait out. All guarded by _spawnQueue.
+    private bool _quiesced;
+    private int _messagesInFlight;
+    private int _spawnsStarting;
 
     // Defer-queue for spawns that arrive when the concurrency pool is full: rather than REJECTING a
     // spawn with "Max concurrent reached", SpawnAsync enqueues it here and a single background pump
@@ -246,6 +276,14 @@ public sealed class SubAgentManager : IAsyncDisposable
     internal TimeSpan? TestPerAgentBackgroundTaskDisposeCeiling { get; set; }
 
     /// <summary>
+    /// The <see cref="SubAgentSnapshot.FailureCode"/> that <see cref="DisposeAsync"/> stamps on a child
+    /// still running at disposal. Defaults to <see cref="SubAgentFailureCodes.HostShutdown"/>; a host
+    /// that disposes this manager for another reason sets it first, so the child says why it stopped
+    /// (e.g. <see cref="SubAgentFailureCodes.ParentRecreated"/> when the parent's agent is replaced).
+    /// </summary>
+    public string ShutdownFailureCode { get; set; } = SubAgentFailureCodes.HostShutdown;
+
+    /// <summary>
     /// The parent agent's handle on the collaboration, or null when collaboration is off. Null is the
     /// feature gate: every collaboration branch in this manager is skipped and the legacy behaviour —
     /// per-manager limits only, one ordinary nesting level, no directory — is unchanged.
@@ -293,7 +331,10 @@ public sealed class SubAgentManager : IAsyncDisposable
     /// <summary>
     /// The parent's prompt-caching mode, inherited by sub-agents whose template leaves it
     /// <see cref="PromptCachingMode.Off" /> (see <c>ResolveSubAgentOptions</c>) — without it a delegate
-    /// re-bills its whole history as uncached input on every model call.
+    /// re-bills its whole history as uncached input on every model call. An inherited
+    /// <see cref="PromptCachingMode.AutoOneHour" /> parent gives its sub-agents 5 minutes
+    /// (<see cref="PromptCachingMode.Auto" />): a delegate is short-lived, so the 1-hour write premium would not be
+    /// repaid. A template that sets <see cref="PromptCachingMode.AutoOneHour" /> itself keeps it.
     /// </summary>
     /// <remarks>
     /// An init property rather than a constructor parameter on purpose: this type ships in a NuGet package,
@@ -535,6 +576,15 @@ public sealed class SubAgentManager : IAsyncDisposable
             _ = parent.Directory.TryUpdateStatus(agentId, status);
         }
     }
+
+    /// <summary>The directory's word for a finished status; anything not finished reads as stopped.</summary>
+    private static string ToCollaborationStatus(SubAgentStatus status) =>
+        status switch
+        {
+            SubAgentStatus.Completed => AgentCollaborationStatuses.Completed,
+            SubAgentStatus.Error => AgentCollaborationStatuses.Error,
+            _ => AgentCollaborationStatuses.Stopped,
+        };
 
     /// <summary>
     /// Withdraws a sub-agent from admission and returns its capacity slot — to the collaboration when
@@ -811,6 +861,13 @@ public sealed class SubAgentManager : IAsyncDisposable
     internal SubAgentInstrumentation? Instrumentation => _options.Instrumentation;
 
     /// <summary>
+    /// The templates this manager's <c>Agent</c> tool lists (<see cref="SubAgentOptions.ListedTemplates"/>, asked for
+    /// this manager's parent thread), or null for every template. <see cref="SubAgentToolProvider"/> reads it once per
+    /// build of its surface; the host returns the same instance until the list changes.
+    /// </summary>
+    internal TemplateListing? ListedTemplates => _options.ListedTemplates?.Invoke(_parentAgent.ThreadId);
+
+    /// <summary>
     /// The usage ledger this manager relays descendant usage into, when the sink it was given is one —
     /// the owning loop's <c>UsageLedger</c>, which for a root loop is the conversation's single ledger.
     /// Exposed read-only so <see cref="SubAgentToolProvider"/> can render a per-agent VIEW of it in a
@@ -1018,7 +1075,14 @@ public sealed class SubAgentManager : IAsyncDisposable
                 // Nobody awaits the completion on the background path; observe any fault
                 // so it never surfaces as an UnobservedTaskException.
                 ObserveCompletionFaults(state);
-                return SerializeSpawnReceipt(agentId, effectiveName, templateName, "spawned", state.SpawnCapability);
+                return SerializeSpawnReceipt(
+                    agentId,
+                    effectiveName,
+                    templateName,
+                    "spawned",
+                    state.SpawnCapability,
+                    state.EffectiveModelId
+                );
             }
 
             // Synchronous: block until the run completes and return its final answer.
@@ -1056,12 +1120,12 @@ public sealed class SubAgentManager : IAsyncDisposable
                 RunInBackground = runInBackground,
                 CallerCancellation = runInBackground ? CancellationToken.None : ct,
                 FinalReportGate = reportGate,
-                SpawnCapability = ProjectSpawnCapability(template, addTools, removeTools),
+                SpawnCapability = ProjectSpawnCapability(template, addTools, removeTools, model),
             };
 
             lock (_spawnQueue)
             {
-                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposeStarted) != 0, this);
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposeStarted) != 0 || _quiesced, this);
                 if (_queuedSpawns.Count >= _options.MaxQueuedSubAgents)
                 {
                     throw new SubAgentQueueFullException(_options.MaxQueuedSubAgents);
@@ -1098,7 +1162,14 @@ public sealed class SubAgentManager : IAsyncDisposable
             // The background caller returns now with a "queued" receipt and never awaits StateReady, so
             // observe a potential start-failure fault on it to avoid an UnobservedTaskException.
             ObserveTaskFault(queued.StateReady.Task);
-            return SerializeSpawnReceipt(agentId, effectiveName, templateName, "queued", queued.SpawnCapability);
+            return SerializeSpawnReceipt(
+                agentId,
+                effectiveName,
+                templateName,
+                "queued",
+                queued.SpawnCapability,
+                effectiveModel: null
+            );
         }
 
         // Foreground (blocking) queued spawn: wait for the pump to create+start the agent, then await
@@ -1215,7 +1286,7 @@ public sealed class SubAgentManager : IAsyncDisposable
             // DisposeAsync already enumerated the registry.
             lock (_spawnQueue)
             {
-                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposeStarted) != 0, this);
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposeStarted) != 0 || _quiesced, this);
                 _agents[agentId] = state;
                 if (!string.IsNullOrWhiteSpace(effectiveName))
                 {
@@ -1396,7 +1467,12 @@ public sealed class SubAgentManager : IAsyncDisposable
 
             using (reportReservation)
             {
-                RemoveQueuedSpawn(queued);
+                lock (_spawnQueue)
+                {
+                    RemoveQueuedSpawn(queued);
+                    _spawnsStarting++;
+                }
+
                 var gateGuard = new GateReleaseGuard();
                 try
                 {
@@ -1440,6 +1516,13 @@ public sealed class SubAgentManager : IAsyncDisposable
                     );
                     queued.FinalReportGate?.Fail();
                     _ = queued.StateReady.TrySetException(ex);
+                }
+                finally
+                {
+                    lock (_spawnQueue)
+                    {
+                        _spawnsStarting--;
+                    }
                 }
             }
         }
@@ -1514,7 +1597,9 @@ public sealed class SubAgentManager : IAsyncDisposable
     /// #671: identity and status alone cannot tell a dispatcher whether the delegate can do the work,
     /// so the receipt also carries the delegate's effective tools, whether it may sub-delegate, the
     /// live capacity its next spawn competes for, and any capability the spawn asked for and did not
-    /// get. Mismatch fields are OMITTED when there is nothing to report, so an ordinary receipt stays
+    /// get. <c>model</c> is the model the delegate actually runs on, so a caller that named another id
+    /// (dropped as unknown, or beaten by a resolved tier) cannot report the one it asked for; it is
+    /// omitted for a queued spawn, whose model is not resolved until the pump starts it. Mismatch fields are OMITTED when there is nothing to report, so an ordinary receipt stays
     /// small and a present field always means something happened. Delegation and capacity are omitted
     /// rather than invented when the manager runs without a collaboration, where neither exists.
     /// </remarks>
@@ -1523,7 +1608,8 @@ public sealed class SubAgentManager : IAsyncDisposable
         string name,
         string templateName,
         string status,
-        SpawnCapabilityRecord capability
+        SpawnCapabilityRecord capability,
+        string? effectiveModel
     )
     {
         var child = GetChildCollaboration(agentId);
@@ -1539,6 +1625,11 @@ public sealed class SubAgentManager : IAsyncDisposable
             // question a dispatcher asks on every spawn, and a missing answer reads as "maybe".
             ["can_delegate"] = child?.CanDelegate ?? false,
         };
+
+        if (!string.IsNullOrWhiteSpace(effectiveModel))
+        {
+            receipt["model"] = effectiveModel;
+        }
 
         if (child is not null && Collaboration is { } parent)
         {
@@ -1566,6 +1657,11 @@ public sealed class SubAgentManager : IAsyncDisposable
         if (capability.EmptyInheritedToolset)
         {
             receipt[SpawnCapabilityCodes.EmptyInheritedToolset] = true;
+        }
+
+        if (capability.UnknownModel is { } unknownModel)
+        {
+            receipt[SpawnCapabilityCodes.UnknownModel] = unknownModel;
         }
 
         if (capability.NextAction is { } nextAction)
@@ -1952,8 +2048,33 @@ public sealed class SubAgentManager : IAsyncDisposable
     )
     {
         ArgumentNullException.ThrowIfNull(message);
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposeStarted) != 0, this);
+        lock (_spawnQueue)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposeStarted) != 0 || _quiesced, this);
+            _messagesInFlight++;
+        }
 
+        try
+        {
+            return await ContinueAgentAsync(target, message, runInBackground, ct, reportGate);
+        }
+        finally
+        {
+            lock (_spawnQueue)
+            {
+                _messagesInFlight--;
+            }
+        }
+    }
+
+    private async Task<string> ContinueAgentAsync(
+        string target,
+        IMessage message,
+        bool runInBackground,
+        CancellationToken ct,
+        FinalReportCompletionGate? reportGate
+    )
+    {
         var messageLength = (message as ICanGetText)?.GetText()?.Length ?? 0;
         var agentId = ResolveAgentId(target);
         if (_queuedSpawns.TryGetValue(agentId, out _))
@@ -2058,7 +2179,7 @@ public sealed class SubAgentManager : IAsyncDisposable
 
     /// <summary>
     /// Attempts to deliver out-of-band context (a sandbox-discovered directory <c>CLAUDE.md</c>/
-    /// <c>AGENTS.md</c>) into a currently-running sub-agent identified by id or caller-supplied name.
+    /// <c>AGENTS.md</c>) into a currently-running sub-agent identified by its scoped transcript thread id.
     /// Implements the running-branch half of <see cref="ISubAgentContextSink"/>: it delivers ONLY into a
     /// genuinely-running loop under a side-effect-free inject lease, and NEVER restarts a finished run,
     /// mutates the parent-relay preference, or relays a spurious completion. A target that is not safely
@@ -2078,10 +2199,13 @@ public sealed class SubAgentManager : IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(messages);
 
-        if (!TryResolveAgentId(agentId, out var resolvedId) || !_agents.TryGetValue(resolvedId, out var state))
+        if (
+            !SubAgentThreadIds.TryGetAgentId(agentId, out var resolvedId)
+            || !_agents.TryGetValue(resolvedId, out var state)
+            || !string.Equals(state.Agent.ThreadId, agentId, StringComparison.Ordinal)
+        )
         {
-            // Not one of this sink's sub-agents (unknown id/name, or a pre-registration race). The caller
-            // keeps looking / drops without marking-seen so a gateway redelivery can still route it.
+            // Ordinal ids and names are not unique across roots sharing a sandbox session.
             return SubAgentContextDeliveryResult.NotOwned;
         }
 
@@ -2095,13 +2219,19 @@ public sealed class SubAgentManager : IAsyncDisposable
 
         try
         {
-            var injectCancelledByLifecycle = await InjectIntoRunningLoopAsync(state, messages, ct);
-
-            // A lifecycle cancel means a terminal disposal began mid-send, so the send did not land: drop
-            // the context. Unlike SendMessageAsync, a context delivery does NOT re-evaluate into a restart.
-            return injectCancelledByLifecycle
-                ? SubAgentContextDeliveryResult.TargetNotDeliverable
-                : SubAgentContextDeliveryResult.Delivered;
+            if (state.Agent is not IContextNotificationSink sink)
+            {
+                return SubAgentContextDeliveryResult.TargetNotDeliverable;
+            }
+            using var linkedCts = state.LinkLifecycleToken(ct);
+            foreach (var message in messages)
+            {
+                if (message is not NotifyMessage notify || !await sink.TryAppendContextAsync(notify, linkedCts.Token))
+                {
+                    return SubAgentContextDeliveryResult.TargetNotDeliverable;
+                }
+            }
+            return SubAgentContextDeliveryResult.Delivered;
         }
         finally
         {
@@ -2203,10 +2333,11 @@ public sealed class SubAgentManager : IAsyncDisposable
     }
 
     /// <summary>
-    /// Restarts a finished (completed/error/stopped) sub-agent's run with a new message.
+    /// Restarts a finished (completed/error/stopped) sub-agent's run with a new message, or with none to
+    /// only rebuild its loop from its transcript (<see cref="TryResolveToolCallAsync"/>).
     /// On success the new monitor owns the concurrency gate; on failure the gate is released.
     /// </summary>
-    private async Task RestartRunAsync(SubAgentState state, IMessage message, CancellationToken ct)
+    private async Task RestartRunAsync(SubAgentState state, IMessage? message, CancellationToken ct)
     {
         if (!await _concurrencyGate.WaitAsync(TimeSpan.FromSeconds(5), ct))
         {
@@ -2416,7 +2547,10 @@ public sealed class SubAgentManager : IAsyncDisposable
             // Re-subscribe BEFORE sending to avoid subscribe-after-send race
             state.MonitorTask = MonitorSubAgentAsync(state, gateGuard, runGeneration, cts.Token);
 
-            _ = await state.Agent.SendAsync([message], ct: ct);
+            if (message is not null)
+            {
+                _ = await state.Agent.SendAsync([message], ct: ct);
+            }
 
             // Publish Running as the final step of the restart transition, but skip it if the restarted
             // run already completed-and-disposed (a fast run can finish before this line executes):
@@ -2427,17 +2561,28 @@ public sealed class SubAgentManager : IAsyncDisposable
             // Running while the directory still said "completed" would make the agent look terminal to
             // every other agent in the hierarchy, and a steer addressed to it would be refused for as
             // long as the restarted run lasted.
+            long? runningEpoch = null;
             await state.RunTransition.WaitAsync(ct);
             try
             {
                 if (state.TryArmRunning(runGeneration))
                 {
                     SyncCollaborationStatus(state.AgentId, AgentCollaborationStatuses.Running);
+                    runningEpoch = state.LifecycleEpoch;
                 }
             }
             finally
             {
                 _ = state.RunTransition.Release();
+            }
+
+            // Without this a host that dies during this run leaves the record saying the PREVIOUS run
+            // finished, and a rebuilt parent would restore the child as finished over a transcript that
+            // ends mid-run (#868). Not awaited: a slow store must not hold up the caller, the write logs
+            // its own failure, and its epoch guard keeps it from overwriting a later terminal push.
+            if (runningEpoch is { } epoch)
+            {
+                _ = PersistLifecycleStateAsync(state, epoch);
             }
 
             _logger.LogInformation(
@@ -2693,7 +2838,9 @@ public sealed class SubAgentManager : IAsyncDisposable
             // teardown use, with NO elapsed-time heuristic: a restart/teardown (a)/(b)/(d) yields
             // AwaitReplacement (wait for the definitive signal, however long the dispose+cleanup takes); a
             // drop (c) yields EndStream so the socket closes and the client reconnects + replays.
-            if (state.DecideAfterStreamEnd(replaced) == ObservationContinuation.EndStream)
+            var decision = state.DecideAfterStreamEnd(replaced);
+            ObservationDecidedForTest?.Invoke(decision);
+            if (decision == ObservationContinuation.EndStream)
             {
                 yield break;
             }
@@ -3148,14 +3295,14 @@ public sealed class SubAgentManager : IAsyncDisposable
             //
             // BOUNDED for the same reason every other await on this path is: a slow or wedged store must
             // degrade host shutdown into a logged warning, never hang it. A push abandoned by that bound
-            // (or swallowed inside PersistTerminalStateAsync) leaves disk still saying `running`, which
+            // (or swallowed inside PersistLifecycleStateAsync) leaves disk still saying `running`, which
             // is acceptable ONLY because the read side is the backstop: a persisted in-flight child with
             // no live in-memory state is projected as interrupted rather than running
             // (SubAgentSummary.AsRetained, applied to the persisted roster in AgentHierarchyService).
-            if (state.TryMarkStoppedAtShutdown(SubAgentFailureCodes.HostShutdown, out var shutdownEpoch))
+            if (state.TryMarkStoppedAtShutdown(ShutdownFailureCode, out var shutdownEpoch))
             {
                 await AwaitBoundedTaskAsync(
-                    PersistTerminalStateAsync(state, shutdownEpoch),
+                    PersistLifecycleStateAsync(state, shutdownEpoch),
                     $"terminal status push for sub-agent {state.AgentId}",
                     "disposal"
                 );
@@ -3252,13 +3399,7 @@ public sealed class SubAgentManager : IAsyncDisposable
         // that never ran, which is not in _agents at all — is stopped by disposal.
         var terminalStatuses = _agents.Values.ToDictionary(
             state => state.AgentId,
-            state =>
-                state.Status switch
-                {
-                    SubAgentStatus.Completed => AgentCollaborationStatuses.Completed,
-                    SubAgentStatus.Error => AgentCollaborationStatuses.Error,
-                    _ => AgentCollaborationStatuses.Stopped,
-                },
+            state => ToCollaborationStatus(state.Status),
             StringComparer.Ordinal
         );
 
@@ -3630,11 +3771,8 @@ public sealed class SubAgentManager : IAsyncDisposable
         // does not validate, DROP it (log once) and fall through to tier/parent resolution exactly as if
         // no override had been given. With no validator (the default) the override passes through
         // unchanged, so every non-host consumer keeps the previous behavior.
-        if (
-            !string.IsNullOrWhiteSpace(modelOverride)
-            && _options.ModelOverrideValidator is { } isKnownModel
-            && !isKnownModel(modelOverride)
-        )
+        var unknownModel = UnknownModelOverride(modelOverride);
+        if (unknownModel is not null)
         {
             _logger.LogWarning(
                 "Sub-agent {AgentId} requested unknown model override {ModelOverride}; ignoring it and "
@@ -3744,7 +3882,10 @@ public sealed class SubAgentManager : IAsyncDisposable
                 TestOwnedProviderOverride?.Invoke(agentId, template),
                 // A substituted agent has no registered handlers to read, so the receipt reports the
                 // PROJECTED toolset and says so rather than claiming a surface that was never built.
-                ProjectSpawnCapability(template, addTools, removeTools),
+                ProjectSpawnCapability(template, addTools, removeTools, model: null) with
+                {
+                    UnknownModel = unknownModel,
+                },
                 BuildRouting(
                     template,
                     modelOverride,
@@ -3791,7 +3932,8 @@ public sealed class SubAgentManager : IAsyncDisposable
             addTools,
             removeTools,
             _options.RequiredToolNames,
-            _parentToolNames
+            _parentToolNames,
+            _options.CompanionToolNames
         );
 
         IStreamingAgent providerAgent;
@@ -3961,7 +4103,12 @@ public sealed class SubAgentManager : IAsyncDisposable
                     continue;
                 }
 
-                _ = registry.AddFunction(contract, handler, "ParentTools");
+                // The host may hand this child its own version of the tool; only a tool that passed the
+                // filter above is ever offered, so an override can replace an inherited tool, never add one.
+                var own = await OverrideInheritedToolAsync(agentId, contract, handler).ConfigureAwait(false);
+                _ = own is not null
+                    ? registry.AddProvider(own)
+                    : registry.AddFunction(contract, handler, "ParentTools");
                 inheritedToolNames.Add(contract.Name);
             }
 
@@ -4029,12 +4176,12 @@ public sealed class SubAgentManager : IAsyncDisposable
                 registry,
                 threadId: ChildThreadId(agentId),
                 // Explicit tool-control overload: a child gets both browser-hosted client tools unless
-                // the host opted the question tool out (unattended runs), but this overload is used
+                // the host opted them out (unattended or headless runs), but this overload is used
                 // regardless because the back-compat one has no descendantQuestionSink parameter — the
                 // child's questions must route to this manager's sink rather than the child's own
                 // persist-and-publish path.
                 includeAskUserQuestionTool: _options.IncludeAskUserQuestionTool,
-                includeNotifyClientTool: true,
+                includeNotifyClientTool: _options.IncludeNotifyClientTool,
                 systemPrompt: template.SystemPrompt,
                 defaultOptions: defaultOptions,
                 maxTurnsPerRun: template.MaxTurnsPerRun,
@@ -4058,6 +4205,8 @@ public sealed class SubAgentManager : IAsyncDisposable
                 PendingQuestionObserver = PendingQuestionObserver is null
                     ? null
                     : new ScopedPendingQuestionObserver(PendingQuestionObserver, agentName: spawnName ?? template.Name),
+                // A child works in its parent's sandbox, so its large output is saved to the same place.
+                ToolOutputSpill = (_parentAgent as MultiTurnAgentBase)?.ToolOutputSpill,
             };
 
             // #635/#638/#644: an add_tools entry that matched no parent tool, a remove_tools entry that
@@ -4072,7 +4221,10 @@ public sealed class SubAgentManager : IAsyncDisposable
                 enabledSet,
                 inheritedToolNames,
                 childLoop.RegisteredToolNames
-            );
+            ) with
+            {
+                UnknownModel = unknownModel,
+            };
 
             WarnAboutSpawnCapability(agentId, template, capability);
 
@@ -4171,7 +4323,10 @@ public sealed class SubAgentManager : IAsyncDisposable
     /// <c>stop_reason=max_tokens</c>. Prompt caching inherits too: a template left at
     /// <see cref="PromptCachingMode.Off"/> (the default, so indistinguishable from "unset") takes the
     /// parent's <paramref name="parentPromptCaching"/> — otherwise a delegate re-bills its whole history
-    /// as uncached input on every call. Any other template option fields are preserved. Returns null only
+    /// as uncached input on every call. An inherited <see cref="PromptCachingMode.AutoOneHour"/> becomes
+    /// <see cref="PromptCachingMode.Auto"/> (5 minutes), because a short-lived delegate would not repay the
+    /// 1-hour write premium; a template that sets <see cref="PromptCachingMode.AutoOneHour"/> itself keeps
+    /// it. Any other template option fields are preserved. Returns null only
     /// when nothing is available anywhere AND the template carried no options, so the previous
     /// "inherit the provider's own defaults" behavior is unchanged when there is genuinely nothing to set.
     /// </summary>
@@ -4220,7 +4375,12 @@ public sealed class SubAgentManager : IAsyncDisposable
 
         if (inheritCaching)
         {
-            resolved = resolved with { PromptCaching = parentPromptCaching };
+            // A delegate is short-lived, so the 1-hour write premium would not be repaid: it stays on 5 minutes.
+            resolved = resolved with
+            {
+                PromptCaching =
+                    parentPromptCaching == PromptCachingMode.AutoOneHour ? PromptCachingMode.Auto : parentPromptCaching,
+            };
         }
 
         return resolved;
@@ -4252,13 +4412,20 @@ public sealed class SubAgentManager : IAsyncDisposable
     /// nothing is now reported by <see cref="BuildSpawnCapabilityRecord"/> rather than
     /// passing quietly (#623's lesson).
     /// </para>
+    /// <para>
+    /// <paramref name="companionTools"/> (<see cref="SubAgentOptions.CompanionToolNames"/>) apply after the
+    /// required-tools union, so a required key brings its companions too. A companion the spawn's
+    /// <paramref name="removeTools"/> names stays out: an explicit removal wins over an implied grant. So
+    /// does one missing from <paramref name="inheritableToolNames"/> (when given): the parent cannot grant it.
+    /// </para>
     /// </remarks>
     internal static HashSet<string>? BuildEnabledToolSet(
         IReadOnlyList<string>? templateEnabledTools,
         string[]? addTools,
         string[]? removeTools,
         IReadOnlyCollection<string>? requiredTools = null,
-        IReadOnlyCollection<string>? inheritableToolNames = null
+        IReadOnlyCollection<string>? inheritableToolNames = null,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? companionTools = null
     )
     {
         if (templateEnabledTools == null && addTools == null && removeTools == null)
@@ -4322,6 +4489,32 @@ public sealed class SubAgentManager : IAsyncDisposable
             }
         }
 
+        if (companionTools is { Count: > 0 } && result is not null)
+        {
+            foreach (var (tool, companions) in companionTools)
+            {
+                if (!result.Contains(tool))
+                {
+                    continue;
+                }
+
+                foreach (var companion in companions)
+                {
+                    // A companion the parent lacks would never materialize, yet it would still read as part of the
+                    // base set, so a remove_tools naming it would stop reporting that it withheld nothing.
+                    if (
+                        (
+                            inheritableToolNames is null
+                            || inheritableToolNames.Contains(companion, StringComparer.Ordinal)
+                        ) && (removeTools is null || !removeTools.Contains(companion, StringComparer.Ordinal))
+                    )
+                    {
+                        _ = result.Add(companion);
+                    }
+                }
+            }
+        }
+
         return result;
     }
 
@@ -4341,6 +4534,39 @@ public sealed class SubAgentManager : IAsyncDisposable
     {
         var trimmed = tool?.Trim();
         return trimmed is "*" or "*:*";
+    }
+
+    /// <summary>
+    /// The child's own version of one inherited tool from <see cref="SubAgentOptions.InheritedToolOverride"/>, or
+    /// null to inherit the parent's function. A host exception is logged and also yields null: a host fault
+    /// never fails a spawn. No caller token reaches a spawn, so the host's own timeout is just another failure.
+    /// </summary>
+    private async ValueTask<IFunctionProvider?> OverrideInheritedToolAsync(
+        string agentId,
+        FunctionContract contract,
+        ToolHandler handler
+    )
+    {
+        if (_options.InheritedToolOverride is not { } inheritedToolOverride)
+        {
+            return null;
+        }
+
+        try
+        {
+            return await inheritedToolOverride(new InheritedTool(agentId, contract, handler), CancellationToken.None)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "Inherited tool override failed for sub-agent {AgentId} tool {ToolName}; it inherits the parent's tool",
+                agentId,
+                contract.Name
+            );
+            return null;
+        }
     }
 
     /// <summary>
@@ -4558,7 +4784,8 @@ public sealed class SubAgentManager : IAsyncDisposable
     private SpawnCapabilityRecord ProjectSpawnCapability(
         SubAgentTemplate template,
         string[]? addTools,
-        string[]? removeTools
+        string[]? removeTools,
+        string? model
     )
     {
         var enabledSet = BuildEnabledToolSet(
@@ -4566,7 +4793,8 @@ public sealed class SubAgentManager : IAsyncDisposable
             addTools,
             removeTools,
             _options.RequiredToolNames,
-            _parentToolNames
+            _parentToolNames,
+            _options.CompanionToolNames
         );
 
         string[] projected = [.. _parentToolNames.Where(name => InheritsParentTool(name, enabledSet, out _))];
@@ -4578,8 +4806,20 @@ public sealed class SubAgentManager : IAsyncDisposable
             enabledSet,
             projected,
             effectiveToolNames: null
-        );
+        ) with
+        {
+            UnknownModel = UnknownModelOverride(model),
+        };
     }
+
+    /// <summary>
+    /// The <paramref name="model"/> override itself when the host's validator rejects it, else null.
+    /// One check shared by spawn-time routing and the queued receipt, so both name the same id.
+    /// </summary>
+    private string? UnknownModelOverride(string? model) =>
+        !string.IsNullOrWhiteSpace(model) && _options.ModelOverrideValidator is { } isKnownModel && !isKnownModel(model)
+            ? model
+            : null;
 
     /// <summary>
     /// Emits the operator log lines for a resolved <see cref="SpawnCapabilityRecord"/>. Purely a
@@ -4707,7 +4947,8 @@ public sealed class SubAgentManager : IAsyncDisposable
             addTools,
             removeTools: null,
             requiredTools: null,
-            _parentToolNames
+            _parentToolNames,
+            _options.CompanionToolNames
         );
 
         if (beforeRemoval is null)
@@ -4817,6 +5058,11 @@ public sealed class SubAgentManager : IAsyncDisposable
         // parked run's OWN completion, dequeued after the answer already emptied the deferred registry.
         // Reset per run, alongside the accumulators above.
         var latchedThisRun = false;
+
+        // Whether this monitor holds a SubAgentState.BeginCompletionEffects reservation: taken BEFORE a
+        // transition can settle the run and held until the run's completion side effects are done, so no
+        // instant shows a settled child that still owes them (#830). Released in the finally on any exit.
+        var completionEffectsReserved = false;
 
         try
         {
@@ -5052,6 +5298,8 @@ public sealed class SubAgentManager : IAsyncDisposable
                             gateGuard.ReleaseOnce(_concurrencyGate);
                         }
 
+                        state.BeginCompletionEffects();
+                        completionEffectsReserved = true;
                         sideEffects = await HandleRunCompletionAsync(
                             state,
                             rcm,
@@ -5065,6 +5313,11 @@ public sealed class SubAgentManager : IAsyncDisposable
                     finally
                     {
                         _ = state.RunTransition.Release();
+                    }
+
+                    if (AfterSettlingRunCompletionForTest is { } afterSettle)
+                    {
+                        await afterSettle(state, rcm);
                     }
 
                     // Performed OFF the run-transition gate, deliberately. Everything above is the
@@ -5130,6 +5383,9 @@ public sealed class SubAgentManager : IAsyncDisposable
                         }
                     }
 
+                    completionEffectsReserved = false;
+                    state.EndCompletionEffects();
+
                     lastTextContent = null;
                     textGenerationId = null;
                     sawModelOutput = false;
@@ -5155,6 +5411,12 @@ public sealed class SubAgentManager : IAsyncDisposable
             // that publish must observe this generation's terminal record and refuse to overwrite Error
             // with Running (which would advertise a dead run).
             processingReportGate?.Fail();
+            if (!completionEffectsReserved)
+            {
+                state.BeginCompletionEffects();
+                completionEffectsReserved = true;
+            }
+
             var faulted = state.MarkRunFaulted(runGeneration);
             state.SendToParentError = $"Monitor failed: {ex.Message}";
             _logger.LogError(ex, "Error monitoring sub-agent {AgentId}", state.AgentId);
@@ -5194,6 +5456,10 @@ public sealed class SubAgentManager : IAsyncDisposable
             // needs releasing. ReleaseOnce is idempotent, so this is a no-op when
             // a completion already released it.
             gateGuard.ReleaseOnce(_concurrencyGate);
+            if (completionEffectsReserved)
+            {
+                state.EndCompletionEffects();
+            }
         }
     }
 
@@ -5215,6 +5481,7 @@ public sealed class SubAgentManager : IAsyncDisposable
         {
             var reportGate = state.FinalReportGate;
             using var reservation = reportGate?.ReserveWork();
+            long? reactivatedEpoch = null;
             try
             {
                 await state.RunTransition.WaitAsync(ct);
@@ -5227,6 +5494,7 @@ public sealed class SubAgentManager : IAsyncDisposable
                         state.ResetCompletionIfFinished();
                         state.ResetLifecycleCts();
                         state.ReactivateCurrentEpoch();
+                        reactivatedEpoch = state.LifecycleEpoch;
                     }
 
                     SyncCollaborationStatus(state.AgentId, AgentCollaborationStatuses.Running);
@@ -5240,6 +5508,13 @@ public sealed class SubAgentManager : IAsyncDisposable
             {
                 reportGate?.Fail();
                 throw;
+            }
+
+            // A warm loop restarting on its own (a direct input or a delayed tool result) is running again
+            // too, recorded for the same reason and in the same unawaited way as in RestartRunAsync (#868).
+            if (reactivatedEpoch is { } epoch)
+            {
+                _ = PersistLifecycleStateAsync(state, epoch);
             }
         };
     }
@@ -5344,7 +5619,7 @@ public sealed class SubAgentManager : IAsyncDisposable
                 // relying on the child's next metadata write — a background sub-agent that never receives
                 // another message never writes metadata again, and the exact terminal status/timestamp
                 // must still be persisted.
-                await PersistTerminalStateAsync(state, effects.LifecycleEpoch);
+                await PersistLifecycleStateAsync(state, effects.LifecycleEpoch);
 
                 // Re-read, not carried across the await: the push above can be held by a slow store for as
                 // long as that store likes, and a follow-up run admitted in the meantime has already
@@ -5599,6 +5874,730 @@ public sealed class SubAgentManager : IAsyncDisposable
     }
 
     /// <summary>
+    /// Whether any sub-agent in this manager's tree holds work that only this process can finish: one
+    /// that is queued or running, or one whose loop still holds a deferred call or live sub-agents of its
+    /// own (<see cref="MultiTurnAgentLoop.HasLiveWorkAsync"/>). A finished child's loop is read too, rather
+    /// than trusting its status alone. Used by the pool's idle unload and by
+    /// <see cref="ReleaseFinishedAgentsAsync"/> (#830).
+    /// </summary>
+    public async ValueTask<bool> HasLiveWorkAsync(CancellationToken ct = default)
+    {
+        if (!_queuedSpawns.IsEmpty)
+        {
+            return true;
+        }
+
+        foreach (var state in _agents.Values)
+        {
+            if (!IsTerminal(state.Status))
+            {
+                return true;
+            }
+
+            if (state.Agent is MultiTurnAgentLoop loop && await loop.HasLiveWorkAsync(ct))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Frees the loops of sub-agents, anywhere in this manager's tree, whose run ended at or before
+    /// <paramref name="finishedBefore"/> and that hold no live work (#830). A released sub-agent stays
+    /// registered with its status, name and last result; the next message to it rebuilds its loop from
+    /// its transcript, through the same rebuild a restart does after a failed one (see
+    /// <see cref="RestartRunAsync"/>). A viewer following it waits for that rebuild.
+    /// </summary>
+    /// <param name="finishedBefore">Only sub-agents whose run ended at or before this time are released.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>How many sub-agents were released.</returns>
+    public async Task<int> ReleaseFinishedAgentsAsync(DateTimeOffset finishedBefore, CancellationToken ct = default)
+    {
+        var released = 0;
+        foreach (var state in _agents.Values)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (Volatile.Read(ref _disposeStarted) != 0)
+            {
+                break;
+            }
+
+            // Anything else (a released child's stand-in) has no loop to free.
+            if (state.Agent is not MultiTurnAgentLoop loop)
+            {
+                continue;
+            }
+
+            if (state.TerminalAtUtc <= finishedBefore && await TryReleaseAsync(state, loop, ct))
+            {
+                released++;
+            }
+            else if (loop.SubAgentManager is { } nested)
+            {
+                released += await nested.ReleaseFinishedAgentsAsync(finishedBefore, ct);
+            }
+        }
+
+        return released;
+    }
+
+    /// <summary>
+    /// Closes this manager to new work, for the pool's idle unload of its conversation (#830), unless
+    /// something in its tree is still live. The pool reads live work before it takes its lock, so without
+    /// this a message that restarts a finished sub-agent (from its focused view, the to-do board, or
+    /// another agent) could land between that read and the disposal, and be killed by it. Called under
+    /// the pool's lock, this refuses while a sub-agent is queued, starting, or not
+    /// <see cref="SubAgentState.IsSettled"/>, or while a message is in flight. Otherwise it refuses every later message and spawn with an
+    /// <see cref="ObjectDisposedException"/>, as the disposal that follows would.
+    /// </summary>
+    /// <returns><see langword="true"/> when the manager is closed; the caller then disposes it.</returns>
+    public bool TryQuiesce()
+    {
+        lock (_spawnQueue)
+        {
+            if (_quiesced)
+            {
+                return true;
+            }
+
+            if (
+                _messagesInFlight > 0
+                || _spawnsStarting > 0
+                || !_queuedSpawns.IsEmpty
+                || _agents.Values.Any(s => !s.IsSettled)
+            )
+            {
+                return false;
+            }
+
+            List<SubAgentManager> closed = [];
+            foreach (var state in _agents.Values)
+            {
+                if (state.Agent is not MultiTurnAgentLoop { SubAgentManager: { } nested })
+                {
+                    continue;
+                }
+
+                if (!nested.TryQuiesce())
+                {
+                    foreach (var reopened in closed)
+                    {
+                        reopened.Reopen();
+                    }
+
+                    return false;
+                }
+
+                closed.Add(nested);
+            }
+
+            _quiesced = true;
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Undoes a <see cref="TryQuiesce"/> that a sibling's refusal made moot, down the whole tree it closed.
+    /// </summary>
+    private void Reopen()
+    {
+        lock (_spawnQueue)
+        {
+            _quiesced = false;
+            foreach (var state in _agents.Values)
+            {
+                if (state.Agent is MultiTurnAgentLoop { SubAgentManager: { } nested })
+                {
+                    nested.Reopen();
+                }
+            }
+        }
+    }
+
+    /// <summary>Whether this manager has no sub-agents at all, registered or queued.</summary>
+    internal bool IsEmpty => _agents.IsEmpty && _queuedSpawns.IsEmpty;
+
+    /// <summary>
+    /// Registers again the finished sub-agents this manager's parent had before its loop was rebuilt
+    /// (#868), as an idle release leaves them (<see cref="TryReleaseAsync"/>): listed with their status
+    /// and last result, and rebuilt from their transcript by the next message. Read from each child's
+    /// <see cref="SubAgentRecord"/>. A child that was still running, or stopped by host shutdown, stays
+    /// unregistered, as before. Called by the owning loop while it recovers, before it is ready.
+    /// </summary>
+    /// <remarks>
+    /// Never throws except for cancellation: the loop's startup treats any other exception as a failed
+    /// history recovery. A child that cannot be restored is skipped with a warning.
+    /// </remarks>
+    /// <returns>How many sub-agents were registered.</returns>
+    internal async Task<int> RestoreFinishedAgentsAsync(CancellationToken ct)
+    {
+        if (_ordinals.Store is not { } store)
+        {
+            return 0;
+        }
+
+        IReadOnlyList<string> threadIds;
+        try
+        {
+            threadIds = await ConversationThreadIdLookup.ListThreadIdsByPrefixAsync(
+                store,
+                _ordinals.ScopedThreadIdPrefix,
+                ct
+            );
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "Could not list the sub-agent transcripts of {ParentThreadId}; its finished sub-agents are not restored",
+                _parentAgent.ThreadId
+            );
+            return 0;
+        }
+
+        var restored = 0;
+        foreach (var threadId in threadIds)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                if (await TryRestoreFinishedAgentAsync(store, threadId, ct))
+                {
+                    restored++;
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Could not restore sub-agent thread {ChildThreadId}; skipped", threadId);
+            }
+        }
+
+        _logger.LogInformation(
+            "Restored {RestoredCount} finished sub-agents of {ParentThreadId} from {CandidateCount} transcripts",
+            restored,
+            _parentAgent.ThreadId,
+            threadIds.Count
+        );
+        return restored;
+    }
+
+    /// <summary>
+    /// Resolves a deferred call (an <c>AskUserQuestion</c>) parked on the sub-agent whose transcript is
+    /// <paramref name="threadId"/>, at any depth below this manager, after a restart. A restart leaves such a
+    /// sub-agent unregistered (it was running when its parent went away) or registered without a loop, and
+    /// the same holds for each parent between it and this manager. Each one on the path is registered from
+    /// its <see cref="SubAgentRecord"/> if needed and its loop rebuilt from its transcript, which parks the
+    /// call again, and then the call is resolved on the rebuilt loop. A sub-agent with a live loop is used as
+    /// it is.
+    /// </summary>
+    /// <returns>
+    /// The loop's outcome. <see cref="ResolveToolCallOutcome.NotFound"/> when the thread is not a sub-agent
+    /// below this manager, cannot be rebuilt, or never parked the call; <see cref="ResolveToolCallOutcome.Duplicate"/>
+    /// or <see cref="ResolveToolCallOutcome.Conflict"/> when its transcript already holds the answer. Those three
+    /// leave every sub-agent and record as they were.
+    /// </returns>
+    public async Task<ResolveToolCallOutcome> TryResolveToolCallAsync(
+        string threadId,
+        string toolCallId,
+        string result,
+        bool isError = false,
+        CancellationToken ct = default
+    )
+    {
+        ArgumentException.ThrowIfNullOrEmpty(threadId);
+        ArgumentException.ThrowIfNullOrEmpty(toolCallId);
+        ArgumentNullException.ThrowIfNull(result);
+
+        // A live loop decides for itself; its newest deferral may not be saved yet.
+        if (LiveLoop(threadId) is { } live)
+        {
+            return await live.TryResolveToolCallAsync(toolCallId, result, isError, ct: ct);
+        }
+
+        // Waking registers and restarts sub-agents, so a stale or repeated answer must be refused before it.
+        var saved = await SavedCallStateAsync(threadId, toolCallId, result, isError, ct);
+        if (saved is { } refused)
+        {
+            return refused;
+        }
+
+        var loop = await WakeAsync(threadId, MaxWakeDepth, ct);
+        return loop is null
+            ? ResolveToolCallOutcome.NotFound
+            : await loop.TryResolveToolCallAsync(toolCallId, result, isError, ct: ct);
+    }
+
+    // Bounds the walk up a chain of records, so a corrupt record that names itself cannot loop forever.
+    private const int MaxWakeDepth = 32;
+
+    /// <summary>The live loop on <paramref name="threadId"/> at any depth below this manager; null when there is none.</summary>
+    private MultiTurnAgentLoop? LiveLoop(string threadId)
+    {
+        foreach (var state in _agents.Values)
+        {
+            if (state.Agent is not MultiTurnAgentLoop loop || state.HasDisposedAgentLoop)
+            {
+                continue;
+            }
+
+            if (string.Equals(loop.ThreadId, threadId, StringComparison.Ordinal))
+            {
+                return loop;
+            }
+
+            if (loop.SubAgentManager?.LiveLoop(threadId) is { } nested)
+            {
+                return nested;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// What the saved transcript on <paramref name="threadId"/> says about <paramref name="toolCallId"/>: null
+    /// while the call is still parked there (its last result is the deferred placeholder), otherwise the
+    /// refusal. The transcript is what a rebuilt loop parks again, so it decides whether a wake can help.
+    /// </summary>
+    private async Task<ResolveToolCallOutcome?> SavedCallStateAsync(
+        string threadId,
+        string toolCallId,
+        string result,
+        bool isError,
+        CancellationToken ct
+    )
+    {
+        if (
+            _ordinals.Store is not { } store
+            || !threadId.StartsWith(_ordinals.ScopedThreadIdPrefix, StringComparison.Ordinal)
+        )
+        {
+            return ResolveToolCallOutcome.NotFound;
+        }
+
+        var history = MessagePersistenceConverter.FromPersistedMessagesResilient(
+            await store.LoadMessagesAsync(threadId, ct),
+            cancellationToken: ct
+        );
+        var last = history
+            .OfType<ToolCallResultMessage>()
+            .LastOrDefault(r => string.Equals(r.ToolCallId, toolCallId, StringComparison.Ordinal));
+        if (last is { IsDeferred: false } && EarlySettlePlaceholders.IsEarlySettleResult(last.Result))
+        {
+            // Settled early, so the question is still open: the rebuilt loop redirects the answer into
+            // the conversation. Once one answer went in that way, a repeat must not wake it again.
+            return RedirectedAnswer(history, toolCallId) is not { } redirected ? null
+                : !isError && redirected.Contains("\n<answer>\n" + result + "\n</answer>\n", StringComparison.Ordinal)
+                    ? ResolveToolCallOutcome.Duplicate
+                : ResolveToolCallOutcome.Conflict;
+        }
+
+        return last switch
+        {
+            null => ResolveToolCallOutcome.NotFound,
+            { IsDeferred: true } => null,
+            _ when last.IsError == isError && string.Equals(last.Result, result, StringComparison.Ordinal) =>
+                ResolveToolCallOutcome.Duplicate,
+            _ => ResolveToolCallOutcome.Conflict,
+        };
+    }
+
+    /// <summary>
+    /// The text of the user turn that carried a late answer to the early-settled <paramref name="toolCallId"/>
+    /// into the conversation, or null when none was injected yet.
+    /// </summary>
+    private static string? RedirectedAnswer(IEnumerable<IMessage> history, string toolCallId)
+    {
+        var marker = " tool-call-id=\"" + System.Security.SecurityElement.Escape(toolCallId) + "\">\n<request>\n";
+        return history
+            .OfType<TextMessage>()
+            .Select(m => m.Text)
+            .LastOrDefault(t => t.StartsWith('<') && t.Contains(marker, StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// The live loop of the sub-agent on <paramref name="threadId"/> below this manager, rebuilt from its
+    /// transcript (with every parent between) when a restart or an idle release left it without one.
+    /// </summary>
+    private async Task<MultiTurnAgentLoop?> WakeAsync(string threadId, int depth, CancellationToken ct)
+    {
+        if (
+            depth <= 0
+            || _ordinals.Store is not { } store
+            || !threadId.StartsWith(_ordinals.ScopedThreadIdPrefix, StringComparison.Ordinal)
+        )
+        {
+            return null;
+        }
+
+        var metadata = await store.LoadMetadataAsync(threadId, ct);
+        if (SubAgentRecord.IsFromANewerBuild(metadata) || SubAgentRecord.Read(metadata) is not { } record)
+        {
+            return null;
+        }
+
+        if (!string.Equals(record.ParentThreadId, _parentAgent.ThreadId, StringComparison.Ordinal))
+        {
+            // Deeper: wake the parent first, whose rebuilt loop's own manager owns this one.
+            if (string.IsNullOrEmpty(record.ParentThreadId))
+            {
+                return null;
+            }
+
+            var parent = await WakeAsync(record.ParentThreadId, depth - 1, ct);
+            return parent?.SubAgentManager is { } nested ? await nested.WakeAsync(threadId, depth - 1, ct) : null;
+        }
+
+        if (!_agents.ContainsKey(record.AgentId))
+        {
+            _ = await TryRestoreFinishedAgentAsync(store, threadId, ct, admitInterrupted: true);
+        }
+
+        if (
+            !_agents.TryGetValue(record.AgentId, out var state)
+            || !string.Equals(state.Agent.ThreadId, threadId, StringComparison.Ordinal)
+        )
+        {
+            return null;
+        }
+
+        lock (_spawnQueue)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposeStarted) != 0 || _quiesced, this);
+            _messagesInFlight++;
+        }
+
+        try
+        {
+            while (true)
+            {
+                if (state.Agent is MultiTurnAgentLoop live && !state.HasDisposedAgentLoop)
+                {
+                    return live;
+                }
+
+                // The answer's run relays its result to the parent, as the parked run would have.
+                var decision = state.BeginContinuation(notifyParentOnCompletion: true);
+                if (decision.Mode == ContinuationMode.Inject)
+                {
+                    // Running on a loop installed since the check above: use that loop.
+                    state.EndInjectLease();
+                    return state.HasDisposedAgentLoop ? null : state.Agent as MultiTurnAgentLoop;
+                }
+
+                if (decision.Mode == ContinuationMode.AwaitRestart)
+                {
+                    await decision.RestartCompleted!.WaitAsync(ct);
+                    continue;
+                }
+
+                state.ResetCompletionIfFinished();
+                try
+                {
+                    await RestartRunAsync(state, message: null, ct);
+                }
+                finally
+                {
+                    state.EndRestart();
+                }
+
+                _logger.LogInformation(
+                    "Rebuilt sub-agent {AgentId} from its transcript to resolve a parked call",
+                    state.AgentId
+                );
+            }
+        }
+        finally
+        {
+            lock (_spawnQueue)
+            {
+                _messagesInFlight--;
+            }
+        }
+    }
+
+    // admitInterrupted also registers a sub-agent that was running, or stopped by host shutdown, when its
+    // parent went away, as Stopped. Only TryResolveToolCallAsync asks for it: an answer is waiting for it.
+    private async Task<bool> TryRestoreFinishedAgentAsync(
+        IConversationStore store,
+        string threadId,
+        CancellationToken ct,
+        bool admitInterrupted = false
+    )
+    {
+        var metadata = await store.LoadMetadataAsync(threadId, ct);
+        if (SubAgentRecord.IsFromANewerBuild(metadata))
+        {
+            _logger.LogWarning("Sub-agent record on {ChildThreadId} was written by a newer build; skipped", threadId);
+            return false;
+        }
+
+        var record = SubAgentRecord.Read(metadata);
+
+        // No record: spawned before records existed, or never finished. Another parent's: a sibling or
+        // a descendant at another level, which that level's manager restores when its loop is rebuilt.
+        if (
+            record is null
+            || !string.Equals(record.ParentThreadId, _parentAgent.ThreadId, StringComparison.Ordinal)
+            || _agents.ContainsKey(record.AgentId)
+        )
+        {
+            return false;
+        }
+
+        if (!string.Equals(ChildThreadId(record.AgentId), threadId, StringComparison.Ordinal))
+        {
+            _logger.LogWarning(
+                "Sub-agent record on {ChildThreadId} names agent {AgentId}, whose thread is elsewhere; skipped",
+                threadId,
+                record.AgentId
+            );
+            return false;
+        }
+
+        // Stopped is only ever set when the parent loop went away under a running child (host shutdown,
+        // or a recreated parent), so it keeps the interrupted semantics of a child still running.
+        var interrupted = !IsTerminal(record.Status) || record.Status == SubAgentStatus.Stopped;
+        if (interrupted && !admitInterrupted)
+        {
+            _logger.LogInformation(
+                "Sub-agent {AgentId} was {Status} ({FailureCode}) when its parent stopped; left unregistered",
+                record.AgentId,
+                record.Status,
+                record.FailureCode
+            );
+            return false;
+        }
+
+        if (!_source.Templates.TryGetValue(record.TemplateName, out var template))
+        {
+            _logger.LogWarning(
+                "Sub-agent {AgentId} was spawned from template {TemplateName}, which no longer exists; skipped",
+                record.AgentId,
+                record.TemplateName
+            );
+            return false;
+        }
+
+        var spawnCapability = ProjectSpawnCapability(
+            template,
+            record.AddTools,
+            record.RemoveTools,
+            record.ModelOverride
+        );
+        var grantedName = AdmitAgent(
+            record.AgentId,
+            record.Name ?? string.Empty,
+            record.TemplateName,
+            template,
+            record.Role,
+            record.Description
+        );
+
+        var placeholder = new ReleasedSubAgentLoop(threadId);
+        var state = new SubAgentState
+        {
+            AgentId = record.AgentId,
+            Lineage = new AgentLineage
+            {
+                RootThreadId = _ordinals.RootThreadId,
+                ParentThreadId = _parentAgent.ThreadId,
+                ParentRunId = record.ParentRunId,
+                SpawningToolCallId = record.SpawningToolCallId,
+                SubAgentId = record.AgentId,
+            },
+            TemplateName = record.TemplateName,
+            Task = record.Task,
+            Agent = placeholder,
+            Template = template,
+            ModelOverride = record.ModelOverride,
+            ModelIntelligence = record.ModelIntelligence,
+            AuthoritativeModelSelectionSource = record.AuthoritativeModelSelectionSource,
+            EffectiveModelId = record.EffectiveModelId,
+            EffectiveModelIntelligence = record.EffectiveModelIntelligence,
+            ModelSelectionSource = record.ModelSelectionSource ?? "parent",
+            AddTools = record.AddTools,
+            RemoveTools = record.RemoveTools,
+            SpawnCapability = spawnCapability,
+            Name = string.IsNullOrWhiteSpace(grantedName) ? null : grantedName,
+        };
+        // A run the parent's shutdown cut short is Stopped by that shutdown, whatever its record last said.
+        state.RestoreFinished(
+            interrupted ? SubAgentStatus.Stopped : record.Status,
+            interrupted ? record.TerminalAtUtc ?? DateTimeOffset.UtcNow : record.TerminalAtUtc,
+            interrupted ? record.FailureCode ?? ShutdownFailureCode : record.FailureCode,
+            record.LastResult,
+            record.ErrorMessage
+        );
+        state.InstallReleasedAgent(placeholder);
+        ObserveCompletionFaults(state);
+
+        bool registered;
+        lock (_spawnQueue)
+        {
+            registered = Volatile.Read(ref _disposeStarted) == 0 && !_quiesced && _agents.TryAdd(record.AgentId, state);
+        }
+
+        if (!registered)
+        {
+            WithdrawAgent(record.AgentId);
+            ReleaseNameClaim(grantedName, record.AgentId);
+            return false;
+        }
+
+        SyncCollaborationStatus(record.AgentId, ToCollaborationStatus(state.Status));
+        _logger.LogDebug(
+            "Restored finished sub-agent {AgentId} ({Status}); the next message to it rebuilds it",
+            record.AgentId,
+            record.Status
+        );
+        return true;
+    }
+
+    /// <summary>
+    /// Releases one finished sub-agent for <see cref="ReleaseFinishedAgentsAsync"/>. It holds the restart
+    /// claim throughout (<see cref="SubAgentState.TryBeginRelease"/>), so a message arriving meanwhile
+    /// waits for it and then rebuilds the loop instead of injecting into one being disposed. The teardown
+    /// mirrors <see cref="RestartRunAsync"/>'s, minus the replacement.
+    /// </summary>
+    private async Task<bool> TryReleaseAsync(SubAgentState state, MultiTurnAgentLoop loop, CancellationToken ct)
+    {
+        if (!state.TryBeginRelease())
+        {
+            return false;
+        }
+
+        try
+        {
+            // Read under the claim, so no new run can add work in between. A finished child should hold
+            // no deferred call (the monitor keeps a child with one Running), but freeing one that did would
+            // drop the call without a trace, so this does not rely on that. A loop with sub-agents of its
+            // own keeps them: its rebuilt loop would start without them. So does one without a store: its
+            // history lives only in the loop, and the rebuild would start from nothing.
+            if (
+                state.Store is null
+                || !ReferenceEquals(state.Agent, loop)
+                || await loop.HasLiveWorkAsync(ct)
+                || loop.SubAgentManager is { IsEmpty: false }
+            )
+            {
+                return false;
+            }
+
+            // From here on nothing is cancellable: a half-released agent would be neither usable nor freed.
+            // Set before the dispose ends any viewer's stream, so the viewer waits for the rebuilt loop.
+            state.SignalRestartStarting();
+
+            try
+            {
+                await state.Cts.CancelAsync();
+            }
+            catch (ObjectDisposedException)
+            {
+                // A failed restart left it disposed; it is already cancelled.
+            }
+
+            if (state.RunTask != null)
+            {
+                await AwaitBoundedTaskAsync(state.RunTask, $"RunTask for sub-agent {state.AgentId}", "idle release");
+            }
+
+            if (state.MonitorTask != null)
+            {
+                await AwaitBoundedTaskAsync(
+                    state.MonitorTask,
+                    $"MonitorTask for sub-agent {state.AgentId}",
+                    "idle release"
+                );
+            }
+
+            state.RunTask = null;
+            state.MonitorTask = null;
+
+            try
+            {
+                await loop.DisposeAsync();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "Agent dispose failed during idle release for sub-agent {AgentId}",
+                    state.AgentId
+                );
+            }
+
+            if (AfterReleaseDisposeForTest is { } afterDispose)
+            {
+                await afterDispose(state);
+            }
+
+            // The registration must stop referencing the loop, or nothing is freed: a disposed loop still
+            // holds its whole history.
+            state.InstallReleasedAgent(new ReleasedSubAgentLoop(loop.ThreadId));
+
+            var store = state.Store;
+            state.Store = null;
+            if (store is IAsyncDisposable disposableStore)
+            {
+                try
+                {
+                    await disposableStore.DisposeAsync();
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(
+                        ex,
+                        "Store dispose failed during idle release for sub-agent {AgentId}",
+                        state.AgentId
+                    );
+                }
+            }
+
+            try
+            {
+                await state.DisposeOwnedProviderAgentAsync();
+            }
+            catch (Exception ex)
+            {
+                // Retained for a last attempt at manager disposal, as a failed restart does.
+                if (state.OwnedProviderAgent is { } undisposed)
+                {
+                    _abandonedProviders.Add(undisposed);
+                }
+
+                _logger.LogWarning(
+                    ex,
+                    "Provider dispose failed during idle release for sub-agent {AgentId}; retained for cleanup at manager disposal",
+                    state.AgentId
+                );
+            }
+
+            state.SetOwnedProviderAgent(null);
+
+            _logger.LogInformation(
+                "Released idle sub-agent {AgentId}; the next message to it rebuilds it from its transcript",
+                state.AgentId
+            );
+            return true;
+        }
+        finally
+        {
+            state.EndRestart();
+        }
+    }
+
+    /// <summary>
     /// True when any live descendant in this manager's subtree — a direct child, or a further-nested
     /// descendant reached through a child's own <see cref="SubAgentManager"/> — has an unresolved
     /// <c>AskUserQuestion</c> parked. Used by <c>MultiTurnAgentPool.HasPendingAskUserQuestionAsync</c>
@@ -5620,7 +6619,18 @@ public sealed class SubAgentManager : IAsyncDisposable
                 continue;
             }
 
-            var deferred = await loop.GetDeferredToolCallsAsync(ct);
+            IReadOnlyList<DeferredToolCallInfo> deferred;
+            try
+            {
+                deferred = await loop.GetDeferredToolCallsAsync(ct);
+            }
+            catch (ObjectDisposedException)
+            {
+                // Released while idle (ReleaseFinishedAgentsAsync) after the read above. Only a child with
+                // no deferred call is released, so there is no question here to find.
+                continue;
+            }
+
             if (
                 deferred.Any(d =>
                     string.Equals(d.FunctionName, AskUserQuestionToolProvider.ToolName, StringComparison.Ordinal)
@@ -5643,26 +6653,27 @@ public sealed class SubAgentManager : IAsyncDisposable
     }
 
     /// <summary>
-    /// Actively persists a sub-agent's just-flipped terminal status through its OWN
-    /// <see cref="IConversationStore"/>, at the moment of transition. This is the causal push:
-    /// the child's own post-run metadata write (<c>MultiTurnAgentBase.UpdateMetadataAsync</c>) only
-    /// ever calls <see cref="IConversationStore.SaveMetadataAsync"/>, and a background sub-agent that
-    /// never receives another message never calls it again — so without this push, the exact
-    /// terminal status/timestamp would only ever be known in memory. Uses
+    /// Actively persists a sub-agent's just-flipped status (#868: running as well as terminal) through
+    /// its OWN <see cref="IConversationStore"/>, at the moment of transition, as its
+    /// <see cref="SubAgentRecord"/>. This is the causal push:
+    /// the child's own post-run metadata write (<c>MultiTurnAgentBase.UpdateMetadataAsync</c>) runs
+    /// once per run, and a background sub-agent that never receives another message never writes
+    /// again — so without this push, the exact terminal status/timestamp would only ever be known in
+    /// memory. Uses
     /// <see cref="IConversationStore.UpdateMetadataAsync"/> so a concrete host integration (e.g. the
     /// sample's provenance-stamping store decorator) can layer its own metadata projection onto this
     /// touch exactly as it already does for the child's own writes; the manager itself stays
     /// completely unaware of any such projection — no second registry, just one extra write through
     /// the same per-child store the manager already holds.
     /// </summary>
-    /// <param name="state">The sub-agent whose terminal transition is being pushed.</param>
+    /// <param name="state">The sub-agent whose transition is being pushed.</param>
     /// <param name="lifecycleEpoch">
     /// The status transition this push describes. Checked before the write is issued AND again inside
     /// the store's own atomic update, because this now runs off the run-transition gate: a slow store
     /// can hold the call open long enough for a newer run to be admitted and write its own metadata,
     /// and a terminal stamp applied on top of that would describe a child that is running again.
     /// </param>
-    private async Task PersistTerminalStateAsync(SubAgentState state, long lifecycleEpoch)
+    private async Task PersistLifecycleStateAsync(SubAgentState state, long lifecycleEpoch)
     {
         if (state.Store is null || !state.IsCurrentLifecycleEpoch(lifecycleEpoch))
         {
@@ -5678,20 +6689,25 @@ public sealed class SubAgentManager : IAsyncDisposable
                     // Re-read INSIDE the atomic section, not carried in from the pre-check above: the
                     // newer run's own write is serialized against this one by the store, so this is the
                     // only place that can see it. Superseded means hand back exactly what that run
-                    // left, untouched.
+                    // left, untouched. Otherwise the record (#868) is built here too, from the state
+                    // this transition left, so a rebuilt parent can register this child again.
                     !state.IsCurrentLifecycleEpoch(lifecycleEpoch) && existing is not null
                         ? existing
-                        : existing
-                            ?? new ThreadMetadata
-                            {
-                                ThreadId = threadId,
-                                LastUpdated = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                            }
+                        : SubAgentRecord
+                            .From(state, _parentAgent.ThreadId, GetChildCollaboration(state.AgentId)?.Context)
+                            .WriteTo(
+                                existing
+                                    ?? new ThreadMetadata
+                                    {
+                                        ThreadId = threadId,
+                                        LastUpdated = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                                    }
+                            )
             );
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failed to persist terminal state for sub-agent {AgentId}", state.AgentId);
+            _logger.LogWarning(ex, "Failed to persist lifecycle state for sub-agent {AgentId}", state.AgentId);
         }
     }
 

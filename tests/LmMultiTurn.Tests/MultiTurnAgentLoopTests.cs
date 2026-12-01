@@ -10,6 +10,7 @@ using AchieveAi.LmDotnetTools.LmLifecycle.Payloads;
 using AchieveAi.LmDotnetTools.LmMultiTurn;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Lifecycle;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Messages;
+using AchieveAi.LmDotnetTools.LmMultiTurn.Persistence;
 using FluentAssertions;
 using LmMultiTurn.Tests.Lifecycle;
 using Microsoft.Extensions.Logging;
@@ -25,6 +26,181 @@ public class MultiTurnAgentLoopTests
 {
     private readonly Mock<IStreamingAgent> _mockAgent = new();
     private readonly Mock<ILogger<MultiTurnAgentLoop>> _loggerMock = new();
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(10)]
+    public async Task Tool_images_reach_provider_but_not_history_or_next_run(int maxTurnsPerRun)
+    {
+        var requests = new List<IMessage[]>();
+        _mockAgent
+            .Setup(a =>
+                a.GenerateReplyStreamingAsync(
+                    It.IsAny<IEnumerable<IMessage>>(),
+                    It.IsAny<GenerateReplyOptions>(),
+                    It.IsAny<CancellationToken>()
+                )
+            )
+            .Returns<IEnumerable<IMessage>, GenerateReplyOptions, CancellationToken>(
+                (messages, _, _) =>
+                {
+                    requests.Add([.. messages]);
+                    IMessage reply =
+                        requests.Count == 1
+                            ? new ToolCallMessage
+                            {
+                                FunctionName = "screenshot",
+                                FunctionArgs = "{}",
+                                ToolCallId = "image-call",
+                                Role = Role.Assistant,
+                            }
+                            : new TextMessage { Text = "Image inspected", Role = Role.Assistant };
+                    return Task.FromResult(ToAsyncEnumerable([reply]));
+                }
+            );
+        var registry = new FunctionRegistry();
+        registry.AddFunction(
+            new FunctionContract
+            {
+                Name = "screenshot",
+                Description = "Read screenshot",
+                Parameters = [],
+            },
+            (_, _, _) =>
+                Task.FromResult<ToolHandlerResult>(
+                    ToolHandlerResult.FromMultiModal(
+                        "Screenshot evidence",
+                        [new ImageToolResultBlock { Data = "AQID", MimeType = "image/png" }]
+                    )
+                )
+        );
+        await using var loop = new MultiTurnAgentLoop(
+            _mockAgent.Object,
+            registry,
+            "image-thread",
+            maxTurnsPerRun: maxTurnsPerRun
+        );
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var runTask = loop.RunAsync(cts.Token);
+        await foreach (
+            var _ in loop.ExecuteRunAsync(
+                new UserInput([new TextMessage { Text = "Inspect image", Role = Role.User }]),
+                cts.Token
+            )
+        ) { }
+        static IEnumerable<ToolCallResult> Results(IEnumerable<IMessage> messages) =>
+            messages.SelectMany<IMessage, ToolCallResult>(m =>
+                m switch
+                {
+                    ToolCallResultMessage single => new[] { single.ToToolCallResult() },
+                    ToolsCallResultMessage batch => batch.ToolCallResults,
+                    _ => [],
+                }
+            );
+        Results(requests[1])
+            .Single()
+            .ContentBlocks.Should()
+            .ContainSingle()
+            .Which.Should()
+            .BeOfType<ImageToolResultBlock>();
+        if (maxTurnsPerRun == 1)
+        {
+            requests[1]
+                .OfType<TextMessage>()
+                .Should()
+                .Contain(m => m.Text.Contains("maximum number of tool-use turns"));
+        }
+        loop.GetHistorySnapshot().OfType<ToolCallResultMessage>().Should().OnlyContain(r => r.ContentBlocks == null);
+        await foreach (
+            var _ in loop.ExecuteRunAsync(
+                new UserInput([new TextMessage { Text = "Next run", Role = Role.User }]),
+                cts.Token
+            )
+        ) { }
+        Results(requests[2]).Should().OnlyContain(r => r.ContentBlocks == null);
+        await cts.CancelAsync();
+        await runTask;
+    }
+
+    [Fact]
+    public async Task Tool_images_respect_the_4_MiB_single_and_8_MiB_run_budgets_at_their_boundaries()
+    {
+        const int MiB = 1024 * 1024;
+        // One screenshot per turn: exactly 4 MiB (kept), 4 MiB + 1 (over the single-image cap), exactly
+        // 4 MiB again (fills the run budget to exactly 8 MiB, kept), then 1 byte (over the run budget).
+        int[] sizes = [4 * MiB, (4 * MiB) + 1, 4 * MiB, 1];
+        var requests = new List<IMessage[]>();
+        _mockAgent
+            .Setup(a =>
+                a.GenerateReplyStreamingAsync(
+                    It.IsAny<IEnumerable<IMessage>>(),
+                    It.IsAny<GenerateReplyOptions>(),
+                    It.IsAny<CancellationToken>()
+                )
+            )
+            .Returns<IEnumerable<IMessage>, GenerateReplyOptions, CancellationToken>(
+                (messages, _, _) =>
+                {
+                    requests.Add([.. messages]);
+                    var turn = requests.Count - 1;
+                    IMessage reply =
+                        turn < sizes.Length
+                            ? new ToolCallMessage
+                            {
+                                FunctionName = "screenshot",
+                                FunctionArgs = $$"""{"size":{{sizes[turn]}}}""",
+                                ToolCallId = $"image-{turn}",
+                                Role = Role.Assistant,
+                            }
+                            : new TextMessage { Text = "Images inspected", Role = Role.Assistant };
+                    return Task.FromResult(ToAsyncEnumerable([reply]));
+                }
+            );
+        var registry = new FunctionRegistry();
+        registry.AddFunction(
+            new FunctionContract
+            {
+                Name = "screenshot",
+                Description = "Read screenshot",
+                Parameters = [],
+            },
+            (args, _, _) =>
+            {
+                var size = System.Text.Json.JsonDocument.Parse(args).RootElement.GetProperty("size").GetInt32();
+                return Task.FromResult<ToolHandlerResult>(
+                    ToolHandlerResult.FromMultiModal(
+                        "Screenshot evidence",
+                        [new ImageToolResultBlock { Data = new string('A', size), MimeType = "image/png" }]
+                    )
+                );
+            }
+        );
+        await using var loop = new MultiTurnAgentLoop(_mockAgent.Object, registry, "budget-thread");
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var runTask = loop.RunAsync(cts.Token);
+        await foreach (
+            var _ in loop.ExecuteRunAsync(
+                new UserInput([new TextMessage { Text = "Inspect images", Role = Role.User }]),
+                cts.Token
+            )
+        ) { }
+
+        requests.Should().HaveCount(sizes.Length + 1);
+        var withImages = requests[^1]
+            .SelectMany<IMessage, ToolCallResult>(m =>
+                m switch
+                {
+                    ToolCallResultMessage single => new[] { single.ToToolCallResult() },
+                    ToolsCallResultMessage batch => batch.ToolCallResults,
+                    _ => [],
+                }
+            )
+            .Where(r => r.ContentBlocks is { Count: > 0 })
+            .Select(r => r.ToolCallId);
+        withImages.Should().BeEquivalentTo(["image-0", "image-2"]);
+        await cts.CancelAsync();
+        await runTask;
+    }
 
     [Fact]
     public async Task Cancellation_drains_dispatched_tool_before_loop_reports_stopped()
@@ -1054,6 +1230,112 @@ public class MultiTurnAgentLoopTests
                 )
             )
             .Returns(Task.FromResult(ToAsyncEnumerable(messages)));
+    }
+
+    [Fact]
+    public async Task Run_completion_is_published_only_once_the_runs_rows_are_in_the_store()
+    {
+        // A sub-agent roster reports a child finished from its RunCompletedMessage, and the focus view then
+        // replays the child's transcript from the store. A slow store write used to lose that race: the
+        // completion went out while every row was still being saved, and the replay came back empty.
+        const string ThreadId = "held-append-thread";
+        SetupMockAgentResponse([new TextMessage { Text = "answer", Role = Role.Assistant }]);
+        var store = new HeldAppendStore(new InMemoryConversationStore());
+        await using var loop = new MultiTurnAgentLoop(
+            _mockAgent.Object,
+            new FunctionRegistry(),
+            ThreadId,
+            store: store
+        );
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        _ = loop.RunAsync(cts.Token);
+
+        var rowsAtCompletion = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var run = Task.Run(
+            async () =>
+            {
+                var input = new UserInput([new TextMessage { Text = "hi", Role = Role.User }]);
+                await foreach (var msg in loop.ExecuteRunAsync(input, cts.Token))
+                {
+                    if (msg is RunCompletedMessage)
+                    {
+                        var rows = await store.Inner.LoadMessagesAsync(ThreadId, cts.Token);
+                        _ = rowsAtCompletion.TrySetResult(rows.Count);
+                    }
+                }
+            },
+            cts.Token
+        );
+
+        await store.FirstAppendHeld.WaitAsync(cts.Token);
+
+        // Unfixed, the completion follows within moments of the held write; fixed, it never comes while held.
+        _ = await Task.WhenAny(rowsAtCompletion.Task, Task.Delay(TimeSpan.FromMilliseconds(250), cts.Token));
+        var completedWhileHeld = rowsAtCompletion.Task.IsCompleted;
+        store.Release();
+        var rowsSeen = await rowsAtCompletion.Task.WaitAsync(cts.Token);
+        await run;
+
+        completedWhileHeld.Should().BeFalse("the run must not report completion while its rows are unsaved");
+        rowsSeen.Should().BeGreaterThan(0, "a subscriber that sees the completion must find the run's rows saved");
+        await cts.CancelAsync();
+    }
+
+    /// <summary>Holds every <c>AppendMessagesAsync</c> open until released, like a store on a slow disk.</summary>
+    private sealed class HeldAppendStore(InMemoryConversationStore inner) : IConversationStore
+    {
+        private readonly TaskCompletionSource _held = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public InMemoryConversationStore Inner => inner;
+
+        public Task FirstAppendHeld => _held.Task;
+
+        public void Release() => _release.TrySetResult();
+
+        public async Task AppendMessagesAsync(
+            string threadId,
+            IReadOnlyList<PersistedMessage> messages,
+            CancellationToken ct = default
+        )
+        {
+            _ = _held.TrySetResult();
+            await _release.Task.WaitAsync(ct);
+            await inner.AppendMessagesAsync(threadId, messages, ct);
+        }
+
+        public Task<IReadOnlyList<PersistedMessage>> LoadMessagesAsync(
+            string threadId,
+            CancellationToken ct = default
+        ) => inner.LoadMessagesAsync(threadId, ct);
+
+        public Task ReplaceMessageAsync(
+            string threadId,
+            PersistedMessage replacement,
+            CancellationToken ct = default
+        ) => inner.ReplaceMessageAsync(threadId, replacement, ct);
+
+        public Task SaveMetadataAsync(string threadId, ThreadMetadata metadata, CancellationToken ct = default) =>
+            inner.SaveMetadataAsync(threadId, metadata, ct);
+
+        public Task<ThreadMetadata?> LoadMetadataAsync(string threadId, CancellationToken ct = default) =>
+            inner.LoadMetadataAsync(threadId, ct);
+
+        public Task UpdateMetadataAsync(
+            string threadId,
+            Func<ThreadMetadata?, ThreadMetadata> update,
+            CancellationToken ct = default
+        ) => inner.UpdateMetadataAsync(threadId, update, ct);
+
+        public Task DeleteThreadAsync(string threadId, CancellationToken ct = default) =>
+            inner.DeleteThreadAsync(threadId, ct);
+
+        public Task<IReadOnlyList<ThreadMetadata>> ListThreadsAsync(
+            int limit = 50,
+            int offset = 0,
+            ConversationListOptions? options = null,
+            CancellationToken ct = default
+        ) => inner.ListThreadsAsync(limit, offset, options, ct);
     }
 
     private static async IAsyncEnumerable<IMessage> ToAsyncEnumerable(

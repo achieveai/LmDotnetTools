@@ -203,6 +203,29 @@ public sealed class SandboxGatewayOptions
     public string? PluginsDirs { get; set; }
 
     /// <summary>
+    /// Host directory containing global plugin mount paths. Forwarded as PLUGINS_BASE_PATH when this
+    /// app spawns the gateway. An adopted gateway must configure PLUGINS_BASE_PATH itself.
+    /// </summary>
+    public string? PluginsBasePath { get; set; }
+
+    /// <summary>
+    /// Administrator-selected read-only directories mounted in each NEW sandbox session. Existing
+    /// sessions keep their original mounts. This is separate from marketplace plugin selection.
+    /// Example configuration: <c>"PluginMounts": [{"Path":"sandbox-apps","Name":"sandbox-apps","Origin":"global"}]</c>
+    /// with <c>"PluginsBasePath":"C:\\sandbox-plugins"</c> mounts the existing host directory
+    /// <c>C:\\sandbox-plugins\\sandbox-apps</c> inside the sandbox at <c>/plugins/sandbox-apps</c>.
+    /// </summary>
+    public List<SandboxPluginMountOptions> PluginMounts { get; set; } = [];
+
+    /// <summary>
+    /// Ask each NEW sandbox for the gateway's <c>SearchSkills</c> tool, and explicitly not its <c>SearchAgents</c> (it
+    /// finds nothing for a named agent, gateway issue #246), when the gateway is new enough to accept the request. Off
+    /// by default: a host opts in only if it wires the tool up. The answer is fixed at create and a gateway env default
+    /// can list either tool unasked, so the host must decide from what each session actually lists.
+    /// </summary>
+    public bool OfferSearchTools { get; set; }
+
+    /// <summary>
     /// Optional subset of marketplace aliases to activate per sandbox session, as a comma-separated
     /// list (e.g. <c>"official,claude_plugins"</c>). The aliases are the canonical names the gateway
     /// derives from <see cref="PluginsDirs"/>; the authoritative set can be read from the gateway's
@@ -212,6 +235,24 @@ public sealed class SandboxGatewayOptions
     /// reject the create with a 400 listing the available aliases.
     /// </summary>
     public string? Marketplaces { get; set; }
+
+    /// <summary>
+    /// Directory where the gateway keeps the git marketplaces apps register (gateway ADR 0045). Becomes
+    /// <c>MARKETPLACE_STORE_PATH</c> when the gateway is spawned; a relative path resolves against
+    /// <see cref="AppContext.BaseDirectory"/>. Unset (the default) leaves the feature off and the
+    /// <c>/api/v1/apps/self/marketplaces</c> routes answer <c>404 marketplaces_disabled</c>. An adopted
+    /// gateway must set <c>MARKETPLACE_STORE_PATH</c> itself.
+    /// </summary>
+    public string? MarketplaceStorePath { get; set; }
+
+    /// <summary>
+    /// Absolute path to the Python interpreter that runs a workspace <c>.py</c> mini app on Windows, which cannot
+    /// execute a script directly. Becomes <c>LOCAL_SANDBOX_PYTHON</c> when the gateway is spawned. Unset, such an
+    /// app fails with "python mini apps need LOCAL_SANDBOX_PYTHON set on the gateway"; a relative path or one inside
+    /// a sandbox-writable directory fails with "LOCAL_SANDBOX_PYTHON is not a trusted interpreter". Operator
+    /// <c>/plugins</c> apps and other platforms are unaffected.
+    /// </summary>
+    public string? LocalSandboxPython { get; set; }
 
     /// <summary>
     /// Absolute path to <c>egress-proxy.exe</c>. When this and <see cref="CaCertPath"/>/<see cref="CaKeyPath"/>
@@ -235,6 +276,9 @@ public sealed class SandboxGatewayOptions
     /// </summary>
     public SandboxNetworkOptions Network { get; set; } = new();
 
+    /// <summary>Opt-in HTTP MCP setup and operator-owned credential bindings, frozen for each new session.</summary>
+    public SandboxMcpOptions? Mcp { get; set; }
+
     /// <summary>
     /// Configured egress auth providers (<c>SandboxGateway:AuthProviders</c>), keyed by id. Emitted on
     /// the wire under the <c>cfg-</c> prefix so a configured identity can never collide with a managed
@@ -252,4 +296,12 @@ public sealed class SandboxGatewayOptions
 
     /// <summary>Host path to the MITM CA private key (the egress proxy's <c>CA_KEY_PATH</c>).</summary>
     public string? CaKeyPath { get; set; }
+}
+
+/// <summary>Configuration-bound plugin mount entry; validated by the SDK when creating a session.</summary>
+public sealed class SandboxPluginMountOptions
+{
+    public string Path { get; set; } = string.Empty;
+    public string? Name { get; set; }
+    public string Origin { get; set; } = "global";
 }

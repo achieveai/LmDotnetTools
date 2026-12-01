@@ -38,6 +38,8 @@ const makeConversation = (overrides: Partial<ConversationSummary> = {}): Convers
 const sharedMocks = vi.hoisted(() => ({
   questionEntries: [] as QuestionInboxEntry[],
   questionEntriesRef: null as Ref<QuestionInboxEntry[]> | null,
+  /** The mocked inbox's `refresh` (a reconnect in the real composable), captured at mount. */
+  inboxRefresh: null as ReturnType<typeof vi.fn> | null,
   /** `useQuestionInbox`'s `onQuestionRaised` hook, captured at mount. See the mock below. */
   raiseQuestion: null as ((question: PendingQuestionEvent) => void) | null,
   chatLoading: false,
@@ -52,6 +54,7 @@ const sharedMocks = vi.hoisted(() => ({
   // it has made the server flip the conversation's visibility, and that call is what a test asserts.
   loadConversations: vi.fn(async () => {}),
   selectMode: vi.fn(),
+  loadModes: vi.fn(async (_workspaceId?: string) => {}),
   switchMode: vi.fn(),
   disconnectWebSocket: vi.fn(),
   // #435: the SPA no longer mints a thread id — `createNewConversation` POSTs /api/conversations
@@ -135,11 +138,24 @@ const sharedMocks = vi.hoisted(() => ({
   // it, so pushing a frame here is how a test conjures a board (and with it the TodoBoardPanel).
   conversationTodoRef: null as Ref<unknown> | null,
   subAgentChildren: [] as SubAgentSummary[],
+  // The roster read the provider switch makes for its own thread (#792), separate from the panel's list.
+  listSubAgents: vi.fn(async (_threadId: string): Promise<SubAgentSummary[]> => []),
+  // The live currentThreadId ref inside the useConversations mock, so a test can navigate mid-switch.
+  currentThreadIdRef: null as Ref<string | null> | null,
   focusedAgentIdRef: null as Ref<string | null> | null,
+  refusedTextRef: null as Ref<string | null> | null,
+  subAgentErrorRef: null as Ref<string | null> | null,
   focusChild: vi.fn(async (_agentId: string) => {}),
+  sendToFocusedChild: vi.fn(async (_text: string) => true),
   subAgentQuestionResult: null as ToolCallResultMessage | null,
   cumulativeTotalTokens: 0,
   cumulativeUsageRef: null as Ref<{ totalTokens: number }> | null,
+  // Fork a conversation + branch switcher data. Branches default to none, so every other suite here
+  // renders exactly as before.
+  forkConversation: vi.fn(async (_threadId: string, _anchor: unknown): Promise<unknown> => {
+    throw new Error('forkConversation not stubbed');
+  }),
+  loadBranches: vi.fn(async (_threadId: string) => ({ points: [] as unknown[] })),
 }));
 
 vi.mock('@/composables/useConversations', async () => {
@@ -147,7 +163,7 @@ vi.mock('@/composables/useConversations', async () => {
   return {
     useConversations: () => ({
       conversations: ref(sharedMocks.conversations),
-      currentThreadId: ref(sharedMocks.currentThreadId),
+      currentThreadId: (sharedMocks.currentThreadIdRef = ref(sharedMocks.currentThreadId)),
       currentConversation: computed(() =>
         sharedMocks.conversations.find((c) => c.threadId === sharedMocks.currentThreadId)
       ),
@@ -214,7 +230,7 @@ vi.mock('@/composables/useChatModes', async () => {
       currentModeId,
       availableTools: ref([]),
       isLoading: ref(sharedMocks.modesLoading),
-      loadModes: vi.fn(async () => {}),
+      loadModes: sharedMocks.loadModes,
       loadTools: vi.fn(async () => {}),
       selectMode: vi.fn((modeId: string) => {
         currentModeId.value = modeId;
@@ -368,10 +384,18 @@ vi.mock('@/api/conversationsApi', () => ({
   // WorkspaceSelector probes this on mount to decide whether to offer the env editor at all.
   // Supported by default here so these cases keep exercising the full form.
   getConversationCapabilities: vi.fn(async () => ({ sandboxEnv: true })),
+  forkConversation: (threadId: string, anchor: unknown) => sharedMocks.forkConversation(threadId, anchor),
+  loadBranches: (threadId: string) => sharedMocks.loadBranches(threadId),
+  ConversationApiError: class ConversationApiError extends Error {},
 }));
 
 // The context/cost panel (#685) is wired into ChatLayout but exercised by its own tests; without
 // this the hoisted useContextReport would hit real fetch on every started conversation.
+vi.mock('@/api/subAgentsApi', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/api/subAgentsApi')>()),
+  listSubAgents: sharedMocks.listSubAgents,
+}));
+
 vi.mock('@/api/contextApi', () => ({
   getConversationContext: vi.fn(async () => null),
   requestCompaction: vi.fn(),
@@ -383,13 +407,14 @@ vi.mock('@/api/contextApi', () => ({
 // mounting ChatLayout doesn't fire real fetch/WebSocket polling (which would reject in jsdom).
 vi.mock('@/composables/useQuestionInbox', async () => {
   const { ref } = await import('vue');
-  return { useQuestionInbox: (_current: unknown, options?: { onQuestionRaised?: (q: unknown) => void }) => {
+  return { useQuestionInbox: (options?: { onQuestionRaised?: (q: unknown) => void }) => {
     const entries = ref(sharedMocks.questionEntries);
     sharedMocks.questionEntriesRef = entries;
     // Capture the push hook so the toast tests can raise a question the way `/ws/events` does,
     // without a socket. The real composable calls it once per genuinely new pushed question.
     sharedMocks.raiseQuestion = options?.onQuestionRaised ?? null;
-    return { entries, isRefreshing: ref(false), error: ref(null), refresh: vi.fn(async () => {}) };
+    sharedMocks.inboxRefresh = vi.fn(async () => {});
+    return { entries, isRefreshing: ref(false), error: ref(null), refresh: sharedMocks.inboxRefresh };
   } };
 });
 
@@ -404,18 +429,23 @@ vi.mock('@/composables/useSubAgentPanel', async () => {
       }
       const focusedAgentId = ref<string | null>(null);
       sharedMocks.focusedAgentIdRef = focusedAgentId;
+      const refusedText = ref<string | null>(null);
+      sharedMocks.refusedTextRef = refusedText;
+      const error = ref<string | null>(null);
+      sharedMocks.subAgentErrorRef = error;
       return {
         children: ref(sharedMocks.subAgentChildren),
         focusedAgentId,
         focusedDisplayItems: ref([]),
         isFocusedStreaming: ref(false),
-        error: ref<string | null>(null),
+        error,
+        refusedText,
         startPolling: vi.fn(),
         stopPolling: vi.fn(),
         refreshChildren: vi.fn(async () => {}),
         focusChild: sharedMocks.focusChild,
         unfocusChild: vi.fn(async () => {}),
-        sendToFocusedChild: vi.fn(),
+        sendToFocusedChild: sharedMocks.sendToFocusedChild,
         submitToFocusedChild: sharedMocks.submitToFocusedChild,
         getResultForToolCall: vi.fn(() => sharedMocks.subAgentQuestionResult),
       };
@@ -843,6 +873,41 @@ describe('ChatLayout question inbox automatic retry', () => {
     wrapper.unmount();
   });
 
+  /**
+   * The server can list a question this conversation's transcript already shows answered (a settle it
+   * missed). Refreshing used to re-read every transcript, which dropped it; now it only reconnects, and
+   * the server's snapshot lists it again — which re-ran the automatic open, which reconnected again.
+   */
+  it('opens a question the transcript shows answered once, and neither reconnects nor retries it', async () => {
+    sharedMocks.subAgentQuestionResult = { ...deferredResult, result: '{"answers":[]}', is_deferred: false };
+    sharedMocks.focusChild.mockImplementation(async (agentId: string) => {
+      sharedMocks.focusedAgentIdRef!.value = agentId;
+    });
+    const wrapper = mount(ChatLayout, {
+      global: {
+        stubs: {
+          ConversationSidebar: true,
+          MessageList: true,
+          PendingMessageQueue: true,
+          PendingQuestionDock: true,
+          ChatInput: true,
+        },
+      },
+    });
+    await flushPromises();
+
+    // The server keeps listing it: each reconnect delivers the same snapshot as a fresh list.
+    for (let snapshot = 0; snapshot < 3; snapshot += 1) {
+      sharedMocks.questionEntriesRef!.value = [{ ...entry }];
+      await flushPromises();
+    }
+
+    expect(sharedMocks.focusChild).toHaveBeenCalledTimes(1);
+    expect(wrapper.text()).toContain('This question is no longer waiting for an answer.');
+    expect(sharedMocks.inboxRefresh).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
   it('leaves another conversation in the inbox until the user selects it', async () => {
     const otherEntry: QuestionInboxEntry = {
       ...entry,
@@ -946,6 +1011,9 @@ describe('ChatLayout question inbox automatic retry', () => {
     toolCallId: 'question-9',
     prompt: 'Which quarter should I start from?',
     conversationTitle: 'Budget review',
+    provider: null,
+    mode: null,
+    workspace: null,
     agentName: null,
     raisedAtUtc: '2026-09-21T10:00:00.0000000Z',
     ...overrides,
@@ -997,6 +1065,44 @@ describe('ChatLayout question inbox automatic retry', () => {
 
     expect(sharedMocks.disconnectWebSocket).toHaveBeenCalledTimes(1);
     expect(wrapper.find('[data-testid="question-toast"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  /**
+   * The inbox's summary is built from the push, so it carries the bindings but none of the listing's
+   * other fields. It may only stand in for a conversation the sidebar has not paged in: overwriting a
+   * listed one would drop its preview, sharing and lineage.
+   */
+  it('adds an unlisted conversation from the inbox, with its bindings, and leaves a listed one alone', async () => {
+    const unlisted = {
+      ...remoteEntry,
+      conversation: { ...remoteEntry.conversation, provider: 'openai', mode: 'coder', workspace: 'repo' },
+    };
+    sharedMocks.questionEntries = [unlisted];
+    sharedMocks.addOrUpdateConversation.mockClear();
+    let wrapper = mountLayout();
+    await flushPromises();
+    sharedMocks.raiseQuestion!(raised());
+    await flushPromises();
+    await wrapper.get('[data-testid="question-toast-review"]').trigger('click');
+    await flushPromises();
+    expect(sharedMocks.addOrUpdateConversation).toHaveBeenCalledWith(
+      expect.objectContaining({ threadId: 'thread-9', provider: 'openai', mode: 'coder', workspace: 'repo' })
+    );
+    wrapper.unmount();
+
+    sharedMocks.currentThreadId = 'thread-1';
+    sharedMocks.conversations = [entry.conversation, makeConversation({ threadId: 'thread-9', preview: 'Listed' })];
+    sharedMocks.addOrUpdateConversation.mockClear();
+    wrapper = mountLayout();
+    await flushPromises();
+    sharedMocks.raiseQuestion!(raised());
+    await flushPromises();
+    await wrapper.get('[data-testid="question-toast-review"]').trigger('click');
+    await flushPromises();
+    expect(sharedMocks.addOrUpdateConversation).not.toHaveBeenCalledWith(
+      expect.objectContaining({ threadId: 'thread-9' })
+    );
     wrapper.unmount();
   });
 
@@ -1270,6 +1376,287 @@ describe('ChatLayout provider placement', () => {
   });
 });
 
+describe('ChatLayout sub-agent composer keeps a reply that was not sent (#868)', () => {
+  const child: SubAgentSummary = {
+    agentId: 'agent-unsent-reply',
+    name: 'Child agent',
+    template: 'default',
+    task: 'Reply to the parent',
+    status: 'completed',
+    threadId: 'subagent-unsent-reply',
+    lastActivityUtc: null,
+  };
+
+  beforeEach(() => {
+    sharedMocks.chatLoading = false;
+    sharedMocks.isSending = false;
+    sharedMocks.currentThreadId = 'thread-1';
+    sharedMocks.conversations = [makeConversation({ threadId: 'thread-1' })];
+    sharedMocks.subAgentChildren = [child];
+    sharedMocks.focusChild.mockReset();
+    sharedMocks.focusChild.mockImplementation(async (agentId: string) => {
+      sharedMocks.focusedAgentIdRef!.value = agentId;
+    });
+    sharedMocks.sendToFocusedChild.mockReset();
+  });
+
+  afterEach(() => {
+    sharedMocks.subAgentChildren = [];
+    sharedMocks.focusedAgentIdRef = null;
+    sharedMocks.focusChild.mockReset();
+    sharedMocks.focusChild.mockImplementation(async () => {});
+    sharedMocks.sendToFocusedChild.mockReset();
+    sharedMocks.sendToFocusedChild.mockImplementation(async () => true);
+  });
+
+  const mounted: { unmount: () => void }[] = [];
+  afterEach(() => {
+    mounted.splice(0).forEach((w) => w.unmount());
+  });
+
+  const sendFromChildComposer = async (sent: boolean) => {
+    sharedMocks.sendToFocusedChild.mockResolvedValue(sent);
+    const wrapper = mount(ChatLayout, {
+      attachTo: document.body,
+      global: {
+        stubs: { ConversationSidebar: true, MessageList: true, PendingMessageQueue: true, PendingQuestionDock: true },
+      },
+    });
+    mounted.push(wrapper);
+    await flushPromises();
+    await wrapper.get('[data-testid="conversation-tab"][data-tab-id="agents"]').trigger('click');
+    await wrapper.get('[data-testid="agent-picker-option"][data-agent-id="agent-unsent-reply"]').trigger('click');
+    await flushPromises();
+
+    const textarea = wrapper.get('[data-testid="subagent-view"] [data-testid="chat-input-textarea"]');
+    await textarea.setValue('follow-up');
+    await wrapper.get('[data-testid="subagent-view"] [data-testid="send-button"]').trigger('click');
+    await flushPromises();
+    expect(sharedMocks.sendToFocusedChild).toHaveBeenCalledWith('follow-up');
+    return (textarea.element as HTMLTextAreaElement).value;
+  };
+
+  it('puts the text back in the composer when the send fails', async () => {
+    expect(await sendFromChildComposer(false)).toBe('follow-up');
+  });
+
+  it('clears the composer when the send succeeds', async () => {
+    expect(await sendFromChildComposer(true)).toBe('');
+  });
+
+  it('puts a reply the server refused as read-only back in the composer', async () => {
+    expect(await sendFromChildComposer(true)).toBe('');
+
+    sharedMocks.refusedTextRef!.value = 'follow-up';
+    await flushPromises();
+
+    const textarea = document.querySelector<HTMLTextAreaElement>(
+      '[data-testid="subagent-view"] [data-testid="chat-input-textarea"]'
+    );
+    expect(textarea?.value).toBe('follow-up');
+    expect(sharedMocks.refusedTextRef!.value, 'taken, so it is put back once').toBeNull();
+  });
+
+  const childComposer = () =>
+    document.querySelector<HTMLTextAreaElement>('[data-testid="subagent-view"] [data-testid="chat-input-textarea"]')!;
+  const childError = () => document.querySelector('[data-testid="subagent-view"] [data-testid="subagent-error"]');
+
+  const unsentTexts = () =>
+    Array.from(document.querySelectorAll('[data-testid="subagent-view"] [data-testid="subagent-unsent-text"]')).map(
+      (el) => el.textContent
+    );
+
+  it('keeps a newer draft when a late send failure arrives, and lists the unsent text', async () => {
+    let finishSend!: (sent: boolean) => void;
+    sharedMocks.sendToFocusedChild.mockImplementation(
+      () => new Promise<boolean>((resolve) => (finishSend = resolve))
+    );
+    const wrapper = mount(ChatLayout, {
+      attachTo: document.body,
+      global: {
+        stubs: { ConversationSidebar: true, MessageList: true, PendingMessageQueue: true, PendingQuestionDock: true },
+      },
+    });
+    mounted.push(wrapper);
+    await flushPromises();
+    await wrapper.get('[data-testid="conversation-tab"][data-tab-id="agents"]').trigger('click');
+    await wrapper.get('[data-testid="agent-picker-option"][data-agent-id="agent-unsent-reply"]').trigger('click');
+    await flushPromises();
+    const textarea = wrapper.get('[data-testid="subagent-view"] [data-testid="chat-input-textarea"]');
+    await textarea.setValue('follow-up');
+    await wrapper.get('[data-testid="subagent-view"] [data-testid="send-button"]').trigger('click');
+    await flushPromises();
+
+    await textarea.setValue('newer draft');
+    sharedMocks.subAgentErrorRef!.value = 'Message not sent. Could not reconnect to the sub-agent.';
+    finishSend(false);
+    await flushPromises();
+
+    expect(childComposer().value, 'the newer draft is not overwritten').toBe('newer draft');
+    expect(childError()?.textContent).toContain('Could not reconnect');
+    expect(unsentTexts(), 'the unsent text stays recoverable').toEqual(['follow-up']);
+  });
+
+  it('keeps a newer draft when a read-only refusal arrives, and lists the refused text', async () => {
+    expect(await sendFromChildComposer(true)).toBe('');
+    const textarea = childComposer();
+    textarea.value = 'newer draft';
+    textarea.dispatchEvent(new Event('input'));
+    await flushPromises();
+
+    sharedMocks.subAgentErrorRef!.value = 'This sub-agent is read-only here; the message was not sent.';
+    sharedMocks.refusedTextRef!.value = 'follow-up';
+    await flushPromises();
+
+    expect(childComposer().value, 'the newer draft is not overwritten').toBe('newer draft');
+    expect(childError()?.textContent).toContain('read-only');
+    expect(unsentTexts(), 'the refused text stays recoverable').toEqual(['follow-up']);
+    expect(sharedMocks.refusedTextRef!.value).toBeNull();
+  });
+
+  /** Sends one reply, then types a newer draft that each later failure must leave alone. */
+  const sendThenDraft = async (draft: string) => {
+    expect(await sendFromChildComposer(true)).toBe('');
+    const textarea = childComposer();
+    textarea.value = draft;
+    textarea.dispatchEvent(new Event('input'));
+    await flushPromises();
+  };
+  const failRelay = async (text: string, error: string) => {
+    sharedMocks.subAgentErrorRef!.value = `Message not sent. ${error}`;
+    sharedMocks.refusedTextRef!.value = text;
+    await flushPromises();
+  };
+
+  it('keeps both replies when two relay failures arrive behind a newer draft', async () => {
+    await sendThenDraft('newer draft');
+
+    await failRelay('first reply', 'relay one failed');
+    await failRelay('second reply', 'relay two failed');
+
+    expect(childComposer().value, 'the newer draft is not overwritten').toBe('newer draft');
+    expect(childError()?.textContent, 'the banner shows the latest error').toContain('relay two failed');
+    expect(unsentTexts(), 'the second failure does not take the first reply away').toEqual([
+      'first reply',
+      'second reply',
+    ]);
+  });
+
+  it('puts a listed reply back only into an empty composer', async () => {
+    await sendThenDraft('newer draft');
+    await failRelay('first reply', 'relay failed');
+    const putBack = () =>
+      document.querySelector<HTMLButtonElement>('[data-testid="subagent-view"] [data-testid="subagent-unsent-put-back"]')!;
+
+    expect(putBack().disabled, 'not while the newer draft is there').toBe(true);
+    putBack().click();
+    await flushPromises();
+    expect(childComposer().value).toBe('newer draft');
+    expect(unsentTexts()).toEqual(['first reply']);
+
+    const textarea = childComposer();
+    textarea.value = '';
+    textarea.dispatchEvent(new Event('input'));
+    await flushPromises();
+    expect(putBack().disabled).toBe(false);
+    putBack().focus();
+    putBack().click();
+    await flushPromises();
+    expect(childComposer().value).toBe('first reply');
+    expect(unsentTexts(), 'a reply put back leaves the list').toEqual([]);
+    expect(document.activeElement, 'focus follows the text into the composer').toBe(childComposer());
+  });
+
+  it('dismisses a listed reply and moves focus to the next one, then to the composer', async () => {
+    await sendThenDraft('newer draft');
+    await failRelay('first reply', 'relay failed');
+    await failRelay('second reply', 'relay failed');
+    await failRelay('third reply', 'relay failed');
+    const dismissButtons = () =>
+      Array.from(
+        document.querySelectorAll<HTMLButtonElement>('[data-testid="subagent-view"] [data-testid="subagent-unsent-dismiss"]')
+      );
+    const dismissFocused = async (index: number) => {
+      dismissButtons()[index].focus();
+      dismissButtons()[index].click();
+      await flushPromises();
+    };
+
+    await dismissFocused(0);
+    expect(unsentTexts()).toEqual(['second reply', 'third reply']);
+    expect(childComposer().value).toBe('newer draft');
+    expect(document.activeElement, 'the row that slid into place takes focus').toBe(dismissButtons()[0]);
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('Dismiss unsent message 1');
+
+    await dismissFocused(1);
+    expect(unsentTexts()).toEqual(['second reply']);
+    expect(document.activeElement, 'after the last row, focus goes to the row above').toBe(dismissButtons()[0]);
+
+    await dismissFocused(0);
+    expect(unsentTexts()).toEqual([]);
+    expect(document.activeElement, 'with the list gone, focus goes to the composer').toBe(childComposer());
+  });
+
+  it('clears the unsent list when the user moves to another child', async () => {
+    sharedMocks.subAgentChildren = [child, { ...child, agentId: 'agent-other', threadId: 'subagent-other' }];
+    await sendThenDraft('newer draft');
+    await failRelay('first reply', 'relay failed');
+    expect(unsentTexts()).toEqual(['first reply']);
+
+    // With a child open, the agent tab is named after that child.
+    document.querySelector<HTMLElement>('[data-testid="conversation-tab"][data-tab-id="agent-unsent-reply"]')!.click();
+    await flushPromises();
+    document.querySelector<HTMLElement>('[data-testid="agent-picker-option"][data-agent-id="agent-other"]')!.click();
+    await flushPromises();
+
+    expect(sharedMocks.focusedAgentIdRef!.value).toBe('agent-other');
+    expect(unsentTexts(), "another child's tab does not show this child's unsent replies").toEqual([]);
+  });
+
+  it("does not put a failed reply into another conversation's child with the same id", async () => {
+    sharedMocks.conversations = [makeConversation({ threadId: 'thread-1' }), makeConversation({ threadId: 'thread-2' })];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({ ok: false, status: 404, statusText: 'Not Found', json: async () => ({}) }))
+    );
+    let finishSend!: (sent: boolean) => void;
+    sharedMocks.sendToFocusedChild.mockImplementation(
+      () => new Promise<boolean>((resolve) => (finishSend = resolve))
+    );
+    const wrapper = mount(ChatLayout, {
+      attachTo: document.body,
+      global: {
+        stubs: { ConversationSidebar: true, MessageList: true, PendingMessageQueue: true, PendingQuestionDock: true },
+      },
+    });
+    mounted.push(wrapper);
+    const openChild = async () => {
+      await wrapper.get('[data-testid="conversation-tab"][data-tab-id="agents"]').trigger('click');
+      await wrapper.get('[data-testid="agent-picker-option"][data-agent-id="agent-unsent-reply"]').trigger('click');
+      await flushPromises();
+    };
+    try {
+      await flushPromises();
+      await openChild();
+      await wrapper.get('[data-testid="subagent-view"] [data-testid="chat-input-textarea"]').setValue('meant for thread-1');
+      await wrapper.get('[data-testid="subagent-view"] [data-testid="send-button"]').trigger('click');
+      await flushPromises();
+
+      // The user moves to thread-2, whose child has the same id, before the send settles.
+      sharedMocks.chatThreadIdRef!.value = 'thread-2';
+      await flushPromises();
+      await openChild();
+      expect(sharedMocks.focusedAgentIdRef!.value).toBe('agent-unsent-reply');
+      finishSend(false);
+      await flushPromises();
+
+      expect(childComposer().value, "thread-1's reply does not land in thread-2").toBe('');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
 describe('ChatLayout workspace project integration', () => {
   const openCreateForm = vi.fn();
   const openEditForm = vi.fn();
@@ -1329,6 +1716,7 @@ describe('ChatLayout workspace project integration', () => {
     sharedMocks.setModeId?.('default');
     sharedMocks.workspaceCatalogLoad = Promise.resolve();
     sharedMocks.selectWorkspace.mockReset();
+    sharedMocks.loadModes.mockClear();
     sharedMocks.selectWorkspace.mockImplementation((workspaceId: string) => {
       if (sharedMocks.workspaceSelectionRef) {
         sharedMocks.workspaceSelectionRef.value = workspaceId;
@@ -1366,6 +1754,16 @@ describe('ChatLayout workspace project integration', () => {
       providerId: 'anthropic',
       modeId: 'default',
     });
+  });
+
+  it('reloads available modes for the selected workspace', async () => {
+    mountLayout();
+    await flushPromises();
+    expect(sharedMocks.loadModes).toHaveBeenCalledWith('default');
+
+    sharedMocks.selectWorkspace('repo');
+    await flushPromises();
+    expect(sharedMocks.loadModes).toHaveBeenCalledWith('repo');
   });
 
   it('shows one editable project picker above the root composer only for a blank chat', async () => {
@@ -1507,6 +1905,150 @@ describe('ChatLayout handleSelectProvider start-gating', () => {
   });
 });
 
+// #792: a switch onto a CLI provider rebuilds the parent agent, which stops its running sub-agents. The
+// picker asks first, but only for that switch: every other one is served in place and keeps them.
+describe('ChatLayout warns before a provider switch stops sub-agents (#792)', () => {
+  let target = 'claude';
+  const child = (status: SubAgentSummary['status']): SubAgentSummary => ({
+    agentId: `agent-${status}`,
+    name: 'Child agent',
+    template: 'default',
+    task: 'Work for the parent',
+    status,
+    threadId: `subagent-${status}`,
+    lastActivityUtc: null,
+  });
+  const switchTo = async (provider: string) => {
+    target = provider;
+    const wrapper = mount(ChatLayout, {
+      global: {
+        stubs: {
+          ConversationSidebar: true,
+          MessageList: true,
+          PendingMessageQueue: true,
+          ChatInput: {
+            template: '<div><slot name="mode-control" /><slot name="context-control" /></div>',
+          },
+          ProviderSelector: {
+            props: ['disabled'],
+            setup: () => ({ pick: () => target }),
+            template:
+              '<button data-test="provider-select" :disabled="disabled" @click="$emit(\'select-provider\', pick())">Provider</button>',
+          },
+        },
+      },
+    });
+    await flushPromises();
+    await wrapper.get('[data-test="provider-select"]').trigger('click');
+    await flushPromises();
+  };
+
+  beforeEach(() => {
+    sharedMocks.chatLoading = false;
+    sharedMocks.isSending = false;
+    sharedMocks.switchProvider.mockReset();
+    sharedMocks.disconnectWebSocket.mockReset();
+    sharedMocks.currentThreadId = 'thread-1';
+    sharedMocks.conversations = [makeConversation({ threadId: 'thread-1', provider: 'test' })];
+    sharedMocks.listSubAgents.mockReset().mockResolvedValue([]);
+  });
+
+  afterEach(() => {
+    sharedMocks.subAgentChildren = [];
+    vi.restoreAllMocks();
+  });
+
+  it('asks before an API-to-CLI switch with live sub-agents, and a cancel keeps the provider', async () => {
+    sharedMocks.listSubAgents.mockResolvedValue([child('running'), child('queued'), child('completed')]);
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+
+    await switchTo('claude');
+
+    expect(sharedMocks.listSubAgents).toHaveBeenCalledWith('thread-1');
+    expect(confirm).toHaveBeenCalledWith('2 sub-agents are running and will be stopped. Switch anyway?');
+    expect(sharedMocks.disconnectWebSocket).not.toHaveBeenCalled();
+    expect(sharedMocks.switchProvider).not.toHaveBeenCalled();
+  });
+
+  it('switches once the user accepts the warning', async () => {
+    sharedMocks.listSubAgents.mockResolvedValue([child('running')]);
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+
+    await switchTo('claude-mock');
+
+    expect(confirm).toHaveBeenCalledWith('1 sub-agent is running and will be stopped. Switch anyway?');
+    expect(sharedMocks.switchProvider).toHaveBeenCalledWith('thread-1', 'claude-mock');
+  });
+
+  // The panel's list can be a poll behind, or superseded by an overlapping poll, so the warning never
+  // reads it: a running child only the fresh read sees still asks, and a stale running one does not.
+  it.each([
+    ['asks for a child only the fresh read sees', [], [child('running')], true],
+    ['does not ask for a child only the stale panel list shows', [child('running')], [], false],
+  ])('%s', async (_case, panel, fresh, asks) => {
+    sharedMocks.subAgentChildren = panel;
+    sharedMocks.listSubAgents.mockResolvedValue(fresh);
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+
+    await switchTo('claude');
+
+    expect(confirm).toHaveBeenCalledTimes(asks ? 1 : 0);
+    expect(sharedMocks.switchProvider).toHaveBeenCalledTimes(asks ? 0 : 1);
+  });
+
+  it('asks when the roster cannot be read, instead of treating it as empty', async () => {
+    sharedMocks.listSubAgents.mockRejectedValue(new Error('Failed to list sub-agents: 500'));
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+
+    await switchTo('claude');
+
+    expect(confirm).toHaveBeenCalledWith(
+      'Could not check for running sub-agents. Any that are running will be stopped. Switch anyway?'
+    );
+    expect(sharedMocks.switchProvider).not.toHaveBeenCalled();
+  });
+
+  it('drops the switch when another conversation is selected while the roster loads', async () => {
+    let finishRead: (list: SubAgentSummary[]) => void = () => {};
+    sharedMocks.listSubAgents.mockReturnValue(new Promise((resolve) => (finishRead = resolve)));
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+
+    await switchTo('claude');
+    sharedMocks.currentThreadIdRef!.value = 'thread-2';
+    finishRead([child('running')]);
+    await flushPromises();
+
+    expect(confirm).not.toHaveBeenCalled();
+    expect(sharedMocks.disconnectWebSocket).not.toHaveBeenCalled();
+    expect(sharedMocks.switchProvider).not.toHaveBeenCalled();
+  });
+
+  // A CLI agent owns no sub-agent manager, so leaving it stops nothing, whichever way the switch goes.
+  it.each(['openai', 'codex'])('does not ask when leaving a CLI provider for %s', async (provider) => {
+    sharedMocks.conversations = [makeConversation({ threadId: 'thread-1', provider: 'claude' })];
+    sharedMocks.listSubAgents.mockResolvedValue([child('running')]);
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+
+    await switchTo(provider);
+
+    expect(confirm).not.toHaveBeenCalled();
+    expect(sharedMocks.switchProvider).toHaveBeenCalledWith('thread-1', provider);
+  });
+
+  it.each([
+    ['an API-to-API switch, which keeps the sub-agents', 'openai', [child('running')]],
+    ['a switch with no live sub-agent', 'claude', [child('completed'), child('stopped')]],
+  ])('does not ask for %s', async (_case, provider, children) => {
+    sharedMocks.listSubAgents.mockResolvedValue(children);
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+
+    await switchTo(provider);
+
+    expect(confirm).not.toHaveBeenCalled();
+    expect(sharedMocks.switchProvider).toHaveBeenCalledWith('thread-1', provider);
+  });
+});
+
 // BUG 3: opening (or refreshing into) a conversation must restore its bound provider/mode/workspace
 // into the header selectors, instead of leaving the process defaults (Anthropic / General Assistant).
 // The selectors are process-local, so on a refresh they reset to defaults; handleSelectConversation
@@ -1644,6 +2186,37 @@ describe('ChatLayout ?threadId= deep link', () => {
     expect(sharedMocks.resumeStreamIfActive).toHaveBeenCalledWith('thread-older');
   });
 
+  // Found by hand: a deleted original is still listed (its forks read it), so page-one membership
+  // opened it as an empty chat whose sends were refused and lost.
+  it('shows a not-found state for a deep-linked original that was deleted but is kept for its forks', async () => {
+    sharedMocks.currentThreadId = null;
+    sharedMocks.conversations = [
+      makeConversation({ threadId: 'thread-deleted', deleted: true, lastUpdated: 9 }),
+      makeConversation({ threadId: 'thread-1', lastUpdated: 1 }),
+    ];
+    setQuery('threadId=thread-deleted');
+
+    const wrapper = mountLayout();
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="conversation-not-found"]').exists()).toBe(true);
+    expect(sharedMocks.resumeStreamIfActive).not.toHaveBeenCalled();
+  });
+
+  it('never restores a deleted original as the most recent conversation', async () => {
+    sharedMocks.currentThreadId = null;
+    sharedMocks.conversations = [
+      makeConversation({ threadId: 'thread-deleted', deleted: true, lastUpdated: 9 }),
+      makeConversation({ threadId: 'thread-1', lastUpdated: 1 }),
+    ];
+
+    mountLayout();
+    await flushPromises();
+
+    expect(sharedMocks.resumeStreamIfActive).toHaveBeenCalledWith('thread-1');
+    expect(sharedMocks.resumeStreamIfActive).not.toHaveBeenCalledWith('thread-deleted');
+  });
+
   it('shows a not-found state for a deep-linked thread the backend does not have', async () => {
     sharedMocks.currentThreadId = null;
     sharedMocks.conversations = [makeConversation({ threadId: 'thread-1' })];
@@ -1684,6 +2257,155 @@ describe('ChatLayout ?threadId= deep link', () => {
 
     expect(wrapper.find('[data-testid="conversation-not-found"]').exists()).toBe(false);
     expect(sharedMocks.resumeStreamIfActive).toHaveBeenCalledWith('thread-1');
+  });
+});
+
+// Found by hand: on page load the most recently used conversation is restored only after every
+// catalog has loaded, which can take seconds. A New chat clicked in that window was overridden by the
+// late restore, and the message typed into the "new" chat was sent into the old conversation.
+describe('ChatLayout load-time restore vs the user', () => {
+  const mountLayout = () =>
+    mount(ChatLayout, {
+      global: {
+        stubs: {
+          ConversationSidebar: true,
+          MessageList: true,
+          PendingMessageQueue: true,
+          ChatInput: true,
+        },
+      },
+    });
+
+  const sidebar = (wrapper: ReturnType<typeof mountLayout>) => wrapper.findComponent({ name: 'ConversationSidebar' });
+
+  /** A promise the test resolves by hand, so a step can be held open while the user acts. */
+  const held = () => {
+    let release!: () => void;
+    const promise = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return { promise, release };
+  };
+
+  beforeEach(() => {
+    window.history.pushState({}, '', '/');
+    sharedMocks.chatLoading = false;
+    sharedMocks.isSending = false;
+    sharedMocks.modesLoading = false;
+    sharedMocks.currentThreadId = null;
+    sharedMocks.conversations = [
+      makeConversation({ threadId: 'thread-newest', lastUpdated: 9 }),
+      makeConversation({ threadId: 'thread-older', lastUpdated: 1 }),
+    ];
+    sharedMocks.resumeStreamIfActive.mockReset();
+    sharedMocks.resumeStreamIfActive.mockResolvedValue(undefined);
+    sharedMocks.setThreadId.mockClear();
+    sharedMocks.loadConversations.mockReset();
+    sharedMocks.loadConversations.mockResolvedValue(undefined);
+    sharedMocks.clearMessages.mockReset();
+  });
+
+  afterEach(() => {
+    window.history.pushState({}, '', '/');
+  });
+
+  it('keeps a New chat clicked while the catalogs load, instead of restoring the last conversation', async () => {
+    const load = held();
+    sharedMocks.loadConversations.mockReturnValueOnce(load.promise);
+    const wrapper = mountLayout();
+    await flushPromises();
+
+    sidebar(wrapper).vm.$emit('newChat');
+    await flushPromises();
+    load.release();
+    await flushPromises();
+
+    expect(sharedMocks.resumeStreamIfActive).not.toHaveBeenCalled();
+    expect(sharedMocks.setThreadId).not.toHaveBeenCalledWith('thread-newest');
+    expect(sharedMocks.setThreadId).toHaveBeenLastCalledWith(null);
+  });
+
+  it('keeps a conversation the user opened while the catalogs load', async () => {
+    const load = held();
+    sharedMocks.loadConversations.mockReturnValueOnce(load.promise);
+    const wrapper = mountLayout();
+    await flushPromises();
+
+    sidebar(wrapper).vm.$emit('selectConversation', 'thread-older');
+    await flushPromises();
+    load.release();
+    await flushPromises();
+
+    expect(sharedMocks.resumeStreamIfActive).toHaveBeenCalledTimes(1);
+    expect(sharedMocks.resumeStreamIfActive).toHaveBeenCalledWith('thread-older');
+    expect(sharedMocks.setThreadId).toHaveBeenLastCalledWith('thread-older');
+  });
+
+  it('keeps a New chat clicked while the restore is still switching to the last conversation', async () => {
+    // The restore has started opening thread-newest and is waiting to clear the old transcript.
+    const clearing = held();
+    sharedMocks.clearMessages.mockReturnValueOnce(clearing.promise);
+    const wrapper = mountLayout();
+    await flushPromises();
+
+    sidebar(wrapper).vm.$emit('newChat');
+    await flushPromises();
+    clearing.release();
+    await flushPromises();
+
+    expect(sharedMocks.resumeStreamIfActive).not.toHaveBeenCalled();
+    expect(sharedMocks.setThreadId).not.toHaveBeenCalledWith('thread-newest');
+    expect(sharedMocks.setThreadId).toHaveBeenLastCalledWith(null);
+  });
+
+  it('keeps a conversation opened while an earlier New chat was still clearing', async () => {
+    const wrapper = mountLayout();
+    await flushPromises();
+    sharedMocks.setThreadId.mockClear();
+
+    const clearing = held();
+    sharedMocks.clearMessages.mockReturnValueOnce(clearing.promise);
+    sidebar(wrapper).vm.$emit('newChat');
+    await flushPromises();
+    sidebar(wrapper).vm.$emit('selectConversation', 'thread-older');
+    await flushPromises();
+    clearing.release();
+    await flushPromises();
+
+    expect(sharedMocks.setThreadId).not.toHaveBeenCalledWith(null);
+    expect(sharedMocks.setThreadId).toHaveBeenLastCalledWith('thread-older');
+  });
+
+  it('keeps a New chat clicked while a deep link is still being looked up', async () => {
+    window.history.pushState({}, '', '/?threadId=thread-unlisted');
+    let answer!: (exists: boolean) => void;
+    sharedMocks.conversationExists.mockReset();
+    sharedMocks.conversationExists.mockReturnValueOnce(
+      new Promise<boolean>((resolve) => {
+        answer = resolve;
+      }),
+    );
+    const wrapper = mountLayout();
+    await flushPromises();
+
+    sidebar(wrapper).vm.$emit('newChat');
+    await flushPromises();
+    answer(true);
+    await flushPromises();
+
+    expect(sharedMocks.resumeStreamIfActive).not.toHaveBeenCalled();
+    expect(sharedMocks.setThreadId).toHaveBeenLastCalledWith(null);
+  });
+
+  it('still restores the most recently used conversation when the user does nothing', async () => {
+    const load = held();
+    sharedMocks.loadConversations.mockReturnValueOnce(load.promise);
+    mountLayout();
+    await flushPromises();
+    load.release();
+    await flushPromises();
+
+    expect(sharedMocks.resumeStreamIfActive).toHaveBeenCalledWith('thread-newest');
   });
 });
 
@@ -3246,6 +3968,10 @@ describe('ChatLayout artifact preview modal lifecycle (596/F-001, #594 D6)', () 
           // The SUBJECT here is ChatLayout's mount gate, not the modal's internals
           // (ArtifactPreviewModal.test.ts owns those).
           ArtifactPreviewModal: ArtifactPreviewModalStub,
+          SandboxAppPreview: defineComponent({
+            props: ['threadId', 'workspaceId', 'appId', 'name'],
+            template: '<div data-testid="sandbox-app-preview-stub" :data-workspace-id="workspaceId">{{ name }}</div>',
+          }),
         },
       },
     });
@@ -3312,6 +4038,27 @@ describe('ChatLayout artifact preview modal lifecycle (596/F-001, #594 D6)', () 
     const wrapper = await mountWithOpenModal();
     expect(wrapper.getComponent(ArtifactPreviewModalStub).attributes()).toHaveProperty('embedded');
     expect(wrapper.find('[data-testid="workspace-preview-region"]').exists()).toBe(true);
+  });
+
+  it('opens an approved app in the existing preview tabs', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => ({
+      ok: String(url).endsWith('/apps'),
+      status: String(url).endsWith('/apps') ? 200 : 404,
+      json: async () => String(url).endsWith('/apps')
+        ? { apps: [{ kind: 'mini-web-app', workspaceId: 'workspace-1', id: 'budget', name: 'Budget explorer', link: '#mini-app?workspace=workspace-1&app=budget' }] }
+        : {},
+    })));
+    const wrapper = mountLayout();
+    await flushPromises();
+    await wrapper.get('[data-testid="conversation-inspector-launcher"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('#inspector-tab-apps').trigger('click');
+    await wrapper.get('[data-testid="open-sandbox-app-budget"]').trigger('click');
+    expect(wrapper.get('[data-testid="sandbox-app-preview-stub"]').text()).toBe('Budget explorer');
+    expect(wrapper.get('[data-testid="sandbox-app-preview-stub"]').attributes('data-workspace-id')).toBe('workspace-1');
+    expect(wrapper.get('[role="tablist"]').text()).toContain('Budget explorer');
+    await wrapper.get('[aria-label="Close Budget explorer"]').trigger('click');
+    expect(wrapper.find('[data-testid="sandbox-app-preview-stub"]').exists()).toBe(false);
   });
 
   it('restores the mounted conversation when the inspector closes from expanded reading', async () => {
@@ -3527,5 +4274,77 @@ describe('ChatLayout artifact-preview / sidebar geometry (#594 D6 / #603 F-001, 
     );
     const sidebar = readSrc('../../components/ConversationSidebar.vue');
     expect(sidebar).toMatch(/@media\s*\(max-width:\s*768px\)/);
+  });
+});
+
+// Fork a conversation: ChatLayout decides WHETHER the buttons show (started, non-CLI conversation) and
+// what a fork does next — open the new conversation through the sidebar-select path, then pre-fill the
+// composer for "Edit in fork". MessageList's own visibility rules are covered in MessageListFork.test.ts.
+describe('ChatLayout fork a conversation', () => {
+  const mountWithForkProbe = () =>
+    mount(ChatLayout, {
+      global: {
+        stubs: {
+          ConversationSidebar: true,
+          MessageList: {
+            props: ['forkActions', 'branchPoints'],
+            template: `<div data-test="ml" :data-fork-actions="String(forkActions)" :data-branch-count="branchPoints.length">
+              <button data-test="edit" @click="$emit('edit-in-fork', 'pm-u1')">edit</button>
+            </div>`,
+          },
+          PendingMessageQueue: true,
+          PendingQuestionDock: true,
+          ModeSelector: true,
+          ProviderSelector: true,
+          WorkspaceSelector: true,
+        },
+      },
+    });
+
+  beforeEach(() => {
+    sharedMocks.chatLoading = false;
+    sharedMocks.isSending = false;
+    sharedMocks.currentThreadId = 'thread-1';
+    sharedMocks.setThreadId.mockReset();
+    sharedMocks.resumeStreamIfActive.mockReset();
+    sharedMocks.resumeStreamIfActive.mockResolvedValue(undefined);
+    sharedMocks.forkConversation.mockReset();
+    sharedMocks.loadBranches.mockReset();
+    sharedMocks.loadBranches.mockResolvedValue({ points: [] });
+  });
+
+  it('offers fork actions for an API provider and hides them for a CLI-backed one', async () => {
+    sharedMocks.conversations = [makeConversation({ threadId: 'thread-1', provider: 'openai' })];
+    const api = mountWithForkProbe();
+    await flushPromises();
+    expect(api.get('[data-test="ml"]').attributes('data-fork-actions')).toBe('true');
+
+    sharedMocks.conversations = [makeConversation({ threadId: 'thread-1', provider: 'claude' })];
+    const cli = mountWithForkProbe();
+    await flushPromises();
+    expect(cli.get('[data-test="ml"]').attributes('data-fork-actions')).toBe('false');
+  });
+
+  it('"Edit in fork" forks before the message, opens the fork like a sidebar select, and pre-fills the composer', async () => {
+    sharedMocks.conversations = [makeConversation({ threadId: 'thread-1', provider: 'openai' })];
+    sharedMocks.forkConversation.mockResolvedValue({
+      threadId: 'fork-1',
+      title: 'Fork',
+      forkedFrom: { threadId: 'thread-1', messageId: 'm2', seq: 2 },
+      rootThreadId: 'thread-1',
+      prefillText: 'old user text',
+    });
+    const wrapper = mountWithForkProbe();
+    await flushPromises();
+
+    await wrapper.get('[data-test="edit"]').trigger('click');
+    await flushPromises();
+
+    expect(sharedMocks.forkConversation).toHaveBeenCalledWith('thread-1', { beforeMessageId: 'pm-u1' });
+    expect(sharedMocks.setThreadId).toHaveBeenCalledWith('fork-1');
+    expect(sharedMocks.loadBranches).toHaveBeenCalledWith('fork-1');
+    expect((wrapper.get('[data-testid="chat-input-textarea"]').element as HTMLTextAreaElement).value).toBe(
+      'old user text'
+    );
   });
 });

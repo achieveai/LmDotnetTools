@@ -13,73 +13,6 @@ public class SandboxClientLifecycleTests
         """;
 
     [Fact]
-    public async Task CreateAsync_NativeHome_IsIndependentOfWorkspace_AndRequiresStoredAcknowledgement()
-    {
-        var (client, handler) = TestSupport.CreateBorrowedClient();
-        handler.OnJson(
-            HttpMethod.Post,
-            "/api/v1/sandboxes",
-            """{"session_id":"sess-1","volumes":{"workspace":{"container_path":"/remote-only/workspace","home":".worktrees/Nova-0"}}}"""
-        );
-        var info = await client.CreateAsync(new SandboxCreateRequest("nova-reviews", home: "./.worktrees//Nova-0/"));
-        var body = JsonDocument.Parse(handler.Requests.Single().Body!).RootElement;
-        body.GetProperty("workspace").GetString().Should().Be("nova-reviews");
-        body.GetProperty("home").GetString().Should().Be(".worktrees/Nova-0");
-        info.HomeRelativePath.Should().Be(".worktrees/Nova-0");
-        info.WorkspaceContainerPath.Should().Be("/remote-only/workspace");
-    }
-
-    [Theory]
-    [InlineData("{}")]
-    [InlineData("{\"home\":null}")]
-    [InlineData("{\"home\":\".worktrees/Nova-1\"}")]
-    [InlineData("{\"home\":\"./.worktrees/Nova-0\"}")]
-    public async Task CreateAsync_UnacknowledgedHome_FailsClosed(string mount)
-    {
-        var (client, handler) = TestSupport.CreateBorrowedClient();
-        handler.OnJson(
-            HttpMethod.Post,
-            "/api/v1/sandboxes",
-            "{\"session_id\":\"sess-1\",\"volumes\":{\"workspace\":" + mount + "}}"
-        );
-        var exception = await Assert.ThrowsAsync<SandboxHomeAcknowledgementException>(() =>
-            client.CreateAsync(new SandboxCreateRequest("nova-reviews", home: ".worktrees/Nova-0"))
-        );
-        exception.CreatedSessionId.Should().Be("sess-1");
-        exception.RequestedHome.Should().Be(".worktrees/Nova-0");
-        exception.CleanupSucceeded.Should().BeNull();
-        handler.Requests.Should().NotContain(request => request.Method == HttpMethod.Delete);
-    }
-
-    [Theory]
-    [InlineData(null)]
-    [InlineData(".")]
-    public async Task CreateAsync_RootHome_OmitsFieldAndRemainsLegacyCompatible(string? home)
-    {
-        var (client, handler) = TestSupport.CreateBorrowedClient();
-        handler.OnJson(HttpMethod.Post, "/api/v1/sandboxes", CreateResponseJson);
-        var info = await client.CreateAsync(new SandboxCreateRequest("nova-reviews", home: home));
-        JsonDocument
-            .Parse(handler.Requests.Single().Body!)
-            .RootElement.TryGetProperty("home", out _)
-            .Should()
-            .BeFalse();
-        info.HomeRelativePath.Should().BeNull();
-    }
-
-    [Fact]
-    public async Task GetAsync_ReportsStoredHome()
-    {
-        var (client, handler) = TestSupport.CreateBorrowedClient();
-        handler.OnJson(
-            HttpMethod.Get,
-            "/api/v1/sandboxes/sess-1",
-            """{"session_id":"sess-1","volumes":{"workspace":{"home":".worktrees/Nova-0"}}}"""
-        );
-        (await client.GetAsync("sess-1")).HomeRelativePath.Should().Be(".worktrees/Nova-0");
-    }
-
-    [Fact]
     public async Task CreateAsync_HappyPath_ReturnsSandboxInfo()
     {
         var (client, handler) = TestSupport.CreateBorrowedClient();
@@ -90,6 +23,54 @@ public class SandboxClientLifecycleTests
         info.SessionId.Should().Be("sess-1");
         info.ContainerId.Should().Be("container-1");
         info.WorkspaceContainerPath.Should().Be("/workspace");
+    }
+
+    [Fact]
+    public async Task GetAsync_PreservesGatewayReportedLogicalWorkspaceIdentity()
+    {
+        var (client, handler) = TestSupport.CreateBorrowedClient();
+        handler.OnJson(
+            HttpMethod.Get,
+            "/api/v1/sandboxes/sess-1",
+            """{"session_id":"sess-1","container_id":"container-1","volumes":{"workspace":{"container_path":"/workspace","read_only":false,"relative_path":"app-namespace/nova-reviews"}}}"""
+        );
+        var info = await client.GetAsync("sess-1");
+        info.WorkspaceRelativePath.Should().Be("app-namespace/nova-reviews");
+    }
+
+    [Fact]
+    public async Task CreateAsync_PluginMountsUsePluginsWireField_SeparateFromPluginSelection()
+    {
+        var (client, handler) = TestSupport.CreateBorrowedClient();
+        handler.OnJson(HttpMethod.Post, "/api/v1/sandboxes", CreateResponseJson);
+
+        _ = await client.CreateAsync(
+            new SandboxCreateRequest(
+                "ws",
+                pluginSelection: [new SandboxPluginRef("official", "code-review")],
+                pluginMounts: [new SandboxPluginMount("sandbox-apps", "sandbox-apps", "global")]
+            )
+        );
+
+        using var sent = JsonDocument.Parse(handler.Requests.Single(r => r.Method == HttpMethod.Post).Body!);
+        var root = sent.RootElement;
+        var mount = root.GetProperty("plugins")[0];
+        mount.GetProperty("path").GetString().Should().Be("sandbox-apps");
+        mount.GetProperty("name").GetString().Should().Be("sandbox-apps");
+        mount.GetProperty("origin").GetString().Should().Be("global");
+        root.GetProperty("pluginSelection")[0].GetProperty("plugin").GetString().Should().Be("code-review");
+    }
+
+    [Fact]
+    public async Task CreateAsync_OmittedPluginMountsOmitPluginsWireField()
+    {
+        var (client, handler) = TestSupport.CreateBorrowedClient();
+        handler.OnJson(HttpMethod.Post, "/api/v1/sandboxes", CreateResponseJson);
+
+        _ = await client.CreateAsync(new SandboxCreateRequest("ws"));
+
+        using var sent = JsonDocument.Parse(handler.Requests.Single(r => r.Method == HttpMethod.Post).Body!);
+        sent.RootElement.TryGetProperty("plugins", out _).Should().BeFalse();
     }
 
     [Fact]
@@ -215,9 +196,38 @@ public class SandboxClientLifecycleTests
         var body = JsonDocument.Parse(sent.Body!).RootElement;
 
         body.TryGetProperty("auth_providers", out _).Should().BeFalse();
-        body.TryGetProperty("network", out _).Should().BeFalse();
+        body.GetProperty("network").TryGetProperty("rules", out _).Should().BeFalse();
         body.TryGetProperty("discovery", out _).Should().BeFalse();
         body.TryGetProperty("marketplaces", out _).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CreateAsync_AlwaysSendsDefaultDeny_WithOrWithoutRules(bool withRules)
+    {
+        // The gateway applies network.default_action to whatever no rule matches, and uses its own
+        // default when the field is absent. Sending "deny" keeps egress closed on a gateway whose
+        // default is allow.
+        var (client, handler) = TestSupport.CreateBorrowedClient();
+        handler.OnJson(HttpMethod.Post, "/api/v1/sandboxes", CreateResponseJson);
+
+        _ = await client.CreateAsync(
+            new SandboxCreateRequest(
+                "ws",
+                networkRules: withRules ? [new SandboxNetworkRule("github", "allow", hosts: ["github.com"])] : null
+            )
+        );
+
+        var sent = handler.Requests.Single(r => r.Method == HttpMethod.Post);
+        var network = JsonDocument.Parse(sent.Body!).RootElement.GetProperty("network");
+
+        network.GetProperty("default_action").GetString().Should().Be("deny");
+        network.TryGetProperty("rules", out var rules).Should().Be(withRules);
+        if (withRules)
+        {
+            rules.GetArrayLength().Should().Be(1);
+        }
     }
 
     [Fact]
@@ -619,6 +629,51 @@ public class SandboxClientLifecycleTests
         var body = JsonDocument.Parse(sent.Body!).RootElement;
 
         body.TryGetProperty("pluginSelection", out _).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task CreateAsync_ExplicitMarketplacesWithEmptyList_SendsEmptyMarketplacesArray()
+    {
+        var (client, handler) = TestSupport.CreateBorrowedClient();
+        handler.OnJson(HttpMethod.Post, "/api/v1/sandboxes", CreateResponseJson);
+
+        _ = await client.CreateAsync(new SandboxCreateRequest("ws", marketplaces: []) { ExplicitMarketplaces = true });
+
+        var sent = handler.Requests.Single(r => r.Method == HttpMethod.Post);
+        var body = JsonDocument.Parse(sent.Body!).RootElement;
+
+        body.GetProperty("marketplaces").ValueKind.Should().Be(JsonValueKind.Array);
+        body.GetProperty("marketplaces").GetArrayLength().Should().Be(0);
+    }
+
+    [Fact]
+    public async Task CreateAsync_DefaultMarketplacesWithEmptyList_OmitsMarketplacesField()
+    {
+        var (client, handler) = TestSupport.CreateBorrowedClient();
+        handler.OnJson(HttpMethod.Post, "/api/v1/sandboxes", CreateResponseJson);
+
+        _ = await client.CreateAsync(new SandboxCreateRequest("ws", marketplaces: []));
+
+        var sent = handler.Requests.Single(r => r.Method == HttpMethod.Post);
+        var body = JsonDocument.Parse(sent.Body!).RootElement;
+
+        body.TryGetProperty("marketplaces", out _).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task CreateAsync_ExplicitMarketplacesWithList_SendsList()
+    {
+        var (client, handler) = TestSupport.CreateBorrowedClient();
+        handler.OnJson(HttpMethod.Post, "/api/v1/sandboxes", CreateResponseJson);
+
+        _ = await client.CreateAsync(
+            new SandboxCreateRequest("ws", marketplaces: ["official", "team"]) { ExplicitMarketplaces = true }
+        );
+
+        var sent = handler.Requests.Single(r => r.Method == HttpMethod.Post);
+        var body = JsonDocument.Parse(sent.Body!).RootElement;
+
+        body.GetProperty("marketplaces").EnumerateArray().Select(e => e.GetString()).Should().Equal("official", "team");
     }
 
     [Fact]

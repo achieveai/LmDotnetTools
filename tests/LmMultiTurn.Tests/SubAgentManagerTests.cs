@@ -1719,15 +1719,13 @@ public class SubAgentManagerTests : IAsyncLifetime
     /// earlier version of this test passed against a fix that could not have fired in production.
     ///
     /// <para>
-    /// <c>GenerationId</c> is load-bearing twice over, which is why it is echoed from the request's own
-    /// <see cref="GenerateReplyOptions"/> exactly as a real provider echoes it. First,
-    /// <c>MessageTransformationMiddleware</c> returns a message unchanged when its generation id is null
-    /// or empty, and that same pass is what converts a plural <see cref="ToolsCallUpdateMessage"/> into
-    /// the singular updates the joiner folds into a <c>ToolCallMessage</c> — without it the pipeline
-    /// yields a plural <c>ToolsCallMessage</c>, which the loop's turn body does not match, so the tool
-    /// never runs. Second, the deferred entry is stamped with the tool call's generation id, and the run
-    /// loop parks only when that matches the TURN's generation — so a fabricated id lets the tool defer
-    /// and then leaves the loop marching into the next turn, where the deferral precondition rejects it.
+    /// <c>GenerationId</c> is echoed from the request's own <see cref="GenerateReplyOptions"/> exactly as
+    /// a real provider echoes it. <c>MessageTransformationMiddleware</c> can now recover a missing id on
+    /// a plural <see cref="ToolsCallUpdateMessage"/> from the run options, so the tool would run either
+    /// way. The echo still matters because the deferred entry is stamped with the tool call's generation
+    /// id, and the run loop parks only when that matches the TURN's generation — so a fabricated id lets
+    /// the tool defer and then leaves the loop marching into the next turn, where the deferral
+    /// precondition rejects it.
     /// </para>
     /// </remarks>
     private static ToolsCallUpdateMessage StreamingAskUserQuestionCall(
@@ -2108,10 +2106,13 @@ public class SubAgentManagerTests : IAsyncLifetime
             );
 
         _manager = CreateManager(maxConcurrent: 1);
+
         SubAgentState? child = null;
+        var completionsClassified = 0;
         _manager.BeforeClassifyingRunCompletionForTest = (state, _) =>
         {
             child = state;
+            Interlocked.Increment(ref completionsClassified);
             return Task.CompletedTask;
         };
 
@@ -2150,24 +2151,20 @@ public class SubAgentManagerTests : IAsyncLifetime
 
         (await loop!.TryResolveToolCallAsync("tc_color", "Red")).Should().Be(ResolveToolCallOutcome.Resolved);
 
-        // The resolution-triggered run is the one the latch is for. Wait for it to have happened and be
-        // absorbed — the caller still blocked is what "absorbed" looks like from here.
+        // The resolution-triggered run is the one the latch is for. Wait for its completion to be absorbed,
+        // which consumes the latch. Reaching the provider is not enough: a message sent while that run is
+        // still in flight makes its completion pending work, which leaves the latch armed, and the run below
+        // is then the one absorbed. The latch is armed before the first completion is classified and only
+        // this absorption clears it, so "second completion classified and latch clear" is that absorption.
         await Wait.UntilAsync(
-            () => Volatile.Read(ref providerCalls) >= 2,
-            "the resolution-triggered run reached the provider",
+            () => Volatile.Read(ref completionsClassified) >= 2 && child is { ParkedOnQuestion: false },
+            "the resolution-triggered run's completion was absorbed and consumed the parked latch",
             TimeSpan.FromSeconds(10),
             TimeSpan.FromMilliseconds(50),
-            observed: () => $"provider calls: {Volatile.Read(ref providerCalls)}"
-        );
-
-        // Reaching the provider precedes completion classification. Queueing the next input before
-        // the latch is consumed makes that completion nonterminal for a different reason.
-        await Wait.UntilAsync(
-            () => child is not null && !child.ParkedOnQuestion,
-            "the resolution-triggered completion consumed the parked latch",
-            TimeSpan.FromSeconds(10),
-            TimeSpan.FromMilliseconds(10),
-            observed: () => $"parked latch: {child?.ParkedOnQuestion}"
+            observed: () =>
+                $"provider calls: {Volatile.Read(ref providerCalls)}, "
+                + $"completions classified: {Volatile.Read(ref completionsClassified)}, "
+                + $"parked latch: {child?.ParkedOnQuestion}"
         );
 
         // Act: a second run with nothing to say. The latch is spent, so this one is terminal.
@@ -2929,26 +2926,37 @@ public class SubAgentManagerTests : IAsyncLifetime
             .Should()
             .BeTrue();
 
-        // Act: deliver directory context to the running sub-agent.
+        _manager.TryGetAgent(agentId, out var child).Should().BeTrue();
         const string contextMarker = "CTX_MARKER directory rules";
-        var result = await _manager.TryDeliverToRunningAsync(
-            agentId,
-            [new TextMessage { Role = Role.User, Text = contextMarker }],
-            CancellationToken.None
-        );
+        var context = new NotifyMessage { NotifyKind = NotifyKinds.ContextDiscovery, Detail = contextMarker };
+        foreach (
+            var unscoped in new[]
+            {
+                agentId,
+                _manager.ListAgents().Single().Name!,
+                SubAgentThreadIds.For("another-root", agentId),
+            }
+        )
+        {
+            (await _manager.TryDeliverToRunningAsync(unscoped, [context], CancellationToken.None))
+                .Should()
+                .Be(SubAgentContextDeliveryResult.NotOwned);
+        }
+
+        var result = await _manager.TryDeliverToRunningAsync(child!.ThreadId, [context], CancellationToken.None);
 
         // Assert: accepted for the running target.
         result.Should().Be(SubAgentContextDeliveryResult.Delivered);
 
-        // Let the first turn finish with a tool call so the loop polls the injected context and runs turn 2.
+        // A tool call drives the next model turn; passive context itself must not schedule a run.
         releaseCall1.SetResult(true);
         (await call2Entered.Task.WaitAsync(TimeSpan.FromSeconds(10))).Should().BeTrue();
 
         // The injected context reached the SUB-AGENT's next model call...
         secondCallMessages.Should().NotBeNull();
         secondCallMessages!
-            .OfType<TextMessage>()
-            .Any(m => m.Text != null && m.Text.Contains(contextMarker))
+            .OfType<NotifyMessage>()
+            .Any(m => m.NotifyKind == NotifyKinds.ContextDiscovery && m.Detail == contextMarker)
             .Should()
             .BeTrue("routed context must be delivered into the sub-agent's own conversation");
 
@@ -2965,6 +2973,83 @@ public class SubAgentManagerTests : IAsyncLifetime
         );
 
         // Cleanup: let the run finish.
+        releaseCall2.SetResult(true);
+    }
+
+    [Fact]
+    public async Task TryDeliverToRunningAsync_BackgroundTaskNotice_ReachesTheRunningSubAgentsNextModelCall()
+    {
+        // A sandbox task_completed for a sub-agent's background Bash rides the same passive path as discovered
+        // context: appended to the running turn, seen on the sub-agent's next model call, never queued input.
+        var call1Entered = new TaskCompletionSource<bool>();
+        var releaseCall1 = new TaskCompletionSource<bool>();
+        var call2Entered = new TaskCompletionSource<bool>();
+        var releaseCall2 = new TaskCompletionSource<bool>();
+        List<IMessage>? secondCallMessages = null;
+        var callCount = 0;
+
+        _subAgentMock
+            .Setup(a =>
+                a.GenerateReplyStreamingAsync(
+                    It.IsAny<IEnumerable<IMessage>>(),
+                    It.IsAny<GenerateReplyOptions>(),
+                    It.IsAny<CancellationToken>()
+                )
+            )
+            .Returns<IEnumerable<IMessage>, GenerateReplyOptions, CancellationToken>(
+                async (msgs, options, ct) =>
+                {
+                    if (Interlocked.Increment(ref callCount) == 1)
+                    {
+                        _ = call1Entered.TrySetResult(true);
+                        await releaseCall1.Task.WaitAsync(ct);
+                        return ToAsyncEnumerable([
+                            new ToolCallMessage
+                            {
+                                FunctionName = "noop",
+                                FunctionArgs = "{}",
+                                ToolCallId = "call_1",
+                                Role = Role.Assistant,
+                            },
+                        ]);
+                    }
+
+                    secondCallMessages = [.. msgs];
+                    _ = call2Entered.TrySetResult(true);
+                    await releaseCall2.Task.WaitAsync(ct);
+                    return ToAsyncEnumerable([new TextMessage { Text = "done", Role = Role.Assistant }]);
+                }
+            );
+
+        _manager = CreateManager();
+        var spawnJson = await _manager.SpawnAsync("test-agent", "initial task", runInBackground: true);
+        using var spawnDoc = JsonDocument.Parse(spawnJson);
+        var agentId = spawnDoc.RootElement.GetProperty("agent_id").GetString()!;
+        (await call1Entered.Task.WaitAsync(TimeSpan.FromSeconds(10))).Should().BeTrue();
+        _manager.TryGetAgent(agentId, out var child).Should().BeTrue();
+
+        const string marker = "Background task 7 has ended";
+        var notice = new NotifyMessage { NotifyKind = NotifyKinds.BackgroundTask, Detail = marker };
+        var result = await _manager.TryDeliverToRunningAsync(child!.ThreadId, [notice], CancellationToken.None);
+
+        result.Should().Be(SubAgentContextDeliveryResult.Delivered);
+        releaseCall1.SetResult(true);
+        (await call2Entered.Task.WaitAsync(TimeSpan.FromSeconds(10))).Should().BeTrue();
+        secondCallMessages!
+            .OfType<NotifyMessage>()
+            .Should()
+            .ContainSingle(m => m.NotifyKind == NotifyKinds.BackgroundTask && m.Detail == marker);
+        _parentMock.Verify(
+            p =>
+                p.SendAsync(
+                    It.IsAny<List<IMessage>>(),
+                    It.IsAny<string?>(),
+                    It.IsAny<string?>(),
+                    It.IsAny<CancellationToken>()
+                ),
+            Times.Never
+        );
+
         releaseCall2.SetResult(true);
     }
 
@@ -3010,10 +3095,10 @@ public class SubAgentManagerTests : IAsyncLifetime
         // Ignore the legitimate completion relay; assert the delivery adds none.
         _parentMock.Invocations.Clear();
 
-        // Act
+        _manager.TryGetAgent(agentId, out var child).Should().BeTrue();
         var result = await _manager.TryDeliverToRunningAsync(
-            agentId,
-            [new TextMessage { Role = Role.User, Text = "late context" }],
+            child!.ThreadId,
+            [new NotifyMessage { NotifyKind = NotifyKinds.ContextDiscovery, Detail = "late context" }],
             CancellationToken.None
         );
 
@@ -3052,8 +3137,8 @@ public class SubAgentManagerTests : IAsyncLifetime
         _manager = CreateManager();
 
         var result = await _manager.TryDeliverToRunningAsync(
-            "no-such-agent",
-            [new TextMessage { Role = Role.User, Text = "ctx" }],
+            SubAgentThreadIds.For("unknown-root", "agent-999"),
+            [new NotifyMessage { NotifyKind = NotifyKinds.ContextDiscovery, Detail = "ctx" }],
             CancellationToken.None
         );
 
@@ -3100,9 +3185,10 @@ public class SubAgentManagerTests : IAsyncLifetime
             TimeSpan.FromSeconds(10)
         );
 
+        _manager.TryGetAgent(agentId, out var child).Should().BeTrue();
         var result = await _manager.TryDeliverToRunningAsync(
-            agentId,
-            [new TextMessage { Role = Role.User, Text = "boundary context" }],
+            child!.ThreadId,
+            [new NotifyMessage { NotifyKind = NotifyKinds.ContextDiscovery, Detail = "boundary context" }],
             CancellationToken.None
         );
         result.Should().Be(SubAgentContextDeliveryResult.TargetNotDeliverable);
@@ -3325,6 +3411,66 @@ public class SubAgentManagerTests : IAsyncLifetime
         return nm.SourceToolCallId == expectedAgentId
             && nm.Label == expectedAgentName
             && (nm.GetText() ?? string.Empty).Contains("[AwaitingAnswer]");
+    }
+
+    // A headless conversation turns both client tools off, and the child must not be offered either: a child
+    // that asks a question nobody answers parks the whole tree.
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task SpawnAsync_OffersTheChildOnlyTheClientToolsTheOptionsKeep(
+        bool includeQuestion,
+        bool includeNotify
+    )
+    {
+        var offered = new List<string>();
+        var calls = 0;
+        _subAgentMock
+            .Setup(a =>
+                a.GenerateReplyStreamingAsync(
+                    It.IsAny<IEnumerable<IMessage>>(),
+                    It.IsAny<GenerateReplyOptions>(),
+                    It.IsAny<CancellationToken>()
+                )
+            )
+            .Returns<IEnumerable<IMessage>, GenerateReplyOptions, CancellationToken>(
+                (_, options, _) =>
+                {
+                    lock (offered)
+                    {
+                        calls++;
+                        offered.AddRange(options?.Functions?.Select(f => f.Name) ?? []);
+                    }
+
+                    return Task.FromResult(
+                        ToAsyncEnumerable([new TextMessage { Text = "done", Role = Role.Assistant }])
+                    );
+                }
+            );
+        var options = CreateOptions() with
+        {
+            IncludeAskUserQuestionTool = includeQuestion,
+            IncludeNotifyClientTool = includeNotify,
+        };
+        _manager = new SubAgentManager(
+            parentAgent: _parentMock.Object,
+            parentContracts: [],
+            parentHandlers: new Dictionary<string, ToolHandler>(),
+            options: options,
+            source: new MutableSubAgentTemplateSource(options.Templates)
+        );
+
+        await _manager.SpawnAsync("test-agent", "do the task", runInBackground: false);
+
+        List<string> names;
+        lock (offered)
+        {
+            calls.Should().BePositive("the child made its model call");
+            names = [.. offered];
+        }
+        names.Contains(AskUserQuestionToolProvider.ToolName).Should().Be(includeQuestion);
+        names.Contains(NotifyClientToolProvider.ToolName).Should().Be(includeNotify);
     }
 
     /// <summary>

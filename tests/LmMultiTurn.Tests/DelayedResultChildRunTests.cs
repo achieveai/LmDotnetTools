@@ -57,6 +57,27 @@ public class DelayedResultChildRunTests
     }
 
     [Fact]
+    public async Task RedeliveringALargeResult_WithSavingConfigured_SavesNothingAndIsADuplicate()
+    {
+        var saved = new FreshPathOutputStore();
+        await using var harness = await Harness.StartAsync(
+            _mockAgent,
+            "tc_1",
+            toolOutputSpill: new ToolOutputSpillOptions { Store = saved, MaxInlineBytes = 1024 }
+        );
+        var large = new string('r', 20_000);
+
+        var first = await harness.Loop.TryResolveToolCallAsync("tc_1", large);
+        var second = await harness.Loop.TryResolveToolCallAsync("tc_1", large);
+        await harness.WaitForProviderCallsAsync(2);
+
+        first.Should().Be(ResolveToolCallOutcome.Resolved);
+        second.Should().Be(ResolveToolCallOutcome.Duplicate);
+        saved.Count.Should().Be(0, "a saved path differs per delivery and would turn a redelivery into a conflict");
+        harness.ProviderCallCount.Should().Be(2);
+    }
+
+    [Fact]
     public async Task ASecondResultThatDisagrees_Conflicts_AndTheFirstStands()
     {
         await using var harness = await Harness.StartAsync(_mockAgent, "tc_1");
@@ -420,6 +441,106 @@ public class DelayedResultChildRunTests
         toolCompleted.Error!.Message.Should().Be("the upstream service rejected it");
     }
 
+    /// <summary>
+    /// A delayed-result child that ends without a turn — a sibling still waiting on another result, or
+    /// one whose start could not be recorded — must still report the input queued behind it.
+    /// <see cref="RunCompletedMessage.HasPendingMessages"/> is how a subscriber tells "another run
+    /// follows" from "the conversation is idle"; reporting none while a user's message waits makes a
+    /// consumer (the to-do nudge pump) treat a busy conversation as finished.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AChildRunThatTakesNoTurn_ReportsTheInputQueuedBehindIt(bool startNotRecorded)
+    {
+        var lifecycleStore = new FailableLifecycleStore(new InMemoryConversationStore());
+        await using var harness = await Harness.StartAsync(
+            _mockAgent,
+            startNotRecorded ? ["tc_a"] : ["tc_a", "tc_b"],
+            lifecycleStore: lifecycleStore
+        );
+        lifecycleStore.FailRunStarts = startNotRecorded;
+
+        // Delayed results outrank queued input, so a message sent just before the child is taken is
+        // still on the channel when that child completes.
+        var queueInput = 1;
+        harness.Loop.BeforeTakingNextWorkForTest = async ct =>
+        {
+            if (Interlocked.Exchange(ref queueInput, 0) == 1)
+            {
+                _ = await harness.Loop.SendAsync([new TextMessage { Text = "Also this", Role = Role.User }], ct: ct);
+            }
+        };
+
+        await harness.Loop.ResolveToolCallAsync("tc_a", "result-a");
+
+        var child = await harness.WaitForCompletionAsync(c => c.CompletedRunId != harness.OriginatingRunId);
+        child.IsError.Should().Be(startNotRecorded, "the two cases are the two ways a child ends without a turn");
+        child.PendingMessageCount.Should().BeGreaterThan(0, "the user's message is still queued behind this run");
+        child.HasPendingMessages.Should().BeTrue();
+    }
+
+    /// <summary>
+    /// The other side of the same report: the loop's own wake-up is not input. A result that resolves
+    /// while the loop is about to take an earlier one leaves a wake-up on the channel, and the earlier
+    /// child, still waiting on a third result, must not claim a run follows because of it. Nor may
+    /// input the loop already took: the opening message can be drained before its writer records it
+    /// as queued (forced here), and that late record must not count as waiting input. Both ways a
+    /// child ends without a turn are covered: still waiting on a sibling, and a start not recorded.
+    /// </summary>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task AChildRunThatTakesNoTurn_DoesNotCountTheLoopsOwnWakeUp(
+        bool startNotRecorded,
+        bool openingDrainedBeforeRecorded
+    )
+    {
+        var lifecycleStore = new FailableLifecycleStore(new InMemoryConversationStore());
+        await using var harness = await Harness.StartAsync(
+            _mockAgent,
+            ["tc_a", "tc_b", "tc_c"],
+            lifecycleStore: lifecycleStore,
+            recordOpeningAfterItsDrain: openingDrainedBeforeRecorded
+        );
+        lifecycleStore.FailRunStarts = startNotRecorded;
+
+        // Runs after the loop has consumed tc_a's wake-up and before it takes tc_a's cause, so tc_b's
+        // wake-up is the only thing on the channel when tc_a's child completes.
+        var resolveNext = 1;
+        var tcBResolved = 0;
+        harness.Loop.BeforeTakingNextWorkForTest = async ct =>
+        {
+            if (Interlocked.Exchange(ref resolveNext, 0) == 1)
+            {
+                await harness.Loop.ResolveToolCallAsync("tc_b", "result-b", ct: ct);
+                Volatile.Write(ref tcBResolved, 1);
+            }
+        };
+
+        // tc_a's child reports zero pending input whether or not the hook ran first, so the count
+        // alone cannot tell this scenario from one where tc_b's wake-up was never queued. Record
+        // what the first delayed child found when it started: -1 until it starts, then 0 or 1.
+        var tcBResolvedAtFirstChild = -1;
+        harness.Loop.BeforeStartingDelayedRunForTest = ct =>
+        {
+            _ = Interlocked.CompareExchange(ref tcBResolvedAtFirstChild, Volatile.Read(ref tcBResolved), -1);
+            return Task.CompletedTask;
+        };
+
+        await harness.Loop.ResolveToolCallAsync("tc_a", "result-a");
+
+        var child = await harness.WaitForCompletionAsync(c => c.CompletedRunId != harness.OriginatingRunId);
+        Volatile
+            .Read(ref tcBResolvedAtFirstChild)
+            .Should()
+            .Be(1, "tc_b resolves before tc_a's child is taken, so its wake-up is on the channel when that child ends");
+        child.IsError.Should().Be(startNotRecorded, "the two cases are the two ways a child ends without a turn");
+        child.PendingMessageCount.Should().Be(0, "only the loop's own wake-up is queued, and no input follows");
+        child.HasPendingMessages.Should().BeFalse();
+    }
+
     #endregion
 
     #region Helpers
@@ -473,6 +594,16 @@ public class DelayedResultChildRunTests
     /// that per test buries the behaviour under arrangement and gives the run-completion race four
     /// more places to be got subtly wrong.
     /// </remarks>
+    private sealed class FreshPathOutputStore : IToolOutputStore
+    {
+        private int _count;
+
+        public int Count => Volatile.Read(ref _count);
+
+        public Task<string?> SaveAsync(string content, CancellationToken ct = default) =>
+            Task.FromResult<string?>($"/workspace/.tool-output/{Interlocked.Increment(ref _count)}/output.txt");
+    }
+
     private sealed class Harness : IAsyncDisposable
     {
         /// <summary>
@@ -490,7 +621,17 @@ public class DelayedResultChildRunTests
         private readonly CancellationTokenSource _cts = new();
         private readonly TaskCompletionSource<bool> _firstRunCompleted = new();
         private readonly List<string> _completedRunIds = [];
+        private readonly List<RunCompletedMessage> _completions = [];
         private readonly Lock _gate = new();
+
+        /// <summary>
+        /// Set when the loop, with the opening run behind it, is about to wait for input. By then it
+        /// has already checked <see cref="MultiTurnAgentLoop.BeforeTakingNextWorkForTest"/> and found no
+        /// cause, so any cause it takes later is taken on a fresh pass, after a fresh check of the hook.
+        /// </summary>
+        private readonly TaskCompletionSource _idleAfterOpeningRun = new(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
 
         /// <summary>One permit per provider call, released once that call's bookkeeping is visible.</summary>
         private readonly SemaphoreSlim _providerCalled = new(0);
@@ -528,15 +669,18 @@ public class DelayedResultChildRunTests
             string toolCallId,
             IConversationStore? store = null,
             IRunLifecycleStore? lifecycleStore = null,
-            RecordingLifecyclePublisher? publisher = null
-        ) => StartAsync(mockAgent, [toolCallId], store, lifecycleStore, publisher);
+            RecordingLifecyclePublisher? publisher = null,
+            ToolOutputSpillOptions? toolOutputSpill = null
+        ) => StartAsync(mockAgent, [toolCallId], store, lifecycleStore, publisher, toolOutputSpill: toolOutputSpill);
 
         public static async Task<Harness> StartAsync(
             Mock<IStreamingAgent> mockAgent,
             IReadOnlyList<string> toolCallIds,
             IConversationStore? store = null,
             IRunLifecycleStore? lifecycleStore = null,
-            RecordingLifecyclePublisher? publisher = null
+            RecordingLifecyclePublisher? publisher = null,
+            bool recordOpeningAfterItsDrain = false,
+            ToolOutputSpillOptions? toolOutputSpill = null
         )
         {
             store ??= new InMemoryConversationStore();
@@ -557,20 +701,71 @@ public class DelayedResultChildRunTests
                 threadId,
                 store: store,
                 lifecycleServices: services
-            );
+            )
+            {
+                ToolOutputSpill = toolOutputSpill,
+            };
 
             var harness = new Harness(loop, store, threadId, toolCallIds.Count);
             SetupProvider(mockAgent, toolCallIds, harness);
 
+            // A test that sets a run-loop hook after this method returns must not race the loop's
+            // own pass after the opening run: a loop between its hook check and its dequeue would
+            // take the next cause without calling the hook, and the hook would then fire during
+            // disposal instead. Returning only once the loop is idle closes that window. The
+            // provider count tells this pass from the one before the opening message, because the
+            // opening run calls the provider before the loop can come back here.
+            loop.WaitingForInputForTest = () =>
+            {
+                if (harness.ProviderCallCount > 0)
+                {
+                    _ = harness._idleAfterOpeningRun.TrySetResult();
+                }
+            };
+
             _ = loop.RunAsync(harness._cts.Token);
             harness.Observe();
 
+            if (recordOpeningAfterItsDrain)
+            {
+                // Holds the writer between the channel write and the queued-input record until the
+                // loop has drained the opening message and called the provider with it.
+                loop.BeforeRecordingRealInputForTest = _ =>
+                {
+                    loop.BeforeRecordingRealInputForTest = null;
+                    SpinWait
+                        .SpinUntil(() => harness.ProviderCallCount > 0, WaitBudget)
+                        .Should()
+                        .BeTrue("the loop should drain the opening message while its writer is held");
+                };
+            }
+
             await loop.SendAsync([new TextMessage { Text = "Go", Role = Role.User }]);
             await harness._firstRunCompleted.Task.WaitAsync(WaitBudget);
+            await harness._idleAfterOpeningRun.Task.WaitAsync(WaitBudget);
 
             var pending = await loop.GetDeferredToolCallsAsync();
             pending.Should().HaveCount(toolCallIds.Count, "the harness starts from a fully parked run");
             return harness;
+        }
+
+        /// <summary>Waits for a run-completed message that matches, consuming one permit per completion seen.</summary>
+        public async Task<RunCompletedMessage> WaitForCompletionAsync(Func<RunCompletedMessage, bool> match)
+        {
+            while (true)
+            {
+                lock (_gate)
+                {
+                    if (_completions.FirstOrDefault(match) is { } found)
+                    {
+                        return found;
+                    }
+                }
+
+                (await _runCompleted.WaitAsync(WaitBudget))
+                    .Should()
+                    .BeTrue($"a matching run completion should have arrived within {WaitBudget}");
+            }
         }
 
         /// <summary>
@@ -724,11 +919,17 @@ public class DelayedResultChildRunTests
                             lock (_gate)
                             {
                                 _completedRunIds.Add(completed.CompletedRunId);
+                                _completions.Add(completed);
                             }
 
-                            if (_firstRunCompleted.TrySetResult(true))
+                            // The id is published before the signal, never after: a waiter released by
+                            // the signal reads it at once, and an empty id matches every completion,
+                            // the opening run's included. Only this pump sets either, so the check
+                            // and the set cannot interleave with another writer.
+                            if (!_firstRunCompleted.Task.IsCompleted)
                             {
                                 OriginatingRunId = completed.CompletedRunId;
+                                _ = _firstRunCompleted.TrySetResult(true);
                             }
 
                             // Released after the recording, so a waiter that wakes on it sees the run
@@ -785,6 +986,9 @@ public class DelayedResultChildRunTests
         /// <summary>When set, <see cref="TryResolveDeferredToolCallAsync"/> throws instead of committing.</summary>
         public bool FailResolutions { get; set; }
 
+        /// <summary>When set, <see cref="RecordRunStartedAsync"/> throws, so a run's start is not durable.</summary>
+        public bool FailRunStarts { get; set; }
+
         /// <summary>
         /// Runs inside <see cref="TryResolveDeferredToolCallAsync"/> before it commits anything, so a
         /// test can decide what the store appears to do — including throwing.
@@ -792,7 +996,9 @@ public class DelayedResultChildRunTests
         public Func<CancellationToken, Task>? BeforeResolve { get; set; }
 
         public Task RecordRunStartedAsync(RunLifecycleState state, CancellationToken ct = default) =>
-            inner.RecordRunStartedAsync(state, ct);
+            FailRunStarts
+                ? throw new InvalidOperationException("simulated lifecycle store outage")
+                : inner.RecordRunStartedAsync(state, ct);
 
         public Task<RunLifecycleState?> LoadRunLifecycleAsync(string runId, CancellationToken ct = default) =>
             inner.LoadRunLifecycleAsync(runId, ct);

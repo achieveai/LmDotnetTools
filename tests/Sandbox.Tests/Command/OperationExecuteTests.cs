@@ -91,6 +91,74 @@ public sealed class OperationExecuteTests
     }
 
     [Fact]
+    public async Task ExecuteAsync_UsesPerCommandEnvironmentOutputCapAndTimeout()
+    {
+        var (client, handler) = TestSupport.CreateBorrowedClient();
+        RegisterWorkspaceMount(handler, "session", 7);
+        RegisterSubmit(
+            handler,
+            """{"operation_id":"limits","status":"succeeded","exit_code":0,"artifacts":{"mount_id":7,"stdout_path":"stdout","stderr_path":"stderr"}}""",
+            HttpStatusCode.OK
+        );
+        RegisterDownload(handler, "stdout", "AQID");
+        RegisterDownload(handler, "stderr", "");
+        await client.ExecuteAsync(
+            "session",
+            new SandboxCommand(["python3", "-I"], operationId: "limits")
+            {
+                Environment = new Dictionary<string, string> { ["PATH"] = "/usr/local/bin" },
+                MaxOutputBytes = 11_188_908,
+                ExecutionTimeout = TimeSpan.FromSeconds(15),
+            }
+        );
+        var submit = handler.Requests.Single(r => r.Method == HttpMethod.Post);
+        using var body = JsonDocument.Parse(submit.Body!);
+        body.RootElement.GetProperty("env").GetProperty("PATH").GetString().Should().Be("/usr/local/bin");
+        body.RootElement.GetProperty("max_output_bytes").GetInt64().Should().Be(11_188_908);
+        body.RootElement.GetProperty("timeout_secs").GetInt64().Should().Be(15);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_ExplicitOutputCapAlsoBoundsCombinedArtifactDownloads()
+    {
+        var (client, handler) = TestSupport.CreateBorrowedClient();
+        RegisterWorkspaceMount(handler, "session", 7);
+        RegisterSubmit(
+            handler,
+            """{"operation_id":"cap","status":"succeeded","exit_code":0,"artifacts":{"mount_id":7,"stdout_path":"stdout","stderr_path":"stderr"}}""",
+            HttpStatusCode.OK
+        );
+        RegisterDownload(handler, "stdout", "abc");
+        RegisterDownload(handler, "stderr", "def");
+        var act = () =>
+            client.ExecuteAsync("session", new SandboxCommand(["echo"], operationId: "cap") { MaxOutputBytes = 5 });
+        (await act.Should().ThrowAsync<SandboxException>()).Which.IsDirectReadCapExceeded.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task ExecuteBytesAsync_PreservesNonUtf8OutputAndCallerOwnedRecord()
+    {
+        var (client, handler) = TestSupport.CreateBorrowedClient();
+        RegisterWorkspaceMount(handler, "session", 7);
+        RegisterSubmit(
+            handler,
+            """{"operation_id":"binary","status":"succeeded","exit_code":0,"artifacts":{"mount_id":7,"stdout_path":"stdout","stderr_path":"stderr"}}""",
+            HttpStatusCode.OK
+        );
+        byte[] expected = [0, 255, 128, 1];
+        handler.On(
+            req => req.Method == HttpMethod.Get && req.RequestUri!.Query.Contains("stdout", StringComparison.Ordinal),
+            _ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(expected) }
+        );
+        RegisterDownload(handler, "stderr", "");
+        var result = await client.ExecuteBytesAsync("session", new SandboxCommand(["python3"], operationId: "binary"));
+        result.StandardOutput.Should().Equal(expected);
+        result.StandardError.Should().BeEmpty();
+        result.OperationRecordReleased.Should().BeFalse();
+        handler.Requests.Should().NotContain(r => r.Method == HttpMethod.Delete);
+    }
+
+    [Fact]
     public async Task ExecuteAsync_SubmitReturnsTerminalImmediately_DoesNotPoll()
     {
         const string sessionId = "sess-2";
@@ -310,20 +378,113 @@ public sealed class OperationExecuteTests
         exception.Which.ToString().Should().NotContain(sentinel);
     }
 
-    [Fact]
-    public async Task ExecuteAsync_TerminalFailedWithoutExitCode_ThrowsProtocol()
+    [Theory]
+    // The gateway reports `failed` with NO exit_code for a command rejected before it spawned (PATH miss,
+    // policy refusal), killed by a signal (gateway-types operation.rs OperationOutcome::Failed), or one the OS
+    // refused to run (#198, error_code executable_not_runnable). Each is a coherent answer, so the SDK must not
+    // fabricate an exit code or call it Protocol: it classifies by the closed-vocabulary error_code. The
+    // free-text `error` is gateway-controlled, so a secret-like marker planted there must never reach Message or
+    // ToString (ADR 0001). Verbatim status shape (api/operations.rs status_response), on the submit response and
+    // on a later poll.
+    [InlineData(null, SandboxErrorKind.OperationFailed, false)]
+    [InlineData(null, SandboxErrorKind.OperationFailed, true)]
+    [InlineData("executable_not_runnable", SandboxErrorKind.ExecutableNotRunnable, false)]
+    [InlineData("executable_not_runnable", SandboxErrorKind.ExecutableNotRunnable, true)]
+    public async Task ExecuteAsync_FailedWithoutExitCode_ClassifiesByCode_ButNeverCopiesTheGatewayError(
+        string? errorCode,
+        SandboxErrorKind kind,
+        bool viaPoll
+    )
     {
+        const string Sentinel = "sk-live-SENTINEL-0123456789";
         const string sessionId = "sess-noexit";
         const string operationId = "op-noexit";
         var (client, handler) = TestSupport.CreateBorrowedClient();
         RegisterWorkspaceMount(handler, sessionId, mountId: 1);
-        // A `failed` status with no exit_code is a protocol anomaly (a real failure always carries the
-        // child's code) — the SDK refuses to fabricate one.
-        RegisterSubmit(handler, "{\"operation_id\":\"" + operationId + "\",\"status\":\"failed\"}", HttpStatusCode.OK);
+        var failed =
+            "{\"operation_id\":\""
+            + operationId
+            + "\",\"status\":\"failed\",\"created_at\":\"2026-10-09T00:00:00Z\",\"stdout_bytes\":0,\"stderr_bytes\":0,"
+            + "\"error\":\"child was terminated; token="
+            + Sentinel
+            + "\""
+            + (errorCode is null ? string.Empty : ",\"error_code\":\"" + errorCode + "\"")
+            + ",\"artifacts\":{\"mount_id\":1,\"stdout_path\":\"out\",\"stderr_path\":\"err\"}}";
+        if (viaPoll)
+        {
+            RegisterSubmit(handler, "{\"operation_id\":\"" + operationId + "\",\"status\":\"running\"}");
+            RegisterPoll(handler, operationId, failed);
+        }
+        else
+        {
+            RegisterSubmit(handler, failed, HttpStatusCode.OK);
+        }
 
-        var act = () => client.ExecuteAsync(sessionId, new SandboxCommand(["false"], operationId: operationId));
+        var act = () => client.ExecuteAsync(sessionId, new SandboxCommand(["./tool.sh"], operationId: operationId));
 
-        (await act.Should().ThrowAsync<SandboxException>()).Which.Kind.Should().Be(SandboxErrorKind.Protocol);
+        var thrown = (await act.Should().ThrowAsync<SandboxException>()).Which;
+        thrown.Kind.Should().Be(kind);
+        thrown.ErrorCode.Should().Be(errorCode);
+        thrown.OperationId.Should().Be(operationId);
+        thrown.Message.Should().NotContain(Sentinel);
+        thrown.ToString().Should().NotContain(Sentinel);
+        if (errorCode is not null)
+        {
+            thrown.Message.Should().Contain(errorCode);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_PollReportsCancelled_ThrowsOperationFailed()
+    {
+        const string sessionId = "sess-cancelled";
+        const string operationId = "op-cancelled";
+        var (client, handler) = TestSupport.CreateBorrowedClient();
+        RegisterWorkspaceMount(handler, sessionId, mountId: 1);
+        RegisterSubmit(handler, "{\"operation_id\":\"" + operationId + "\",\"status\":\"running\"}");
+        RegisterPoll(
+            handler,
+            operationId,
+            "{\"operation_id\":\""
+                + operationId
+                + "\",\"status\":\"cancelled\",\"stdout_bytes\":0,\"stderr_bytes\":0,\"error\":\"operation was cancelled\"}"
+        );
+
+        var act = () => client.ExecuteAsync(sessionId, new SandboxCommand(["sleep", "5"], operationId: operationId));
+
+        var thrown = (await act.Should().ThrowAsync<SandboxException>()).Which;
+        thrown
+            .Kind.Should()
+            .Be(SandboxErrorKind.OperationFailed, "cancelled is a gateway outcome, not an unknown status");
+        thrown.OperationId.Should().Be(operationId);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_PollReportsInternalFailure_ThrowsOperationFailedLikeTheStreamPath()
+    {
+        const string sessionId = "sess-internal";
+        const string operationId = "op-internal";
+        var (client, handler) = TestSupport.CreateBorrowedClient();
+        RegisterWorkspaceMount(handler, sessionId, mountId: 1);
+        RegisterSubmit(handler, "{\"operation_id\":\"" + operationId + "\",\"status\":\"running\"}");
+        RegisterPoll(
+            handler,
+            operationId,
+            "{\"operation_id\":\""
+                + operationId
+                + "\",\"status\":\"internal_failure\",\"stdout_bytes\":0,\"stderr_bytes\":0}"
+        );
+
+        var act = () => client.ExecuteAsync(sessionId, new SandboxCommand(["true"], operationId: operationId));
+
+        var thrown = (await act.Should().ThrowAsync<SandboxException>()).Which;
+        thrown
+            .Kind.Should()
+            .Be(
+                SandboxErrorKind.OperationFailed,
+                "internal_failure is a coherent gateway outcome (the stream path already maps it so), not a malformed response"
+            );
+        thrown.OperationId.Should().Be(operationId);
     }
 
     [Fact]
@@ -342,6 +503,42 @@ public sealed class OperationExecuteTests
         var act = () => client.ExecuteAsync(sessionId, new SandboxCommand(["sleep", "999"], operationId: operationId));
 
         (await act.Should().ThrowAsync<SandboxException>()).Which.Kind.Should().Be(SandboxErrorKind.ExecutionTimeout);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_PerCommandTimeoutLongerThanClientDefault_KeepsPollingUntilTerminal()
+    {
+        const string sessionId = "sess-long";
+        const string operationId = "op-long";
+        // Client default deadline = 150ms + 1s grace. The command asks the gateway for 30s and finishes
+        // after ~1.4s, so polling bounded by the client default would throw ExecutionTimeout.
+        var (client, handler) = TestSupport.CreateBorrowedClient(executionTimeout: TimeSpan.FromMilliseconds(150));
+        RegisterWorkspaceMount(handler, sessionId, mountId: 7);
+        RegisterSubmit(handler, "{\"operation_id\":\"" + operationId + "\",\"status\":\"running\"}");
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        handler.On(
+            req =>
+                req.Method == HttpMethod.Get
+                && req.RequestUri!.AbsolutePath.EndsWith($"/operations/{operationId}", StringComparison.Ordinal),
+            _ =>
+                Json(
+                    clock.Elapsed < TimeSpan.FromMilliseconds(1_400)
+                        ? "{\"operation_id\":\"" + operationId + "\",\"status\":\"running\"}"
+                        : "{\"operation_id\":\""
+                            + operationId
+                            + "\",\"status\":\"succeeded\",\"exit_code\":0,\"artifacts\":{\"mount_id\":7,\"stdout_path\":\"stdout\",\"stderr_path\":\"stderr\"}}"
+                )
+        );
+        RegisterDownload(handler, "stdout", "done");
+        RegisterDownload(handler, "stderr", "");
+
+        var result = await client.ExecuteAsync(
+            sessionId,
+            new SandboxCommand(["sleep", "1"], operationId: operationId) { ExecutionTimeout = TimeSpan.FromSeconds(30) }
+        );
+
+        result.ExitCode.Should().Be(0);
+        result.StandardOutput.Should().Be("done");
     }
 
     [Fact]
@@ -453,6 +650,246 @@ public sealed class OperationExecuteTests
         // to its neighbours rather than standing alone as its own array element.
         submit.Body!.Contains("-m '", StringComparison.Ordinal).Should().BeFalse();
         submit.Body.Contains("commit -m", StringComparison.Ordinal).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_ExecutionTimeout_OverridesTheOptionsTimeoutSecsForThatOperation()
+    {
+        const string sessionId = "sess-cmd-timeout";
+        const string operationId = "op-cmd-timeout";
+        // Client-wide ceiling of 5 minutes; this one operation is allowed 11.
+        var (client, handler) = TestSupport.CreateBorrowedClient(executionTimeout: TimeSpan.FromMinutes(5));
+        RegisterWorkspaceMount(handler, sessionId, mountId: 2);
+        RegisterSubmit(
+            handler,
+            "{\"operation_id\":\""
+                + operationId
+                + "\",\"status\":\"succeeded\",\"exit_code\":0,\"artifacts\":{\"mount_id\":2,\"stdout_path\":\"out\",\"stderr_path\":\"err\"}}",
+            HttpStatusCode.OK
+        );
+        RegisterDownload(handler, "path=out", "");
+        RegisterDownload(handler, "path=err", "");
+
+        _ = await client.ExecuteAsync(
+            sessionId,
+            new SandboxCommand(["python3", "setup.py"], operationId: operationId)
+            {
+                ExecutionTimeout = TimeSpan.FromMinutes(11),
+            }
+        );
+
+        var submit = handler.Requests.Single(r =>
+            r.Method == HttpMethod.Post && r.Uri.AbsolutePath.EndsWith("/operations", StringComparison.Ordinal)
+        );
+        using var body = JsonDocument.Parse(submit.Body!);
+        body.RootElement.GetProperty("timeout_secs").GetInt64().Should().Be(660);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_NoExecutionTimeout_SendsTheOptionsTimeoutSecs()
+    {
+        const string sessionId = "sess-opt-timeout";
+        const string operationId = "op-opt-timeout";
+        var (client, handler) = TestSupport.CreateBorrowedClient(executionTimeout: TimeSpan.FromMinutes(5));
+        RegisterWorkspaceMount(handler, sessionId, mountId: 2);
+        RegisterSubmit(
+            handler,
+            "{\"operation_id\":\""
+                + operationId
+                + "\",\"status\":\"succeeded\",\"exit_code\":0,\"artifacts\":{\"mount_id\":2,\"stdout_path\":\"out\",\"stderr_path\":\"err\"}}",
+            HttpStatusCode.OK
+        );
+        RegisterDownload(handler, "path=out", "");
+        RegisterDownload(handler, "path=err", "");
+
+        _ = await client.ExecuteAsync(sessionId, new SandboxCommand(["git", "status"], operationId: operationId));
+
+        var submit = handler.Requests.Single(r =>
+            r.Method == HttpMethod.Post && r.Uri.AbsolutePath.EndsWith("/operations", StringComparison.Ordinal)
+        );
+        using var body = JsonDocument.Parse(submit.Body!);
+        body.RootElement.GetProperty("timeout_secs").GetInt64().Should().Be(300);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_PollDeadline_UsesThePerCommandExecutionTimeout()
+    {
+        const string sessionId = "sess-stuck-cmd";
+        const string operationId = "op-stuck-cmd";
+        // The first running poll crosses the command's 1.15 s deadline, but not the client's 5 s deadline.
+        // A second-poll success is the causal counterexample if the wrong clock or timeout is used.
+        var clock = new PollTimeProvider();
+        var handler = new FakeGatewayHandler();
+        using var http = new HttpClient(handler);
+        using var client = new SandboxClient(
+            new SandboxClientOptions(
+                TestSupport.NewLoopbackAddress(),
+                "app-1",
+                TestSupport.ValidSecret,
+                TimeSpan.FromSeconds(4),
+                TimeSpan.FromSeconds(30)
+            ),
+            http
+        )
+        {
+            TransportClock = clock,
+        };
+        RegisterWorkspaceMount(handler, sessionId, mountId: 1);
+        RegisterSubmit(handler, "{\"operation_id\":\"" + operationId + "\",\"status\":\"running\"}");
+        var polls = 0;
+        handler.On(
+            request =>
+                request.Method == HttpMethod.Get
+                && request.RequestUri!.AbsolutePath.EndsWith("/operations/" + operationId, StringComparison.Ordinal),
+            _ =>
+            {
+                polls++;
+                if (polls == 1)
+                {
+                    clock.Advance(TimeSpan.FromSeconds(2));
+                }
+                var body =
+                    polls == 1
+                        ? "{\"operation_id\":\"" + operationId + "\",\"status\":\"running\"}"
+                        : "{\"operation_id\":\""
+                            + operationId
+                            + "\",\"status\":\"succeeded\",\"exit_code\":0,\"artifacts\":{\"mount_id\":1,\"stdout_path\":\"out\",\"stderr_path\":\"err\"}}";
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body) };
+            }
+        );
+        RegisterDownload(handler, "path=out", "second-poll fallback");
+        RegisterDownload(handler, "path=err", "");
+
+        var act = () =>
+            client.ExecuteAsync(
+                sessionId,
+                new SandboxCommand(["sleep", "999"], operationId: operationId)
+                {
+                    ExecutionTimeout = TimeSpan.FromMilliseconds(150),
+                }
+            );
+        var error = (await act.Should().ThrowAsync<SandboxException>()).Which;
+        error.Kind.Should().Be(SandboxErrorKind.ExecutionTimeout);
+        error.OperationId.Should().Be(operationId);
+        polls.Should().Be(1);
+        handler.Requests.Count(r => r.Method == HttpMethod.Post).Should().Be(1);
+        handler
+            .Requests.Should()
+            .NotContain(r =>
+                r.Method == HttpMethod.Delete || r.Uri.AbsolutePath.Contains("/files/", StringComparison.Ordinal)
+            );
+    }
+
+    private sealed class PollTimeProvider : TimeProvider
+    {
+        private DateTimeOffset _utcNow = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+        public override DateTimeOffset GetUtcNow() => _utcNow;
+
+        public void Advance(TimeSpan amount) => _utcNow += amount;
+
+        // UTC moves only at the scripted gateway event; transport budgets retain real, valid timers.
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) =>
+            System.CreateTimer(callback, state, dueTime, period);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_Environment_IsSentAsTheEnvOverlayOfTheSubmitBody()
+    {
+        const string sessionId = "sess-env";
+        const string operationId = "op-env";
+        var (client, handler) = TestSupport.CreateBorrowedClient();
+        RegisterWorkspaceMount(handler, sessionId, mountId: 2);
+        RegisterSubmit(
+            handler,
+            "{\"operation_id\":\""
+                + operationId
+                + "\",\"status\":\"succeeded\",\"exit_code\":0,\"artifacts\":{\"mount_id\":2,\"stdout_path\":\"out\",\"stderr_path\":\"err\"}}",
+            HttpStatusCode.OK
+        );
+        RegisterDownload(handler, "path=out", "");
+        RegisterDownload(handler, "path=err", "");
+
+        _ = await client.ExecuteAsync(
+            sessionId,
+            new SandboxCommand(["git", "status"], operationId: operationId)
+            {
+                Environment = new Dictionary<string, string>
+                {
+                    ["GIT_CONFIG_COUNT"] = "1",
+                    ["GIT_CONFIG_KEY_0"] = "safe.directory",
+                    ["GIT_CONFIG_VALUE_0"] = "*",
+                },
+            }
+        );
+
+        var submit = handler.Requests.Single(r =>
+            r.Method == HttpMethod.Post && r.Uri.AbsolutePath.EndsWith("/operations", StringComparison.Ordinal)
+        );
+        using var body = JsonDocument.Parse(submit.Body!);
+        var env = body.RootElement.GetProperty("env");
+        env.GetProperty("GIT_CONFIG_COUNT").GetString().Should().Be("1");
+        env.GetProperty("GIT_CONFIG_KEY_0").GetString().Should().Be("safe.directory");
+        env.GetProperty("GIT_CONFIG_VALUE_0").GetString().Should().Be("*");
+        env.EnumerateObject().Should().HaveCount(3);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_NoEnvironment_OmitsTheEnvFieldSoTheGatewayDefaultsIt()
+    {
+        const string sessionId = "sess-noenv";
+        const string operationId = "op-noenv";
+        var (client, handler) = TestSupport.CreateBorrowedClient();
+        RegisterWorkspaceMount(handler, sessionId, mountId: 2);
+        RegisterSubmit(
+            handler,
+            "{\"operation_id\":\""
+                + operationId
+                + "\",\"status\":\"succeeded\",\"exit_code\":0,\"artifacts\":{\"mount_id\":2,\"stdout_path\":\"out\",\"stderr_path\":\"err\"}}",
+            HttpStatusCode.OK
+        );
+        RegisterDownload(handler, "path=out", "");
+        RegisterDownload(handler, "path=err", "");
+
+        _ = await client.ExecuteAsync(sessionId, new SandboxCommand(["git", "status"], operationId: operationId));
+
+        var submit = handler.Requests.Single(r =>
+            r.Method == HttpMethod.Post && r.Uri.AbsolutePath.EndsWith("/operations", StringComparison.Ordinal)
+        );
+        using var body = JsonDocument.Parse(submit.Body!);
+        body.RootElement.TryGetProperty("env", out _).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_EmptyEnvironment_OmitsTheEnvFieldLikeNoEnvironment()
+    {
+        const string sessionId = "sess-emptyenv";
+        const string operationId = "op-emptyenv";
+        var (client, handler) = TestSupport.CreateBorrowedClient();
+        RegisterWorkspaceMount(handler, sessionId, mountId: 2);
+        RegisterSubmit(
+            handler,
+            "{\"operation_id\":\""
+                + operationId
+                + "\",\"status\":\"succeeded\",\"exit_code\":0,\"artifacts\":{\"mount_id\":2,\"stdout_path\":\"out\",\"stderr_path\":\"err\"}}",
+            HttpStatusCode.OK
+        );
+        RegisterDownload(handler, "path=out", "");
+        RegisterDownload(handler, "path=err", "");
+
+        _ = await client.ExecuteAsync(
+            sessionId,
+            new SandboxCommand(["git", "status"], operationId: operationId)
+            {
+                Environment = new Dictionary<string, string>(),
+            }
+        );
+
+        var submit = handler.Requests.Single(r =>
+            r.Method == HttpMethod.Post && r.Uri.AbsolutePath.EndsWith("/operations", StringComparison.Ordinal)
+        );
+        using var body = JsonDocument.Parse(submit.Body!);
+        body.RootElement.TryGetProperty("env", out _).Should().BeFalse();
     }
 
     [Fact]

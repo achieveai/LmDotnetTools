@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using AchieveAi.LmDotnetTools.LmCore.Agents;
+using AchieveAi.LmDotnetTools.LmCore.Core;
 using AchieveAi.LmDotnetTools.LmCore.Messages;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -72,7 +73,7 @@ public class MessageTransformationMiddleware : IStreamingMiddleware
         );
 
         // DOWNSTREAM: Assign message ordering to replies
-        var orderedReplies = AssignMessageOrdering(replies, _logger);
+        var orderedReplies = AssignMessageOrdering(replies, modifiedContext.Options, _logger);
 
         if (_logger.IsEnabled(LogLevel.Debug))
         {
@@ -120,7 +121,7 @@ public class MessageTransformationMiddleware : IStreamingMiddleware
         );
 
         // DOWNSTREAM: Assign message ordering to streaming replies
-        return AssignMessageOrderingStreaming(streamingResponse, _logger);
+        return AssignMessageOrderingStreaming(streamingResponse, modifiedContext.Options, _logger);
     }
 
     #region Downstream: Assign Message Ordering
@@ -147,9 +148,21 @@ public class MessageTransformationMiddleware : IStreamingMiddleware
     private static IEnumerable<IMessage> ProcessMessageForOrdering(
         IMessage message,
         OrderingState state,
+        GenerateReplyOptions? options,
         ILogger logger
     )
     {
+        // A plural tool call with no id would skip the expansion below, so it would be saved but never run
+        // (#502). Only the plural forms: an id on other messages changes how the next request is grouped.
+        if (
+            message is ToolsCallMessage or ToolsCallUpdateMessage
+            && string.IsNullOrEmpty(message.GenerationId)
+            && !string.IsNullOrEmpty(options?.GenerationId)
+        )
+        {
+            message = message.WithIds(options);
+        }
+
         // Only assign ordering to messages with a GenerationId
         if (string.IsNullOrEmpty(message.GenerationId))
         {
@@ -458,13 +471,17 @@ public class MessageTransformationMiddleware : IStreamingMiddleware
     /// <summary>
     /// Assigns messageOrderIdx and chunkIdx to messages with the same GenerationId
     /// </summary>
-    private static IEnumerable<IMessage> AssignMessageOrdering(IEnumerable<IMessage> messages, ILogger logger)
+    private static IEnumerable<IMessage> AssignMessageOrdering(
+        IEnumerable<IMessage> messages,
+        GenerateReplyOptions? options,
+        ILogger logger
+    )
     {
         var state = new OrderingState();
 
         foreach (var message in messages)
         {
-            foreach (var processedMessage in ProcessMessageForOrdering(message, state, logger))
+            foreach (var processedMessage in ProcessMessageForOrdering(message, state, options, logger))
             {
                 yield return processedMessage;
             }
@@ -476,6 +493,7 @@ public class MessageTransformationMiddleware : IStreamingMiddleware
     /// </summary>
     private static async IAsyncEnumerable<IMessage> AssignMessageOrderingStreaming(
         IAsyncEnumerable<IMessage> messages,
+        GenerateReplyOptions? options,
         ILogger logger
     )
     {
@@ -483,7 +501,7 @@ public class MessageTransformationMiddleware : IStreamingMiddleware
 
         await foreach (var message in messages)
         {
-            foreach (var processedMessage in ProcessMessageForOrdering(message, state, logger))
+            foreach (var processedMessage in ProcessMessageForOrdering(message, state, options, logger))
             {
                 yield return processedMessage;
             }
@@ -564,44 +582,153 @@ public class MessageTransformationMiddleware : IStreamingMiddleware
     /// <summary>
     ///     Groups consecutive messages by GenerationId, keeping messages without GenerationId separate
     /// </summary>
+    /// <remarks>
+    ///     An out-of-band notice (a <see cref="NotifyMessage" /> such as a NotifyClient notification, or an
+    ///     <see cref="AgentMessage" />) can be recorded while a generation is still running, between a tool
+    ///     call and its result. Splitting the generation there separates the call from its result, which
+    ///     providers reject on every later turn. Such a notice is held back and follows the generation it
+    ///     interrupted.
+    ///     Any other message can still land between a call and its result in stored order (a user message
+    ///     recorded mid-generation, or rows committed out of order). A result of the same generation that
+    ///     answers calls of an already closed group by <c>ToolCallId</c> rejoins that group, so the calls and
+    ///     their results are rebuilt into one aggregate.
+    /// </remarks>
     private static List<List<IMessage>> GroupByGeneration(List<IMessage> messages)
     {
         var groups = new List<List<IMessage>>();
         var currentGroup = new List<IMessage>();
+        var heldBack = new List<IMessage>();
         string? currentGenerationId = null;
+
+        // Calls that have no result yet, by ToolCallId, with the group holding them.
+        var unanswered = new Dictionary<string, List<IMessage>>(StringComparer.Ordinal);
 
         foreach (var message in messages)
         {
             var messageGenerationId = message.GenerationId;
 
-            // Start a new group if GenerationId changes or message has no GenerationId
-            if (messageGenerationId == null || messageGenerationId != currentGenerationId)
+            if (FindGroupItAnswers(message) is { } callsGroup)
             {
-                // Save current group if it has messages
-                if (currentGroup.Count > 0)
+                callsGroup.Add(message);
+                TrackToolCalls(message, callsGroup);
+                continue;
+            }
+
+            if (messageGenerationId != null && messageGenerationId == currentGenerationId)
+            {
+                currentGroup.Add(message);
+                TrackToolCalls(message, currentGroup);
+                continue;
+            }
+
+            if (currentGenerationId != null && message is NotifyMessage or AgentMessage)
+            {
+                heldBack.Add(message);
+                continue;
+            }
+
+            CloseGroup();
+            currentGroup = [message];
+            currentGenerationId = messageGenerationId;
+            TrackToolCalls(message, currentGroup);
+        }
+
+        CloseGroup();
+        return groups;
+
+        void TrackToolCalls(IMessage message, List<IMessage> group)
+        {
+            if (message.GenerationId == null)
+            {
+                return;
+            }
+
+            foreach (var callId in ToolCallIds(message))
+            {
+                unanswered[callId] = group;
+            }
+
+            foreach (var resultId in ToolResultIds(message))
+            {
+                _ = unanswered.Remove(resultId);
+            }
+        }
+
+        // The group of the same generation holding the calls this message answers, if it is a result
+        // message and every result in it answers a call of that one group.
+        List<IMessage>? FindGroupItAnswers(IMessage message)
+        {
+            if (message.GenerationId == null)
+            {
+                return null;
+            }
+
+            List<IMessage>? found = null;
+            foreach (var resultId in ToolResultIds(message))
+            {
+                if (
+                    !unanswered.TryGetValue(resultId, out var group)
+                    || (found != null && !ReferenceEquals(found, group))
+                    || group[0].GenerationId != message.GenerationId
+                )
                 {
-                    groups.Add(currentGroup);
+                    return null;
                 }
 
-                // Start new group
-                currentGroup = [message];
-                currentGenerationId = messageGenerationId;
+                found = group;
             }
-            else
-            {
-                // Add to current group
-                currentGroup.Add(message);
-            }
+
+            return found;
         }
 
-        // Add the last group
-        if (currentGroup.Count > 0)
+        void CloseGroup()
         {
-            groups.Add(currentGroup);
-        }
+            if (currentGroup.Count > 0)
+            {
+                groups.Add(currentGroup);
+            }
 
-        return groups;
+            // Held-back notices keep their own order and their own grouping.
+            List<IMessage>? notices = null;
+            foreach (var notice in heldBack)
+            {
+                if (notices is null || notice.GenerationId == null || notice.GenerationId != notices[0].GenerationId)
+                {
+                    notices = [notice];
+                    groups.Add(notices);
+                }
+                else
+                {
+                    notices.Add(notice);
+                }
+            }
+
+            currentGroup = [];
+            heldBack.Clear();
+        }
     }
+
+    private static IEnumerable<string> ToolCallIds(IMessage message) =>
+        message switch
+        {
+            ToolCallMessage { ToolCallId: { Length: > 0 } id } => [id],
+            ToolsCallMessage calls => (calls.ToolCalls ?? [])
+                .Select(c => c.ToolCallId)
+                .OfType<string>()
+                .Where(id => id.Length > 0),
+            _ => [],
+        };
+
+    private static IEnumerable<string> ToolResultIds(IMessage message) =>
+        message switch
+        {
+            ToolCallResultMessage { ToolCallId: { Length: > 0 } id } => [id],
+            ToolsCallResultMessage results => (results.ToolCallResults ?? [])
+                .Select(r => r.ToolCallId)
+                .OfType<string>()
+                .Where(id => id.Length > 0),
+            _ => [],
+        };
 
     /// <summary>
     /// Folds every tool message in a generation into at most one ToolsCallMessage and one
@@ -689,7 +816,7 @@ public class MessageTransformationMiddleware : IStreamingMiddleware
         {
             if (source is ToolsCallMessage toolsCallMessage)
             {
-                toolCalls.AddRange(toolsCallMessage.ToolCalls);
+                toolCalls.AddRange(toolsCallMessage.ToolCalls ?? []);
             }
             else if (source is ToolCallMessage toolCallMessage)
             {
@@ -742,7 +869,7 @@ public class MessageTransformationMiddleware : IStreamingMiddleware
         {
             if (source is ToolsCallResultMessage toolsCallResultMessage)
             {
-                toolCallResults.AddRange(toolsCallResultMessage.ToolCallResults);
+                toolCallResults.AddRange(toolsCallResultMessage.ToolCallResults ?? []);
             }
             else if (source is ToolCallResultMessage toolCallResultMessage)
             {

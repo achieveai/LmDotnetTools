@@ -1237,56 +1237,6 @@ public sealed class ReviewWorkflowRunnerTests
     }
 
     [Fact]
-    public async Task Shipped_statistics_wrapper_invokes_the_real_daemon_host_and_store()
-    {
-        using var fixture = new Fixture();
-        var runner = fixture.CreateRunner(
-            (_, _, _, _) => Task.FromResult<IWorkflowTaskInvoker>(new RecordingInvoker())
-        );
-        await runner.RunAsync(fixture.Run, null, [], default);
-        var scopePath = Directory
-            .GetFiles(fixture.RunDirectoryRoot, "scope.json", SearchOption.AllDirectories)
-            .Single();
-        var scope = JsonNode.Parse(await File.ReadAllTextAsync(scopePath))!;
-        var scripts = new WorkflowScriptInvoker(
-            pythonExecutable: OperatingSystem.IsWindows() ? "python" : "python3",
-            environment: new Dictionary<string, string>
-            {
-                ["REVIEW_DAEMON_EXECUTABLE"] = typeof(ReviewWorkflowRunner).Assembly.Location,
-                ["CodeReviewDaemon__DatabasePath"] = fixture.DatabasePath,
-                ["CodeReviewDaemon__WorkflowStateDirectory"] = Path.GetDirectoryName(fixture.RunDirectoryRoot)!,
-                ["CodeReviewDaemon__ReviewBotRepoUrl"] = "https://example.invalid/owner/store.git",
-                ["CodeReviewDaemon__WorkspaceHostRoot"] = Path.Combine(fixture.RunDirectoryRoot, "host"),
-                ["CodeReviewDaemon__EnableCommentPosting"] = "false",
-                ["CodeReviewDaemon__UseS2SReviewAgent"] = "true",
-                ["CodeReviewDaemon__LmStreamingBaseUrl"] = "http://127.0.0.1:1",
-                ["SandboxGateway__WorkspaceBasePath"] = Path.Combine(fixture.RunDirectoryRoot, "gateway"),
-            }
-        );
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(40));
-        var output = await scripts.InvokeAsync(
-            "scripts/collect-statistics.py",
-            Path.GetDirectoryName(WorkflowPath())!,
-            new JsonObject
-            {
-                ["RunId"] = fixture.Run.Id.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                ["StepId"] = "collect-statistics",
-                ["Attempt"] = 1,
-                ["RunDirectory"] = Path.GetDirectoryName(scopePath)!,
-            },
-            scope["Admission"]!.DeepClone(),
-            timeout.Token
-        );
-        var statistics = JsonNode.Parse(output)!;
-        statistics["RunId"]!
-            .GetValue<string>()
-            .Should()
-            .Be(fixture.Run.Id.ToString(System.Globalization.CultureInfo.InvariantCulture));
-        statistics["ArtifactCount"]!.GetValue<int>().Should().Be(fixture.Store.GetArtifacts(fixture.Run.Id).Count);
-        statistics["ReceiptCount"]!.GetValue<int>().Should().Be(fixture.Store.GetOutboxForRun(fixture.Run.Id).Count);
-    }
-
-    [Fact]
     public async Task Containment_uncertainty_keeps_only_its_owner_while_an_independent_run_completes()
     {
         using var fixture = new Fixture();

@@ -1,3 +1,5 @@
+using AchieveAi.LmDotnetTools.LmCore.Core;
+
 namespace AchieveAi.LmDotnetTools.LmMultiTurn.Compaction;
 
 /// <summary>How far the just-in-time compaction policy is allowed to go (spec §8.1).</summary>
@@ -119,8 +121,10 @@ public enum SummaryPrefixMode
 ///     <see cref="MaxCompactionsPerRun"/> = 2 (the policy's own attempts; fit and reactive re-cuts are bounded by
 ///     progress instead) bound the number of summary calls a single run's policy can make, the same shape of
 ///     guard the review daemon's retry budget uses (#616, #470) — a precedent, not shared code.</item>
-///     <item><see cref="CacheTtl"/> = 5 minutes matches the 5-minute cache-write rate <c>ModelPricing</c>
-///     prices (#682) and the sample host's <c>PromptCachingMode.Auto</c>.</item>
+///     <item>The cache lifetime follows the loop's caching mode unless a host sets <see cref="CacheTtl"/>:
+///     5 minutes for <c>PromptCachingMode.Auto</c>, 1 hour for <c>PromptCachingMode.AutoOneHour</c> (see
+///     <see cref="EffectiveCacheTtl"/>). The sample host picks the mode per model, so it is not always
+///     <c>Auto</c>.</item>
 ///     <item><see cref="ExpectedFutureGenerations"/> = 3 is the economic guess the spec names; #686 could
 ///     not reach the band it governs (see above), so it is still the first knob to measure on a
 ///     production window.</item>
@@ -128,6 +132,10 @@ public enum SummaryPrefixMode
 /// </remarks>
 public sealed record CompactionOptions
 {
+    private static readonly TimeSpan s_defaultCacheTtl = TimeSpan.FromMinutes(5);
+
+    private TimeSpan? _cacheTtl;
+
     /// <summary>Environment variable that, when set to <c>1</c> or <c>true</c>, kills compaction in every loop.</summary>
     public const string KillSwitchEnvironmentVariable = "LMMULTITURN_COMPACTION_DISABLED";
 
@@ -170,10 +178,34 @@ public sealed record CompactionOptions
     /// <summary>Narrative cap the validator enforces (V6).</summary>
     public long NarrativeTokenCap { get; init; } = 2_000;
 
-    /// <summary>Whole-envelope cap the validator enforces (V6).</summary>
+    /// <summary>
+    ///     The envelope size the budget aims at (spec 679 §3.4, §5.4): best effort, and half of it bounds the current
+    ///     instruction (§2.3). The validator enforces <see cref="EffectiveCheckpointTokenHardCap"/> instead (V9).
+    /// </summary>
     public long CheckpointTokenCap { get; init; } = 6_000;
 
-    /// <summary>Generations after a checkpoint during which no economic compaction runs.</summary>
+    /// <summary>
+    ///     An absolute ceiling on the envelope hard cap; null leaves the hard cap to
+    ///     <see cref="CheckpointTokenHardCapRatio"/> alone. Never lowers the hard cap below the target, so any value at
+    ///     or below the target (1 is the simplest) makes V9 enforce the target, as before #812. 6,000 does not do that
+    ///     below 30k usable, where 20% of the window is under it and over the 15% target.
+    /// </summary>
+    public long? CheckpointTokenHardCap { get; init; }
+
+    /// <summary>The default of <see cref="CheckpointListFloor"/>.</summary>
+    public const int DefaultCheckpointListFloor = 20;
+
+    /// <summary>
+    ///     Past the envelope hard cap, the open tasks, live agents and artifacts each keep this many before the narrative
+    ///     and the standing instructions pay (spec 679 §3.4); the rest become count lines. A last step still goes below it
+    ///     when nothing else is left.
+    /// </summary>
+    public int CheckpointListFloor { get; init; } = DefaultCheckpointListFloor;
+
+    /// <summary>
+    ///     Generations after a checkpoint during which no economic compaction runs; also the longest an automatic cut
+    ///     refused for too little gain waits before it is planned again.
+    /// </summary>
     public int CooldownGenerations { get; init; } = 3;
 
     /// <summary>New tail tokens required after a checkpoint before another economic compaction.</summary>
@@ -194,8 +226,37 @@ public sealed record CompactionOptions
     /// <summary>Economic floor: an economic compaction needs at least this many predicted micro-dollars saved.</summary>
     public long MinPredictedSavingsMicros { get; init; }
 
-    /// <summary>How long a prompt cache stays hot after the last provider call.</summary>
-    public TimeSpan CacheTtl { get; init; } = TimeSpan.FromMinutes(5);
+    /// <summary>
+    ///     The host's override of how long a prompt cache stays hot after the last provider call. When a host
+    ///     sets it, it wins for every caching mode. When none did, a loop's lifetime follows its mode through
+    ///     <see cref="EffectiveCacheTtl" /> (1 hour for <c>PromptCachingMode.AutoOneHour</c>), and this getter
+    ///     reads 5 minutes.
+    /// </summary>
+    /// <remarks>
+    ///     Configuration binding writes this getter's 5-minute value back through the setter even when the key
+    ///     is absent, which then reads as a host override. A library host that binds these options from
+    ///     configuration must call <see cref="WithCacheTtlUnset" /> when the key is absent; the sample host does
+    ///     (<c>CompactionHostSetup</c>).
+    /// </remarks>
+    public TimeSpan CacheTtl
+    {
+        get => _cacheTtl ?? s_defaultCacheTtl;
+        init => _cacheTtl = value;
+    }
+
+    /// <summary>The cache lifetime for a loop sending with <paramref name="promptCaching" />.</summary>
+    public TimeSpan EffectiveCacheTtl(PromptCachingMode promptCaching) => _cacheTtl ?? DefaultCacheTtl(promptCaching);
+
+    /// <summary>
+    ///     A copy with no host-set cache lifetime, so <see cref="EffectiveCacheTtl" /> follows the caching mode.
+    ///     For a host that binds these options from configuration: when the key is absent the binder still
+    ///     writes <see cref="CacheTtl" />'s default back through its setter, which would read as a host value.
+    /// </summary>
+    public CompactionOptions WithCacheTtlUnset() => this with { _cacheTtl = null };
+
+    /// <summary>The cache lifetime <paramref name="promptCaching" /> gives when no host set one.</summary>
+    internal static TimeSpan DefaultCacheTtl(PromptCachingMode promptCaching) =>
+        promptCaching == PromptCachingMode.AutoOneHour ? TimeSpan.FromHours(1) : s_defaultCacheTtl;
 
     /// <summary>Ring length of <c>context.observations</c> kept in thread metadata.</summary>
     public int ObservationHistoryLength { get; init; } = 50;
@@ -260,6 +321,15 @@ public sealed record CompactionOptions
 
     /// <summary>The least envelope cap window scaling produces; a smaller envelope cannot hold a manifest.</summary>
     public const long ScaledCheckpointTokenCapFloor = 1_000;
+
+    /// <summary>
+    ///     The envelope hard cap V9 enforces, as a fraction of the usable window, with the same 1k floor as the target
+    ///     (see <see cref="EffectiveCheckpointTokenHardCap"/>). Unlike the target, which <see cref="CheckpointTokenCap"/>
+    ///     caps at 6k by default, the hard cap has no absolute ceiling unless <see cref="CheckpointTokenHardCap"/> sets
+    ///     one, so it grows with the window (33.9k on a 169.6k usable window). Past the target the budget sheds only what
+    ///     other sources hold; only past this does it trim instructions, the narrative and the open work.
+    /// </summary>
+    public double CheckpointTokenHardCapRatio { get; init; } = 0.20;
 
     /// <summary>
     ///     An automatic cut must newly cover at least this fraction of the usable window, or it is skipped with
@@ -378,7 +448,10 @@ public sealed record CompactionOptions
     /// <summary>R7's preference for a usable window: <c>min(MaxTailTokens, MaxTailRatio × usable)</c>.</summary>
     public long EffectiveMaxTailTokens(long? usableTokens) => Scaled(MaxTailTokens, MaxTailRatio, usableTokens);
 
-    /// <summary>V9's envelope cap for a usable window, never scaled below <see cref="ScaledCheckpointTokenCapFloor"/>.</summary>
+    /// <summary>
+    ///     The envelope target for a usable window, never scaled below <see cref="ScaledCheckpointTokenCapFloor"/>. The
+    ///     envelope budget aims at it, best effort; V9 enforces <see cref="EffectiveCheckpointTokenHardCap"/>.
+    /// </summary>
     public long EffectiveCheckpointTokenCap(long? usableTokens) =>
         usableTokens is null
             ? CheckpointTokenCap
@@ -386,6 +459,24 @@ public sealed record CompactionOptions
                 CheckpointTokenCap,
                 Math.Max(ScaledCheckpointTokenCapFloor, (long)(CheckpointTokenCapRatio * usableTokens.Value))
             );
+
+    /// <summary>
+    ///     V9's envelope hard cap for a usable window: <c>min(CheckpointTokenHardCap, max(1k, CheckpointTokenHardCapRatio ×
+    ///     usable))</c>, never below the target <see cref="EffectiveCheckpointTokenCap"/>. With no window it is
+    ///     <see cref="CheckpointTokenHardCap"/>, else the target scaled by the two ratios.
+    /// </summary>
+    public long EffectiveCheckpointTokenHardCap(long? usableTokens)
+    {
+        var target = EffectiveCheckpointTokenCap(usableTokens);
+        var hard = usableTokens is { } usable
+            ? Math.Min(
+                CheckpointTokenHardCap ?? long.MaxValue,
+                Math.Max(ScaledCheckpointTokenCapFloor, (long)(CheckpointTokenHardCapRatio * usable))
+            )
+            : CheckpointTokenHardCap
+                ?? (long)Math.Round(target * CheckpointTokenHardCapRatio / CheckpointTokenCapRatio);
+        return Math.Max(target, hard);
+    }
 
     /// <summary>Throws <see cref="ArgumentOutOfRangeException"/> naming the first out-of-range fit knob.</summary>
     public void Validate()
@@ -421,6 +512,14 @@ public sealed record CompactionOptions
         RequireRatio(MinTailRatio, nameof(MinTailRatio));
         RequireRatio(MaxTailRatio, nameof(MaxTailRatio));
         RequireRatio(CheckpointTokenCapRatio, nameof(CheckpointTokenCapRatio));
+        RequireRatio(CheckpointTokenHardCapRatio, nameof(CheckpointTokenHardCapRatio));
+        Require(
+            CheckpointTokenHardCap is null or >= 1,
+            CheckpointTokenHardCap ?? 0,
+            nameof(CheckpointTokenHardCap),
+            "must be positive, or null for no absolute ceiling"
+        );
+        Require(CheckpointListFloor >= 0, CheckpointListFloor, nameof(CheckpointListFloor), "must not be negative");
         Require(
             MinCompactionGainRatio is >= 0 and < 1,
             MinCompactionGainRatio,

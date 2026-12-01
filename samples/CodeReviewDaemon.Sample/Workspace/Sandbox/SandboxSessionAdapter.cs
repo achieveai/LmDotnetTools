@@ -97,6 +97,12 @@ internal sealed class SandboxSessionAdapter : ISandboxCommandRunner, ISandboxFil
     /// </summary>
     internal string GatewayBaseUrl => _gatewayBaseUrl;
 
+    /// <summary>
+    /// Clock for the command deadline. Tests advance it at command HTTP entry to observe cancellation without
+    /// racing setup or runner scheduling; production keeps the system-clock deadline.
+    /// </summary>
+    internal TimeProvider CommandClock { get; init; } = TimeProvider.System;
+
     public async Task<SandboxCommandResult> RunAsync(SandboxCommand command, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(command);
@@ -112,8 +118,16 @@ internal sealed class SandboxSessionAdapter : ISandboxCommandRunner, ISandboxFil
         // alias distinct re-invocations of the same command (e.g. an intentional later `git fetch`) onto a
         // stale idempotent replay and return the earlier result instead of running — a meaningful id must be
         // a caller-minted per-logical-execution token the daemon does not currently produce.
+        // The command's own deadline, else the configured one. It is forwarded to the SDK so the gateway's
+        // timeout_secs and the SDK's poll deadline for THIS operation match the client-side cut-off below,
+        // instead of the client-wide ExecutionTimeout the session was built with.
+        var timeout = command.Timeout ?? _limits.CommandTimeout;
         var relativeWorkingDirectory = ToWorkspaceRelativeDirectory(command.WorkingDirectory);
-        var sdkCommand = new SdkSandboxCommand(command.Argv, relativeWorkingDirectory);
+        var sdkCommand = new SdkSandboxCommand(command.Argv, relativeWorkingDirectory)
+        {
+            Environment = command.Environment,
+            ExecutionTimeout = command.Timeout,
+        };
         var started = Stopwatch.StartNew();
         _logger.LogInformation(
             "Daemon sandbox command starting for session {SessionId} in {WorkingDirectory}: {Argv}",
@@ -122,11 +136,12 @@ internal sealed class SandboxSessionAdapter : ISandboxCommandRunner, ISandboxFil
             string.Join(' ', command.Argv)
         );
 
-        // Let the script's configured operation budget expire first, then allow Gateway cleanup and
-        // the terminal response to settle before cancelling the local wait. A lost wait is not proof
-        // that remote descendants stopped; bootstrap callers quarantine that uncertainty.
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCts.CancelAfter(_limits.CommandTimeout + S_transportGrace + S_transportGrace);
+        // Bound every command with a per-command timeout (PR #121 H4): a command that runs longer than the
+        // limit is cancelled client-side so untrusted PR code cannot hang the poller. This complements the
+        // gateway-side ExecutionTimeout (configured below, overridden per operation above) — either
+        // surfaces as the SAME TimeoutException the old orchestrator threw.
+        using var deadlineCts = new CancellationTokenSource(timeout, CommandClock);
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadlineCts.Token);
 
         SdkSandboxCommandResult sdkResult;
         try
@@ -137,12 +152,12 @@ internal sealed class SandboxSessionAdapter : ISandboxCommandRunner, ISandboxFil
             when (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
             LogCommandFailure("timed out", relativeWorkingDirectory, command.Argv, started);
-            throw CommandTimedOut();
+            throw CommandTimedOut(timeout);
         }
         catch (SandboxException ex) when (ex.Kind == SandboxErrorKind.ExecutionTimeout)
         {
             LogCommandFailure("timed out", relativeWorkingDirectory, command.Argv, started);
-            throw CommandTimedOut();
+            throw CommandTimedOut(timeout);
         }
         catch (OperationCanceledException)
         {
@@ -290,9 +305,9 @@ internal sealed class SandboxSessionAdapter : ISandboxCommandRunner, ISandboxFil
     /// <see cref="SandboxCredential"/>, so <see cref="SandboxCredential.AppKey"/> is always empty (keyless)
     /// or valid — it is passed straight through as <c>clientSecret</c>, yielding the IDENTICAL
     /// X-Sbx-App-Id/X-Sbx-App-Key stamping the old <c>BuildTransportHeaders</c> produced.
-    /// <c>ExecutionTimeout</c> is the daemon's per-command timeout (mapped to the operation's
-    /// <c>timeout_secs</c>); <c>TransportTimeout</c> adds a grace so a single call is never aborted
-    /// before that deadline. Plain HTTP is allowed because the daemon's gateway is a local/dev
+    /// <c>ExecutionTimeout</c> is the daemon's default per-command timeout (mapped to the operation's
+    /// <c>timeout_secs</c> unless the command names its own); <c>TransportTimeout</c> adds a grace so a
+    /// single call is never aborted before that deadline. Plain HTTP is allowed because the daemon's gateway is a local/dev
     /// endpoint, exactly as the old transport assumed.
     /// </summary>
     private SandboxClient BuildClient()
@@ -301,8 +316,8 @@ internal sealed class SandboxSessionAdapter : ISandboxCommandRunner, ISandboxFil
             new Uri(_gatewayBaseUrl, UriKind.Absolute),
             _credential.AppId,
             _credential.AppKey,
-            executionTimeout: _limits.CommandTimeout + S_transportGrace,
-            transportTimeout: _limits.CommandTimeout + S_transportGrace + S_transportGrace,
+            executionTimeout: _limits.CommandTimeout,
+            transportTimeout: _limits.CommandTimeout + S_transportGrace,
             allowInsecureDevelopmentTransport: true
         );
 
@@ -345,13 +360,10 @@ internal sealed class SandboxSessionAdapter : ISandboxCommandRunner, ISandboxFil
         );
     }
 
-    private TimeoutException CommandTimedOut()
+    private TimeoutException CommandTimedOut(TimeSpan timeout)
     {
-        _logger.LogWarning(
-            "Sandbox command exceeded the {Timeout} per-command timeout and was cancelled.",
-            _limits.CommandTimeout
-        );
-        return new TimeoutException($"Sandbox command exceeded the configured {_limits.CommandTimeout} timeout.");
+        _logger.LogWarning("Sandbox command exceeded the {Timeout} per-command timeout and was cancelled.", timeout);
+        return new TimeoutException($"Sandbox command exceeded the configured {timeout} timeout.");
     }
 
     /// <summary>Maps an absolute daemon working directory to the SDK's workspace-relative form (<c>null</c> ⇒ workspace root).</summary>

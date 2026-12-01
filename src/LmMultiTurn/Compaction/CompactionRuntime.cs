@@ -52,9 +52,13 @@ internal sealed record CompactionRuntimeHost
 
     /// <summary>
     ///     Estimated tokens of the tool definitions every request carries. The policy's estimate includes them;
-    ///     the tool list is static for the life of the loop.
+    ///     the tool list changes only at a reconfiguration or when <see cref="CompactionSetup.OnCheckpointActivated" />
+    ///     says it changed (see <see cref="RefreshToolSchemaTokens" />).
     /// </summary>
     public Func<long> ToolSchemaTokens { get; init; } = () => 0;
+
+    /// <summary>Re-estimates <see cref="ToolSchemaTokens" /> from the tools the next request will carry.</summary>
+    public Action RefreshToolSchemaTokens { get; init; } = () => { };
 
     /// <summary>Records the summary pass's usage under the compaction execution kind.</summary>
     public Action<UsageMessage, string, string?>? RecordSummaryUsage { get; init; }
@@ -114,7 +118,6 @@ internal sealed class CompactionRuntime
     private readonly Func<string?, long> _text;
     private readonly Func<IMessage, long> _estimator;
     private readonly ConditionalWeakTable<IMessage, RowIdentity> _identities = [];
-    private readonly List<Task> _inFlightPersists = [];
     private readonly object _gate = new();
 
     private long _generationOrdinal;
@@ -130,9 +133,11 @@ internal sealed class CompactionRuntime
     private IReadOnlySet<string> _sizeRefusedRunIds = new HashSet<string>(StringComparer.Ordinal);
     private volatile bool _manualPending;
     private int _manualRunning;
+    private int _idleManualPasses;
     private string? _lastRecutGenerationId;
     private int _fitRecutsThisRun;
     private (string GenerationId, long Ordinal)? _evaluatedGeneration;
+    private TooSmallCut? _tooSmallCut;
     private Task? _reconciled;
 
     /// <summary>
@@ -191,10 +196,16 @@ internal sealed class CompactionRuntime
     public bool HasPendingManual => _manualPending;
 
     /// <summary>
-    ///     True while an operator's compaction is queued or running. It runs outside any turn, so a run id
-    ///     does not show it, yet its summary call may be in flight on the loop's provider.
+    ///     True while an operator's compaction is queued or running, until an idle loop's pass has saved its result. It
+    ///     runs outside any turn, so a run id does not show it, yet its summary call may be in flight on the loop's
+    ///     provider (#869).
     /// </summary>
-    internal bool IsManualActive => _manualPending || Volatile.Read(ref _manualRunning) != 0;
+    /// <remarks>
+    ///     Read in the order the work moves: a pass marks itself running before it clears the queued flag, so a request
+    ///     that moves on between two reads is caught by the later one.
+    /// </remarks>
+    internal bool IsManualActive =>
+        _manualPending || Volatile.Read(ref _manualRunning) != 0 || Volatile.Read(ref _idleManualPasses) != 0;
 
     /// <summary>True when this loop would accept a manual compaction request at all.</summary>
     public bool AcceptsManual =>
@@ -313,9 +324,23 @@ internal sealed class CompactionRuntime
 
     /// <summary>
     ///     Runs a pending manual compaction on an idle loop: no provider call. The checkpoint row is stamped with
-    ///     <paramref name="runId"/>, the thread's latest run.
+    ///     <paramref name="runId"/>, the thread's latest run. <see cref="IsManualActive"/> stays true for the whole pass,
+    ///     from before the queued flag is cleared until its result is saved.
     /// </summary>
     public async Task RunPendingManualAsync(string runId, CancellationToken ct)
+    {
+        _ = Interlocked.Increment(ref _idleManualPasses);
+        try
+        {
+            await RunPendingManualPassAsync(runId, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ = Interlocked.Decrement(ref _idleManualPasses);
+        }
+    }
+
+    private async Task RunPendingManualPassAsync(string runId, CancellationToken ct)
     {
         _manualPending = false;
         if (!IsEnabled || _host.Store is not { } store)
@@ -692,6 +717,31 @@ internal sealed class CompactionRuntime
         ToolResultTightening? Tightened
     );
 
+    /// <summary>
+    ///     What an automatic cut is planned under besides the rows: the run, the target and the tool definitions that
+    ///     size the tail, the boundary, the window, the view's shaping and the loop state the cut rules read. A change
+    ///     to any of them can move the cut.
+    /// </summary>
+    private sealed record CutConditions(
+        string RunId,
+        long TargetTokens,
+        long ToolSchemaTokens,
+        bool InterruptedTurn,
+        long? ActiveBoundarySeq,
+        long? UsableTokens,
+        long ClearedThroughSeq,
+        ToolResultTightening? Tightened,
+        int OwedContinuations,
+        int LiveDeferredCount,
+        int SizeRefusedRunCount
+    );
+
+    /// <summary>
+    ///     The last automatic cut refused for too little gain: what it was planned under, at which generation, the
+    ///     request's character estimate then, and how far it fell short of the minimum gain.
+    /// </summary>
+    private sealed record TooSmallCut(CutConditions Conditions, long Ordinal, long RequestTokens, long Shortfall);
+
     public CompactionRuntime(CompactionSetup setup, CompactionRuntimeHost host, IAgent providerAgent)
     {
         ArgumentNullException.ThrowIfNull(setup);
@@ -701,6 +751,7 @@ internal sealed class CompactionRuntime
         _text = setup.TextTokens ?? CompactionTokenEstimate.EstimateText;
         _estimator = CompactionTokenEstimate.Create(_text);
         _host = host;
+        Saver = host.Store is { } store ? new OrderedRowSaver(store, host.ThreadId, host.Logger) : null;
         _clock = setup.Clock ?? TimeProvider.System;
         var options = setup.Options;
         options.Validate();
@@ -796,12 +847,15 @@ internal sealed class CompactionRuntime
                 Validation = new CheckpointValidationOptions
                 {
                     NarrativeTokenCap = options.NarrativeTokenCap,
-                    // V9 scales with the window so a small window can still hold envelope + tail + prefix.
+                    // The target and V9's hard cap scale with the window so a small window can still hold envelope +
+                    // tail + prefix.
                     CheckpointTokenCap = options.EffectiveCheckpointTokenCap(UsableTokens),
+                    CheckpointTokenHardCap = options.EffectiveCheckpointTokenHardCap(UsableTokens),
                     OpenExchanges = options.Checks.Rc3OpenExchanges,
                     TextEstimator = _text,
                 },
                 Assembler = new ManifestAssemblerOptions { OpenExchanges = options.Checks.Rc3OpenExchanges },
+                EnvelopeListFloor = options.CheckpointListFloor,
                 Render = RenderOptions,
                 SummaryTimeout = options.SummaryTimeout,
                 SummaryAttempts = options.SummaryAttempts,
@@ -840,6 +894,9 @@ internal sealed class CompactionRuntime
     public bool IsEnabled => Mode > CompactionMode.Off;
 
     public CompactionOptions Options => _setup.Options;
+
+    /// <summary>The cache lifetime this loop's own caching mode gets, or the one the host set.</summary>
+    internal TimeSpan EffectivePromptCacheTtl => Options.EffectiveCacheTtl(_host.DefaultOptions.PromptCaching);
 
     /// <summary>The checkpoint the view is built on, when one is active.</summary>
     public CompactionCheckpointMessage? Active { get; private set; }
@@ -885,14 +942,15 @@ internal sealed class CompactionRuntime
         _fitRecutsThisRun = 0;
     }
 
-    /// <summary>Remembers the persisted id of an in-memory row and the append that is still in flight.</summary>
-    public void TrackPersisted(IMessage message, string persistedId, Task append)
+    /// <summary>Writes this loop's rows in order; null when the loop has no store.</summary>
+    internal OrderedRowSaver? Saver { get; }
+
+    /// <summary>Remembers the persisted id of an in-memory row.</summary>
+    public void TrackPersisted(IMessage message, string persistedId)
     {
         lock (_gate)
         {
             _identities.AddOrUpdate(message, new RowIdentity { Id = persistedId });
-            _ = _inFlightPersists.RemoveAll(t => t.IsCompleted);
-            _inFlightPersists.Add(append);
         }
     }
 
@@ -1012,10 +1070,19 @@ internal sealed class CompactionRuntime
         IReadOnlyList<IMessage> request,
         IReadOnlyList<IMessage>? ephemeral,
         ToolResultTightening? tightened
+    ) => EstimateRequestTokens(request, ephemeral, tightened, out _);
+
+    /// <summary>As above; <paramref name="characterEstimate"/> is <see cref="CharacterEstimate"/> from the same sweep.</summary>
+    private long EstimateRequestTokens(
+        IReadOnlyList<IMessage> request,
+        IReadOnlyList<IMessage>? ephemeral,
+        ToolResultTightening? tightened,
+        out long characterEstimate
     )
     {
         var messages = Estimate(request) + (ephemeral is null ? 0 : Estimate(ephemeral));
-        var estimate = CharacterEstimate(request, ephemeral);
+        characterEstimate = messages + _host.ToolSchemaTokens();
+        var estimate = characterEstimate;
         var count = request.Count + (ephemeral?.Count ?? 0);
         if (
             Volatile.Read(ref _measurement) is { } measured
@@ -1037,6 +1104,21 @@ internal sealed class CompactionRuntime
     /// </summary>
     private long CharacterEstimate(IReadOnlyList<IMessage> request, IReadOnlyList<IMessage>? ephemeral = null) =>
         Estimate(request) + (ephemeral is null ? 0 : Estimate(ephemeral)) + _host.ToolSchemaTokens();
+
+    private CutConditions ConditionsFor(string runId, long targetTokens, bool interruptedTurn) =>
+        new(
+            runId,
+            targetTokens,
+            _host.ToolSchemaTokens(),
+            interruptedTurn,
+            ActiveBoundarySeq,
+            UsableTokens,
+            _clearedThroughSeq,
+            _tightened,
+            _host.OwedContinuations(),
+            _host.LiveDeferredCount(),
+            _sizeRefusedRunIds.Count
+        );
 
     /// <summary>Remembers the provider's input-token count for a request the loop sent, to calibrate the next estimate.</summary>
     public void ObserveMeasuredUsage(IReadOnlyList<IMessage> sent, long measuredTokens)
@@ -1122,7 +1204,7 @@ internal sealed class CompactionRuntime
         }
 
         var view = replacement ?? request;
-        var tokens = EstimateRequestTokens(view, ephemeral);
+        var tokens = EstimateRequestTokens(view, ephemeral, _tightened, out var characterTokens);
         var window = WindowTokens;
         var cachingEnabled = _host.DefaultOptions.PromptCaching != PromptCachingMode.Off;
         var now = _clock.GetUtcNow();
@@ -1145,7 +1227,7 @@ internal sealed class CompactionRuntime
             CacheTemperature = ConversationActivity.ResolveCacheTemperature(
                 _lastActivity,
                 now,
-                Options.CacheTtl,
+                EffectivePromptCacheTtl,
                 cachingEnabled
             ),
             Economics = ResolveEconomics(cachingEnabled),
@@ -1164,7 +1246,7 @@ internal sealed class CompactionRuntime
                         interruptedTurn,
                         killed,
                         input.ProviderOwnedSession,
-                        CharacterEstimate(view, ephemeral),
+                        characterTokens,
                         ct
                     )
                     .ConfigureAwait(false)
@@ -1215,20 +1297,47 @@ internal sealed class CompactionRuntime
                 }
             }
 
-            if (outcome is null)
+            var trigger =
+                decision.Decision == CompactionDecisionKinds.Shadow
+                    ? CompactionTrigger.Shadow
+                    : CompactionTrigger.Preemptive;
+            if (
+                outcome is null
+                && _tooSmallCut is { } refused
+                && ordinal < refused.Ordinal + Options.CooldownGenerations
+                && characterTokens - refused.RequestTokens < refused.Shortfall
+                && refused.Conditions == ConditionsFor(runId, target, interruptedTurn)
+            )
             {
+                // A refused cut cools down like an activated one (#928): planning it again loads and estimates the
+                // whole history, and while nothing the cut rules read has changed and the request has not grown by the
+                // shortfall, the same cut is usually refused again. A little growth can still carry the cut past a
+                // generation boundary, so the hold lasts CooldownGenerations at most. The fit check below still runs.
+                outcome = new CompactionOutcome(
+                    CompactionDecisionKinds.Skipped,
+                    CompactionSkipReasons.InsufficientGain,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    0,
+                    trigger
+                );
+            }
+            else if (outcome is null)
+            {
+                _tooSmallCut = null;
                 outcome = await CompactAsync(
                         runId,
                         generationId,
-                        decision.Decision == CompactionDecisionKinds.Shadow
-                            ? CompactionTrigger.Shadow
-                            : CompactionTrigger.Preemptive,
+                        trigger,
                         target,
                         ordinal,
                         interruptedTurn,
                         ct,
                         requireGain: true,
-                        requestTokens: CharacterEstimate(view, ephemeral)
+                        requestTokens: characterTokens
                     )
                     .ConfigureAwait(false);
                 acted |= outcome.View is not null;
@@ -1960,20 +2069,8 @@ internal sealed class CompactionRuntime
         CancellationToken ct
     )
     {
-        Task[] pending;
-        lock (_gate)
-        {
-            pending = [.. _inFlightPersists];
-        }
-
-        try
-        {
-            await Task.WhenAll(pending).ConfigureAwait(false);
-        }
-        catch (Exception)
-        {
-            // A failed append is a row the store does not have; reconciliation below reports it.
-        }
+        // A row that still cannot be written stays queued, and reconciliation reports it below.
+        await (Saver?.DrainAsync() ?? Task.CompletedTask).WaitAsync(ct).ConfigureAwait(false);
 
         var persisted = await store.LoadMessagesAsync(_host.ThreadId, ct).ConfigureAwait(false);
         var rows = SequencedHistory.FromPersisted(persisted);
@@ -2362,6 +2459,16 @@ internal sealed class CompactionRuntime
                     freed,
                     needed
                 );
+                if (requestTokens is { } sent)
+                {
+                    _tooSmallCut = new TooSmallCut(
+                        ConditionsFor(runId, targetTokens, interruptedTurn),
+                        ordinal,
+                        sent,
+                        needed - freed
+                    );
+                }
+
                 return await Skipped(CompactionSkipReasons.InsufficientGain).ConfigureAwait(false);
             }
         }
@@ -2396,6 +2503,7 @@ internal sealed class CompactionRuntime
             RequestTokensBefore = requestTokens,
             ViewFixedTokens = fixedTokens,
             ViewEstimator = estimator,
+            ViewUsableTokens = usable,
             SummaryFallback = summaryFallback,
             KnownSummaryFailure = knownSummaryFailure,
         };
@@ -2517,6 +2625,8 @@ internal sealed class CompactionRuntime
             )
             .ConfigureAwait(false);
 
+        await NotifyCheckpointActivatedAsync(rows, checkpoint.CheckpointId, result.RowSeq, ct).ConfigureAwait(false);
+
         return new CompactionOutcome(
             kind,
             fallback is not null
@@ -2535,6 +2645,65 @@ internal sealed class CompactionRuntime
             result.LatencyMs,
             trigger
         );
+    }
+
+    /// <summary>
+    ///     Tells the host about an activated checkpoint (<see cref="CompactionSetup.OnCheckpointActivated" />) from the
+    ///     rows this attempt already loaded, and re-estimates the tool definitions when the host says it changed them.
+    ///     A failing hook never fails the compaction: it is logged and the checkpoint stays applied.
+    /// </summary>
+    private async Task NotifyCheckpointActivatedAsync(
+        IReadOnlyList<SequencedMessage> rows,
+        string checkpointId,
+        long? checkpointSeq,
+        CancellationToken ct
+    )
+    {
+        if (_setup.OnCheckpointActivated is not { } hook)
+        {
+            return;
+        }
+
+        if (checkpointSeq is not { } seq)
+        {
+            _host.Logger.LogWarning(
+                "Checkpoint {CheckpointId} of thread {ThreadId} activated without a row sequence; the checkpoint hook is not called",
+                checkpointId,
+                _host.ThreadId
+            );
+            return;
+        }
+
+        var messages = rows.Where(r => !r.IsCheckpointRow).ToList();
+        var activation = new CheckpointActivation(
+            _host.ThreadId,
+            _host.AgentId,
+            checkpointId,
+            seq,
+            messages.Count == 0 ? 0 : messages.Max(r => r.Seq),
+            [.. messages.SelectMany(r => ToolRows.CallsOf(r.Message).Select(call => (r.Seq, call)))]
+        );
+
+        bool changed;
+        try
+        {
+            changed = await hook(activation, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            _host.Logger.LogWarning(
+                ex,
+                "Checkpoint hook failed for thread {ThreadId} checkpoint {CheckpointId}; the checkpoint stays applied",
+                _host.ThreadId,
+                checkpointId
+            );
+            return;
+        }
+
+        if (changed)
+        {
+            _host.RefreshToolSchemaTokens();
+        }
     }
 
     /// <summary>
@@ -2781,14 +2950,20 @@ internal sealed class CompactionRuntime
             return null;
         }
 
+        // What the request's markers cost, whatever lifetime a host told the temperature check to assume. A
+        // 1-hour write with no 1-hour rate is unpriced: the 5-minute rate would understate the rewrite, and a
+        // missing rate counts as free in the savings sum, so either would overstate what compaction saves.
+        var oneHour = _host.DefaultOptions.PromptCaching == PromptCachingMode.AutoOneHour;
+        if (cachingEnabled && oneHour && pricing.CacheWrite1hPerMillion is null)
+        {
+            return null;
+        }
+
         return new CompactionEconomics
         {
             InputRatePerMillion = pricing.PromptPerMillion,
             OutputRatePerMillion = pricing.CompletionPerMillion,
-            CacheWriteRatePerMillion =
-                Options.CacheTtl >= TimeSpan.FromHours(1)
-                    ? pricing.CacheWrite1hPerMillion ?? pricing.CacheWrite5mPerMillion
-                    : pricing.CacheWrite5mPerMillion,
+            CacheWriteRatePerMillion = oneHour ? pricing.CacheWrite1hPerMillion : pricing.CacheWrite5mPerMillion,
             CachingEnabled = cachingEnabled,
         };
     }

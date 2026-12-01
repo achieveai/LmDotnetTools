@@ -213,7 +213,10 @@ public sealed record ConversationContextReportOptions
     /// <summary>The clock the cache temperature is judged against.</summary>
     public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
 
-    /// <summary>The prompt-cache TTL.</summary>
+    /// <summary>
+    ///     The prompt-cache lifetime used only when the observation recorded none
+    ///     (<see cref="ContextObservation.PromptCacheTtlSeconds" /> is null); a recorded lifetime wins.
+    /// </summary>
     public TimeSpan CacheTtl { get; init; } = DefaultCacheTtl;
 
     /// <summary><see cref="InFlightAbandonedAfter" /> for a host on the default <see cref="CompactionOptions" />.</summary>
@@ -282,9 +285,34 @@ public sealed record ConversationContextReport
         // Usage is read ONCE from the root: every descendant relays into the root ledger, so the root's
         // records are the whole tree's, and one fold gives every row and the total from the same numbers.
         var rootMetadata = await store.LoadMetadataAsync(rootThreadId, ct).ConfigureAwait(false);
-        var aggregate = ConversationUsageProjection.FromMetadata(rootMetadata);
+        ConversationUsageAggregate? aggregate;
+        IReadOnlyList<UsageRecord> usageRecords;
+        if (store is IConversationUsageStore)
+        {
+            var usage = await ConversationUsageProjection
+                .LoadSnapshotAsync(store, rootThreadId, ct)
+                .ConfigureAwait(false);
+            aggregate =
+                usage is null ? null
+                : usage.Records.Count == 0 && usage.Aggregate is { } persisted ? persisted
+                : ConversationUsageAggregate.Fold(
+                    rootThreadId,
+                    usage.Records,
+                    usage.FoldedRevision,
+                    usage.Completeness
+                );
+            usageRecords = usage?.Records ?? [];
+        }
+        else
+        {
+            aggregate = await ConversationUsageProjection.LoadAsync(store, rootThreadId, ct).ConfigureAwait(false);
+            usageRecords = await ConversationUsageProjection
+                .LoadRecordsAsync(store, rootThreadId, ct)
+                .ConfigureAwait(false);
+        }
+
         var usageRows = ConversationUsageAggregate
-            .FoldByExecution(ConversationUsageProjection.RecordsFromMetadata(rootMetadata))
+            .FoldByExecution(usageRecords)
             .ToDictionary(r => r.ExecutionId, StringComparer.Ordinal);
 
         var agents = new List<AgentContextRow>();
@@ -380,7 +408,9 @@ public sealed record ConversationContextReport
             CacheTemperature = ConversationActivity.ResolveCacheTemperature(
                 lastActivity,
                 now,
-                options.CacheTtl,
+                observation?.PromptCacheTtlSeconds is { } ttlSeconds
+                    ? TimeSpan.FromSeconds(ttlSeconds)
+                    : options.CacheTtl,
                 cachingEnabled
             ),
             Compaction = CompactionStatus(state, now, options.InFlightAbandonedAfter) with

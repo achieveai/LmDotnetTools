@@ -156,6 +156,115 @@ public sealed class ProvisionedPropertyRoundTripTests : IDisposable
     }
 
     [Fact]
+    public async Task DisableClientTools_survives_the_production_stores_json_round_trip()
+    {
+        var threadId = $"thread-{Guid.NewGuid():N}";
+        var store = new FileConversationStore(_root);
+
+        await store.UpdateMetadataAsync(
+            threadId,
+            existing =>
+            {
+                var builder = existing?.Properties?.ToBuilder() ?? ImmutableDictionary.CreateBuilder<string, object>();
+                builder[ConversationClientTools.PropertyKey] = true;
+                return new ThreadMetadata
+                {
+                    ThreadId = threadId,
+                    LastUpdated = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    Properties = builder.ToImmutable(),
+                };
+            }
+        );
+
+        (await ConversationClientTools.ReadDisabledAsync(store, threadId))
+            .Should()
+            .BeTrue(
+                "the flag is written as a bool at provision and read back as a JsonElement; a reader "
+                    + "that misses that leaves a headless review able to park on a question"
+            );
+    }
+
+    [Fact]
+    public async Task DisableClientTools_reads_true_off_the_production_stores_listing_row()
+    {
+        // The listing projects each property to its string form, so the JsonElement the file store reads
+        // back has to arrive as "True" for GET api/conversations to report the conversation as headless.
+        var headless = $"thread-{Guid.NewGuid():N}";
+        var plain = $"thread-{Guid.NewGuid():N}";
+        var store = new FileConversationStore(_root);
+        foreach (var threadId in new[] { headless, plain })
+        {
+            await store.UpdateMetadataAsync(
+                threadId,
+                existing =>
+                {
+                    var builder =
+                        existing?.Properties?.ToBuilder() ?? ImmutableDictionary.CreateBuilder<string, object>();
+                    if (threadId == headless)
+                    {
+                        builder[ConversationClientTools.PropertyKey] = true;
+                    }
+
+                    return new ThreadMetadata
+                    {
+                        ThreadId = threadId,
+                        LastUpdated = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                        Properties = builder.ToImmutable(),
+                    };
+                }
+            );
+        }
+
+        var rows = await store.ListConversationRowsAsync(
+            new HashSet<string>(StringComparer.Ordinal) { ConversationClientTools.PropertyKey }
+        );
+
+        ConversationClientTools.IsDisabled(rows.Single(r => r.ThreadId == headless).Properties).Should().BeTrue();
+        ConversationClientTools.IsDisabled(rows.Single(r => r.ThreadId == plain).Properties).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task ReadOnlyEgress_survives_the_production_stores_json_round_trip_and_junk_fails_closed()
+    {
+        var readOnly = $"thread-{Guid.NewGuid():N}";
+        var junk = $"thread-{Guid.NewGuid():N}";
+        var plain = $"thread-{Guid.NewGuid():N}";
+        var store = new FileConversationStore(_root);
+        foreach (var (threadId, value) in new (string, object?)[] { (readOnly, true), (junk, "yes"), (plain, null) })
+        {
+            await store.UpdateMetadataAsync(
+                threadId,
+                existing =>
+                {
+                    var builder =
+                        existing?.Properties?.ToBuilder() ?? ImmutableDictionary.CreateBuilder<string, object>();
+                    if (value is not null)
+                    {
+                        builder[ConversationReadOnlyEgress.PropertyKey] = value;
+                    }
+
+                    return new ThreadMetadata
+                    {
+                        ThreadId = threadId,
+                        LastUpdated = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                        Properties = builder.ToImmutable(),
+                    };
+                }
+            );
+        }
+
+        (await ConversationReadOnlyEgress.ReadAsync(store, readOnly))
+            .Should()
+            .BeTrue(
+                "the flag is written as a bool at provision and read back as a JsonElement; a reader that "
+                    + "misses that gives the judge a full-write sandbox"
+            );
+        (await ConversationReadOnlyEgress.ReadAsync(store, plain)).Should().BeFalse();
+        var readJunk = () => ConversationReadOnlyEgress.ReadAsync(store, junk);
+        _ = await readJunk.Should().ThrowAsync<InvalidOperationException>().WithMessage("*sample.readOnlyEgress*");
+    }
+
+    [Fact]
     public async Task Absent_properties_still_read_as_null_after_a_round_trip()
     {
         var threadId = $"thread-{Guid.NewGuid():N}";
@@ -166,5 +275,6 @@ public sealed class ProvisionedPropertyRoundTripTests : IDisposable
         (await ConversationSubAgentModel.ReadAsync(store, threadId)).Should().BeNull();
         (await ConversationRootReasoningEffort.ReadAsync(store, threadId)).Should().BeNull();
         (await ConversationSandboxEnv.ReadAsync(store, threadId)).Should().BeNull();
+        (await ConversationClientTools.ReadDisabledAsync(store, threadId)).Should().BeFalse();
     }
 }

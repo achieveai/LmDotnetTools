@@ -82,17 +82,23 @@ public class MarketplaceCatalogClientTests
         handler
             .LastRequest!.RequestUri!.ToString()
             .Should()
-            .Be($"{GatewayBaseUrl}/api/v1/marketplaces/preview?marketplaces=official%2Cclaude_plugins");
+            .Be(
+                $"{GatewayBaseUrl}/api/v1/marketplaces/preview?app_id=lmstreaming-sample&marketplaces=official%2Cclaude_plugins"
+            );
     }
 
     [Fact]
-    public async Task GetCatalogAsync_NoAliases_OmitsQueryString()
+    public async Task GetCatalogAsync_NoAliases_SendsOnlyTheAppId()
     {
         var (client, handler) = CreateClient(_ => Ok(CatalogJson));
 
         _ = await client.GetCatalogAsync();
 
-        handler.LastRequest!.RequestUri!.ToString().Should().Be($"{GatewayBaseUrl}/api/v1/marketplaces/preview");
+        // app_id (gateway ADR 0045) lets a dev gateway include this app's git marketplaces; no marketplaces filter.
+        handler
+            .LastRequest!.RequestUri!.ToString()
+            .Should()
+            .Be($"{GatewayBaseUrl}/api/v1/marketplaces/preview?app_id=lmstreaming-sample");
     }
 
     [Fact]
@@ -138,6 +144,30 @@ public class MarketplaceCatalogClientTests
 
         await act.Should().ThrowAsync<OperationCanceledException>();
         await act.Should().NotThrowAsync<MarketplaceCatalogUnavailableException>();
+    }
+
+    /// <summary>
+    /// A cold gateway answers slowly. A browse gives up at its bound and reports "unavailable"; the full
+    /// fetch keeps waiting, because hanging up cancels the gateway's build and keeps it cold.
+    /// </summary>
+    [Fact]
+    public async Task SlowGateway_BoundsTheBrowse_ButNotTheFullFetch()
+    {
+        var answer = TimeSpan.FromMilliseconds(300);
+        var client = new MarketplaceCatalogClient(
+            new SandboxGatewayOptions { BaseUrl = GatewayBaseUrl },
+            new HttpClient(new SlowHandler(answer, () => Ok(CatalogJson))),
+            NullLogger<MarketplaceCatalogClient>.Instance,
+            browseTimeout: TimeSpan.FromMilliseconds(50)
+        );
+
+        var browse = async () => await client.GetCatalogAsync();
+        (await browse.Should().ThrowAsync<MarketplaceCatalogUnavailableException>())
+            .Which.Message.Should()
+            .Contain("did not return the marketplace catalog");
+
+        var full = await client.FetchCatalogToCompletionAsync();
+        full.Marketplaces.Should().NotBeEmpty();
     }
 
     [Fact]
@@ -199,6 +229,18 @@ public class MarketplaceCatalogClientTests
             NullLogger<MarketplaceCatalogClient>.Instance
         );
         return (client, handler);
+    }
+
+    private sealed class SlowHandler(TimeSpan delay, Func<HttpResponseMessage> respond) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken
+        )
+        {
+            await Task.Delay(delay, cancellationToken);
+            return respond();
+        }
     }
 
     private sealed class StubHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler

@@ -61,7 +61,7 @@ frictionlessly out of the box.
 
 Workspace Agent mode is configured through the **`SandboxGateway`** section of
 `appsettings.json` / `appsettings.Development.json`. The fields map to
-`Services/SandboxGatewayOptions.cs`:
+`src/LmAgentInfra/Sandbox/SandboxGatewayOptions.cs`:
 
 | Field | Default | Purpose |
 | --- | --- | --- |
@@ -76,6 +76,9 @@ Workspace Agent mode is configured through the **`SandboxGateway`** section of
 | `AgentCliPath` | — | Absolute path to the built `agent-cli.exe` (becomes `LOCAL_AGENT_CLI_PATH` when the gateway is spawned). |
 | `SkillsDir` | — | Directory whose `<skill>/SKILL.md` files become the gateway's `Skill` tool (becomes `SKILLS_DIRS`). The repo ships `sandbox-skills/repo-explorer` and `sandbox-skills/workspace-summary`. |
 | `PluginsDirs` | — | One or more comma-separated `alias=path` entries pointing at Claude-plugin **marketplace** directories (becomes `PLUGINS_DIRS`). The gateway loads each plugin's skills + `.mcp.json` MCP servers. See [Plugins](#plugins-claude-plugin-marketplaces). |
+| `MarketplaceStorePath` | `marketplace-store` | Where an auto-spawned gateway keeps the git marketplaces this app registers (becomes `MARKETPLACE_STORE_PATH`, made absolute against the app's binaries folder). Empty turns the feature off. See [Git marketplaces registered by this app](#git-marketplaces-registered-by-this-app). |
+| `OfferSearchTools` | `false` | Ask each new sandbox for the gateway's `SearchSkills` tool and explicitly not `SearchAgents`, on gateway 0.1.21 or later. This sample's `appsettings.json` sets it to `true`. `false` only stops the request: a gateway env default or an existing session can still list the tools, and what a session lists decides which skill search it uses. |
+| `LocalSandboxPython` | — | Absolute path to the Python interpreter that runs a workspace `.py` mini app on Windows (becomes `LOCAL_SANDBOX_PYTHON`). Must sit outside every sandbox-writable directory, or the gateway refuses it. Only needed for workspace `.py` apps. |
 
 Example (`appsettings.Development.json`):
 
@@ -318,6 +321,57 @@ workspace to an explicit subset while such a marketplace is enabled writes down 
 *other* marketplace and leaves this one's out, so it will run none of them once the gateway
 recovers. Fix the marketplace first, or leave the selection on "no preference".
 
+### Git marketplaces registered by this app
+
+`PluginsDirs` is the operator's list. The app can also register **public git repositories** as its
+own marketplaces (gateway ADR 0045). The gateway clones each one and mounts it into this app's
+sandboxes at `/marketplaces/<alias>/`, next to the operator's marketplaces.
+
+The gateway keeps the clones in a **marketplace store**. The feature is off unless the store is set:
+
+| Setting | Default in this sample | Gateway variable | Purpose |
+| --- | --- | --- | --- |
+| `MarketplaceStorePath` | `marketplace-store` (beside the binaries) | `MARKETPLACE_STORE_PATH` | Where the gateway keeps clones and per-commit checkouts. A relative path resolves against the app's binaries folder. Empty turns the feature off. One gateway owns a store; do not share it between gateways. |
+
+Only an auto-spawned gateway gets this setting. If the app connects to a gateway that is already
+running, set `MARKETPLACE_STORE_PATH` on that gateway instead. The gateway also reads
+`MARKETPLACE_ALLOWED_HOSTS` (default `github.com`), `MARKETPLACE_SYNC_INTERVAL_SECS` (default
+`900`) and `MARKETPLACE_ALLOW_FILE_URLS` from its own environment.
+
+**Use it from the chat UI.** Open the header's **⋯** menu, choose **Marketplaces**, and use
+**Git marketplaces (this app)**:
+
+1. Type an alias (`team`), a repository URL (`https://github.com/owner/repo`) and, optionally, a
+   ref (a tag, branch or commit; blank means `latest`). Click **Register**. The gateway clones before
+   it answers, so a large repository takes a while.
+2. The row shows the ref and the commit new sandboxes mount. **Sync** fetches now; the gateway also
+   syncs in the background. A failed background sync shows **Last sync failed: …** on the row.
+3. The catalog below reloads and lists the repository's plugins.
+4. Create a new sandbox (new conversation in Workspace Agent mode). Ask the agent to list
+   `/marketplaces/team`. Each sandbox keeps the commit it mounted at create, across syncs; only new
+   sandboxes see a newer commit. On the **local Windows backend** the mount is read-only and
+   visible to the MCP file tools (Read, Glob, Grep), **not** to Bash: ask the agent to use Glob
+   rather than `ls`. A sandbox there also does not come back once the gateway has stopped it
+   ("sandbox re-materialization is not supported by this backend"); start a new conversation.
+5. **Remove** unregisters it.
+
+Register, sync and remove always need the operator secret (`Identity:OperatorSecret`, sent as
+`X-Operator-Secret`). With no secret configured they answer `503 operator_secret_not_configured`.
+Listing needs no secret.
+
+**Errors the panel shows** (the gateway's code and what it means):
+
+- `marketplaces_disabled` — the store is off. The panel says to set `SandboxGateway:MarketplaceStorePath`
+  (or `MARKETPLACE_STORE_PATH` on an external gateway) and restart.
+- `invalid_alias`, `invalid_url`, `host_not_allowed`, `invalid_ref`, `ref_not_found` — fix the input.
+- `alias_taken` — the alias belongs to an operator marketplace in `PluginsDirs`.
+- `unsafe_checkout` — the checkout contains a symbolic link; the gateway refuses those.
+- `no_default_branch` — the remote advertises no default branch, so `latest` has nothing to follow. Pin a ref.
+- `git_failed` — the clone or fetch failed or timed out (network, private repo).
+
+> **Turning the store off later.** A sandbox created while the store was on cannot be resumed after
+> it is turned off. Create a new sandbox instead.
+
 ### Discovered sub-agent model and reasoning options
 
 Markdown sub-agents may optionally add either or both of these frontmatter fields:
@@ -394,6 +448,92 @@ the shared parser and logs its diagnostics, but does not install the characteris
 `modelintelligence` never selects a daemon model and `effort` never adds reasoning request metadata.
 Existing explicit `model:` handling remains unchanged.
 
+## HTTP MCP libraries
+
+Gateway v0.1.18 and its matching Docker agent image let scripts call a plugin's HTTP MCP server with
+`sbx-mcp`, `sbx_mcp` or `@sbx/mcp`. The proxy injects credentials; the script reads only a secret-free
+manifest. Native backends need the helpers installed separately.
+
+Create the egress key in the existing **Egress Auth** dialog first. Its provider ID is `predefined-<id>`.
+Bindings also accept existing registered OAuth provider IDs such as `github`, `ado` and `m365`.
+The separate `cfg-*` configured-header provider namespace is not a binding source.
+Then configure an explicit app/server/endpoint binding. This example refers to an existing key; it contains
+no token values:
+
+```jsonc
+"Auth": {
+  "Webhook": { "UseSandboxWebhook": true, "RegisterEventWebhook": true,
+    "PublicBaseUrl": "https://app.example" }
+},
+"SandboxGateway": {
+  "Mcp": {
+    "Egress": "auto",
+    "Servers": {
+      "stub": { "Auth": "injected", "Headers": ["Authorization"],
+        "Url": "https://mcp.example/mcp", "CacheTtlSeconds": 60 }
+    },
+    "CredentialBindings": [
+      { "AppId": "my-app", "Server": "stub", "Url": "https://mcp.example/mcp",
+        "ProviderId": "predefined-my-key", "Headers": ["Authorization"], "CacheTtlSeconds": 60 }
+    ]
+  }
+}
+```
+
+The selected marketplace plugin must declare `stub` in `.mcp.json`. Leave secret placeholders unresolved;
+never put their tokens in sandbox environment variables or marketplace files. The existing key's host and
+port must also permit `mcp.example:443`. Set optional `Plugin` and `Marketplace` on a binding to pin its
+declaration identity. MCP callback binding selection matches the creating `AppId` and server name exactly;
+it does not fall back to another app's key.
+
+Bindings permit HTTPS endpoints without userinfo, query or fragment. Use a canonical URL path: spell
+unreserved characters literally and remove dot segments. The gateway sends the raw request path;
+the callback compares it exactly, without percent-decoding or stripping a query. The callback permits
+only that endpoint path with streamable HTTP methods (`POST`, `GET`, `DELETE`). Header names are explicitly allowed.
+An explicit server `Headers` list narrows the binding's list. Every selected header must be supplied by
+the credential provider; if the list is omitted, every binding header is required. This prevents silently
+using a partial credential. An injected server's explicit header list must not be empty.
+`CacheTtlSeconds` is 1–300; actual expiry is also capped by policy and token expiry minus 30 seconds.
+Credential edits therefore take effect after the gateway's current cache expires. A rejected request evicts
+that gateway cache; the next request reads the current key. Shared OAuth accounts are never signed out.
+
+MCP setup and binding metadata are frozen when a session is created. Restart loses in-memory ownership;
+callbacks for those old sessions deny even if their authentication secret remains on disk. Create a new
+session through the normal app path to restore access. The exception is a dedicated (conversation-owned) sandbox
+the restarted host reuses: reusing it binds the conversation's current MCP setup to its existing session id on
+this host, so its callbacks work again. What the gateway was given at create stays as it was. Missing/expired
+credentials return `pending` without waiting for browser sign-in. Unknown sessions, bindings or destinations deny.
+
+The upstream [MCP callback example](https://github.com/achieveai/SandboxedOstoolsMcpServer/blob/1f5b4ada20ba6c9467c16c679a5b0935c7475b10/Docs/examples/webhooks/auth_request_mcp.json)
+defines the unified envelope and server identity. The [webhook contract](https://github.com/achieveai/SandboxedOstoolsMcpServer/blob/1f5b4ada20ba6c9467c16c679a5b0935c7475b10/Docs/webhooks.md#L207-L257)
+accepts `pending`: the proxy returns HTTP 511 with `Retry-After` and `auth_pending`. This app requests
+a five-second retry delay; the caller decides when to retry. It does not replay a whole command.
+Credential acquisition is bounded to ten seconds, below the derived MCP provider's fifteen-second deadline.
+
+Use gateway v0.1.18 or later and matching images. Adopting a healthy gateway does not check its MCP
+capabilities. The inspected v0.1.17 create deserializer ignores the unknown `mcp` field, so a successful
+create response alone does not prove this policy was applied on an older deployment.
+
+For opted-in sessions, generated credential routes lose only exact hosts protected by any app's MCP binding
+or an enabled credential-bearing configured server's URL pin. Such a configured server needs a URL pin
+or a matching binding for the creating app. When the pin is omitted, that binding's endpoint becomes
+the server URL pin sent to the gateway. An explicit pin may exist without a credential binding, but
+its callback still denies until the creating app has a binding.
+Generated rules retain their other hosts. An overlapping wildcard cannot safely exclude one endpoint. An overlapping
+credential-free route would bypass MCP authentication. Both conflicts reject creation with the generated rule
+ID. Replace/disable managed OAuth rules through existing `Network:Rules` configuration. For a predefined
+key's wildcard host, narrow or remove that key in the existing Egress Auth dialog; `predefined-*` rule IDs
+remain reserved.
+
+`Egress: "manual"` leaves network rules to the operator. Explicit network rules, including denies, retain
+their precedence. A manual rule can use `"AuthProvider": "mcp:stub"` for an enabled configured MCP server;
+its rule ID can differ from the server name. A plugin-only server absent from `Servers` and all bindings
+has no known endpoint before creation; existing egress grants, including generated legacy credential rules,
+can still authorize that destination.
+List credential-bearing servers and endpoints explicitly when MCP binding decisions must govern them.
+This feature does not isolate unrelated legacy egress routes. With no `Mcp` configuration,
+the existing request and callback subscriptions remain unchanged.
+
 ## Running
 
 The backend auto-launches the Vite client (via `Vite.AspNetCore`) **and** auto-spawns the gateway
@@ -446,8 +586,80 @@ path** into the system prompt at runtime (the gateway reports it when the sessio
 
 ### Session lifetime
 
-The sandbox session is **app-wide** — shared across all tabs and conversations — and is
-**deleted when the app shuts down**.
+The sandbox session is **app-wide** — shared across all tabs and conversations. It is **not deleted when the
+app shuts down**: it retires on the gateway, which stops an idle container by itself. A gateway DELETE also wipes
+the workspace's command output for every other sandbox on it (SBX#372). A conversation with a dedicated sandbox
+(below) is the exception to the sharing.
+
+### Dedicated sandboxes (per conversation)
+
+A conversation provisioned with `dedicatedSandbox: true` and a `workingDirectoryRelPath` gets a sandbox of its
+own. It is created with that directory as the gateway working directory, so the agent can write only there; the
+rest of the workspace is read-only to it (gateway ADR 0044). Sandboxes are never shared; the workspace is.
+
+- **Capability.** `GET /api/conversations/capabilities` reports `dedicatedSandbox: true` on a host with a sandbox
+  registry. It does not check the gateway version: an older gateway that ignores `working_dir` makes the create
+  fail, it does not fall back to a writable sandbox.
+- **Lifetime.** The sandbox is paired with its conversation, which records it in its metadata
+  (`sample.ownedSandboxes`): the current one and every one the release route retired. Deleting the conversation
+  deletes them all. So do, for the ones this host tracks, a workspace backup restore, an operator purge, a
+  plugin-selection swap (it deletes the superseded sandboxes, dedicated ones included; one whose DELETE is refused
+  stays recorded, retired, for the conversation's delete) and the rollback of a failed create. Nothing else does: the release route, an idle unload and an app shutdown leave it to retire on the
+  gateway. The next turn reuses it, on a restarted host too, while the gateway still has it (a dormant one
+  included) and its webhook secret is still on disk. Otherwise a fresh one is created with the stored directory,
+  and the old record depends on why. A missing secret keeps the record, marked retired, so the conversation's
+  delete still reaches that sandbox. A gateway that answers `404` for it confirms it is gone, so its record and
+  secret are removed. A backup restore the
+  gateway refuses while such an untracked sandbox may still hold the workspace answers `409`
+  `restore_blocked_by_conversation_sandboxes`, with `blockers` naming each sandbox a conversation records and that
+  conversation. These are recorded, not checked on the gateway: one may already be gone. If one still holds the
+  workspace, delete its conversation, or wait for the gateway release that lets a restore pass it (SBX#372), then
+  retry. A DELETE refused while the restore stops this host's own sandboxes is reported as that failure, not as
+  blockers.
+- **Delete.** `DELETE /api/conversations/{threadId}` deletes the conversation's sandboxes with it, the current one
+  and the retired ones, in the background. Each is deleted under the credential of the app that created it: the
+  caller's (its sandbox app headers) or this host's own; one neither has is logged and left on the gateway. A
+  refused DELETE is logged and the sandbox stays tracked, so a workspace release (restore or purge) retries it.
+  The deleted conversation's own release route cannot: it answers unknown thread. `409`
+  `conversation_delete_while_running` when an agent of the conversation is pooled again, such as one a send
+  rebuilt while the delete disposed the old one: nothing
+  is deleted, the conversation or its sandbox. Retry the delete. `503` `conversation_sandboxes_unreadable` when the
+  conversation's records could not be read (they are read after any release of it still running, for up to 30
+  seconds): the conversation and its records are kept, so a retry deletes every sandbox they name.
+- **Release and move.** `POST /api/conversations/{threadId}/sandbox/release` with an optional
+  `workingDirectoryRelPath` retires the sandbox and, once that is recorded, stores the new directory. Retiring sends
+  the gateway no DELETE: the sandbox sleeps there, recorded on the conversation, until the conversation is deleted.
+  The next turn gets a fresh sandbox. A shared-sandbox conversation released with a directory becomes dedicated.
+  Answers:
+  - `200` with the directory the next sandbox works in.
+  - `400` `dedicated_sandbox_required`, `working_directory_invalid` or `dedicated_sandbox_mode_unsupported` (the
+    last two only for a release with a directory, a move); `404` `unknown_thread`. A move's mode is checked again
+    when the move is stored, so `dedicated_sandbox_mode_unsupported` can also come after the sandbox was retired,
+    when a mode switch landed during the release: no move is stored, and the thread keeps its old directory.
+  - `409` `sandbox_release_while_running`: a run or queued input, a new turn, or work only this host keeps (a
+    parked or unanswered call, an armed wait, a sub-agent, a background task). Nothing changes.
+  - `503` `sandbox_release_failed`: the sandbox was retired but the new directory was not stored. Retry the
+    release.
+- **Fork.** A fork carries the flag, the directory and read-only egress, and gets its own sandbox jailed to the
+  same directory.
+- **What is not jailed.** Only the agent's tools are. Host-side calls (operations, the files API) see the whole
+  workspace by the gateway's design.
+- **Mini Apps.** The host runs Mini Apps through operations, so outside the jail. A dedicated conversation
+  therefore never gets a mode with Mini App debugging or browser debugging (which opens a Mini App by id).
+  Provision, mode switch and a release with a directory (a move) answer `400` `dedicated_sandbox_mode_unsupported`;
+  a release without one only retires the sandbox on this host (no gateway request, nothing is stopped) and answers
+  `200`. Building the agent refuses such a mode too (a
+  fork, or a mode edited later), so a send then answers `409` `dedicated_sandbox_mode_unsupported`. The
+  conversation's directory may not be the workspace root, `mini-web-apps` or inside it (`400`
+  `working_directory_invalid`), so its agent can never write an app the host would run.
+- **The owner's own Mini App launch stays open.** `POST /api/conversations/{threadId}/apps/{appId}/launch` works on
+  a dedicated conversation as on any other: it is the user, not the agent, who opens the app, and the app comes from
+  `mini-web-apps`, which the conversation's agent cannot write. Only the agent's tools are refused. On every
+  conversation the launch finds its sandbox through the loaded agent, so after an idle unload it answers `409` until
+  the next turn loads the agent again.
+- **Rollback.** Not supported. A host from before dedicated sandboxes ignores `sample.dedicatedSandbox` and runs
+  such a conversation in the shared sandbox, writable everywhere. Do not roll a host with dedicated
+  conversations back to such a build.
 
 ## Try it (manual test prompts)
 

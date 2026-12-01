@@ -11,6 +11,7 @@ import type {
   NotificationDisplayData,
   DisplayItem,
   MessageStatus,
+  PersistedIdentity,
 } from '@/types';
 import type { CompactionState } from '@/types/context';
 import {
@@ -39,6 +40,31 @@ export interface DisplayableMessage {
   parentRunId?: string | null;
   messageOrderIdx?: number | null;
   timestamp: number;
+  /** Stored message id, when known (see {@link PersistedIdentity}). */
+  persistedId?: string | null;
+  /** Stored append order, when known (see {@link PersistedIdentity}). */
+  seq?: number | null;
+}
+
+/**
+ * The identity fields a display item carries. Keys are omitted, not nulled, when unknown, so a live
+ * item's shape is unchanged from before these fields existed.
+ */
+function identity(persistedId: string | null | undefined, seq: number | null | undefined): PersistedIdentity {
+  const result: PersistedIdentity = {};
+  if (persistedId != null) result.persistedId = persistedId;
+  if (seq != null) result.seq = seq;
+  return result;
+}
+
+function identityOf(msg: DisplayableMessage): PersistedIdentity {
+  return identity(msg.persistedId, msg.seq);
+}
+
+/** The larger of two optional seqs; a pill spans several messages and is placed by its last one. */
+function maxSeq(a: number | null, b: number | null | undefined): number | null {
+  if (b == null) return a;
+  return a == null ? b : Math.max(a, b);
 }
 
 /**
@@ -55,6 +81,17 @@ export function notifyToDisplayData(msg: NotifyMessage): NotificationDisplayData
     detail: msg.detail,
     text: msg.text,
   };
+}
+
+/**
+ * The heading of a `context-discovery` notification. The host labels a capability notice with the
+ * item's catalog key (`skill:…`, `agent:…`): that item only became available, nothing was loaded.
+ * Any other label is a context file the agent did load.
+ */
+export function contextDiscoveryHeading(label: string | null | undefined): string {
+  if (label?.startsWith('skill:')) return 'New skill available';
+  if (label?.startsWith('agent:')) return 'New sub-agent available';
+  return 'Context loaded';
 }
 
 /**
@@ -101,6 +138,16 @@ function quoteLines(heading: string, quotes: CheckpointQuote[] | undefined): str
 }
 
 /**
+ * A section whose list the envelope budget may have cut (#812, schema 3). The count line comes first,
+ * as in the envelope the agent reads, and the heading stays when every item was counted instead of
+ * listed: an empty list with a non-zero count still means there is work, not that there is none.
+ */
+function countedLines(heading: string, items: string[], omitted: number | undefined, countLine: string): string[] {
+  const count = omitted && omitted > 0 ? [`- [${omitted} omitted] ${countLine}`] : [];
+  return items.length > 0 || count.length > 0 ? [`## ${heading}`, ...count, ...items] : [];
+}
+
+/**
  * Normalize a {@link CompactionCheckpointMessage} into the divider the notification pill renders: the
  * header says how much was folded away, the body is the manifest a human can check against the rows
  * above it (current instruction, decisions, open work, agents, narrative).
@@ -120,10 +167,18 @@ export function checkpointToDisplayData(msg: CompactionCheckpointMessage): Notif
     ...quoteLines('Standing instructions', m.instructions),
     ...(m.goals && m.goals.length > 0 ? ['## Goals', ...m.goals.map((g) => `- ${g}`)] : []),
     ...quoteLines('Decisions', m.decisions),
-    ...(m.tasks && m.tasks.length > 0 ? ['## Open work', ...m.tasks.map((t) => `- [${t.status}] ${t.title}`)] : []),
-    ...(m.agents && m.agents.length > 0
-      ? ['## Agents', ...m.agents.map((a) => `- ${a.agent_id}: ${a.status}${a.outcome ? `; ${a.outcome}` : ''}`)]
-      : []),
+    ...countedLines(
+      'Open work',
+      (m.tasks ?? []).map((t) => `- [${t.status}] ${t.title}`),
+      m.omitted?.tasks,
+      'more tasks are not listed here',
+    ),
+    ...countedLines(
+      'Agents',
+      (m.agents ?? []).map((a) => `- ${a.agent_id}: ${a.status}${a.outcome ? `; ${a.outcome}` : ''}`),
+      m.omitted?.agents,
+      'older agents are in the roster but not listed here',
+    ),
     '## What happened',
     msg.narrative,
     `(checkpoint ${msg.checkpoint_id}, ${msg.trigger}, covers seq 1-${msg.boundary?.seq ?? '?'})`,
@@ -145,6 +200,8 @@ export function buildDisplayItems(sortedMessages: DisplayableMessage[]): Display
   let pillRunId: string | null = null;
   let pillParentRunId: string | null = null;
   let pillMessageOrderIdx: number | null = null;
+  let pillSeq: number | null = null;
+  let pillPersistedId: string | null = null;
 
   function flushPill() {
     if (pillBuffer.length > 0) {
@@ -155,12 +212,20 @@ export function buildDisplayItems(sortedMessages: DisplayableMessage[]): Display
         runId: pillRunId,
         parentRunId: pillParentRunId,
         messageOrderIdx: pillMessageOrderIdx,
+        ...identity(pillPersistedId, pillSeq),
       });
       pillBuffer = [];
       pillRunId = null;
       pillParentRunId = null;
       pillMessageOrderIdx = null;
+      pillSeq = null;
+      pillPersistedId = null;
     }
+  }
+
+  function trackPillIdentity(msg: DisplayableMessage) {
+    pillSeq = maxSeq(pillSeq, msg.seq);
+    pillPersistedId = msg.persistedId ?? pillPersistedId;
   }
 
   for (const msg of sortedMessages) {
@@ -177,6 +242,7 @@ export function buildDisplayItems(sortedMessages: DisplayableMessage[]): Display
         id: msg.id,
         notification: notifyToDisplayData(content),
         runId: msg.runId,
+        ...identityOf(msg),
       });
     } else if (isTextMessage(content) && content.context_discovery != null) {
       flushPill();
@@ -190,6 +256,7 @@ export function buildDisplayItems(sortedMessages: DisplayableMessage[]): Display
           text: content.text,
         },
         runId: msg.runId,
+        ...identityOf(msg),
       });
     } else if (isCompactionCheckpointMessage(content)) {
       // A compaction checkpoint (#721) is a divider, never a user bubble: the row serializes as Role.User
@@ -200,6 +267,7 @@ export function buildDisplayItems(sortedMessages: DisplayableMessage[]): Display
         id: msg.id,
         notification: checkpointToDisplayData(content),
         runId: msg.runId,
+        ...identityOf(msg),
       });
     } else if (isAgentMessage(content)) {
       // One agent speaking to another (#244). Placed with the notification branch, and likewise
@@ -211,6 +279,7 @@ export function buildDisplayItems(sortedMessages: DisplayableMessage[]): Display
         id: msg.id,
         notification: agentToDisplayData(content),
         runId: msg.runId,
+        ...identityOf(msg),
       });
     } else if (msg.role === 'user') {
       flushPill();
@@ -220,6 +289,7 @@ export function buildDisplayItems(sortedMessages: DisplayableMessage[]): Display
         content: msg.content as TextMessage,
         status: msg.status,
         timestamp: msg.timestamp,
+        ...identityOf(msg),
       });
     } else if (isReasoningMessage(msg.content)) {
       const reasoning = msg.content as ReasoningMessage;
@@ -257,6 +327,7 @@ export function buildDisplayItems(sortedMessages: DisplayableMessage[]): Display
       pillRunId = msg.runId ?? null;
       pillParentRunId = msg.parentRunId ?? null;
       pillMessageOrderIdx = msg.messageOrderIdx ?? null;
+      trackPillIdentity(msg);
     } else if (isToolsCallMessage(msg.content)) {
       // Split multi-tool-call messages into individual pills (one per tool call)
       const toolsCall = msg.content as ToolsCallMessage;
@@ -276,6 +347,7 @@ export function buildDisplayItems(sortedMessages: DisplayableMessage[]): Display
       pillRunId = msg.runId ?? null;
       pillParentRunId = msg.parentRunId ?? null;
       pillMessageOrderIdx = msg.messageOrderIdx ?? null;
+      trackPillIdentity(msg);
     } else if (isToolCallMessage(msg.content)) {
       // Wrap individual tool call as its own pill (no merging)
       const toolCall: ToolCallMessage = msg.content as ToolCallMessage;
@@ -297,6 +369,7 @@ export function buildDisplayItems(sortedMessages: DisplayableMessage[]): Display
       pillRunId = msg.runId ?? null;
       pillParentRunId = msg.parentRunId ?? null;
       pillMessageOrderIdx = msg.messageOrderIdx ?? null;
+      trackPillIdentity(msg);
     } else if (isTextMessage(msg.content)) {
       // Text message - flush pill and add text
       flushPill();
@@ -307,6 +380,7 @@ export function buildDisplayItems(sortedMessages: DisplayableMessage[]): Display
         runId: msg.runId,
         parentRunId: msg.parentRunId,
         messageOrderIdx: msg.messageOrderIdx,
+        ...identityOf(msg),
       });
     }
   }

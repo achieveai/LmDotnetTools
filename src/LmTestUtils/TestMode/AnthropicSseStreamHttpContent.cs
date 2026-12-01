@@ -314,10 +314,9 @@ public sealed class AnthropicSseStreamHttpContent : HttpContent
             result.ToolUseId ?? (toolUseIds.TryGetValue(result.Name, out var id) ? id : $"srvtoolu_{Guid.NewGuid():N}");
 
         var content =
-            result.ErrorCode != null ? new { type = $"{resultType}_error", error_code = result.ErrorCode }
+            result.ErrorCode != null ? (new { type = $"{resultType}_error", error_code = result.ErrorCode })
             : result.Result.HasValue ? JsonSerializer.Deserialize<object>(result.Result.Value.GetRawText()) ?? new { }
             : new { };
-
         var startEvent = new
         {
             type = "content_block_start",

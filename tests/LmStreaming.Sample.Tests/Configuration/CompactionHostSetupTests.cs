@@ -1,3 +1,4 @@
+using AchieveAi.LmDotnetTools.LmCore.Core;
 using AchieveAi.LmDotnetTools.LmCore.Models;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Compaction;
 using LmStreaming.Sample.Configuration;
@@ -44,6 +45,26 @@ public class CompactionHostSetupTests
             .Create(options, capacityResolver: null, providerId: "test")!
             .TextTokens.Should()
             .NotBeNull("the checked-in profile uses the real o200k tokenizer");
+    }
+
+    [Theory]
+    [InlineData(null, 60)]
+    [InlineData("00:05:00", 5)]
+    public void BoundOptions_LeaveTheCacheLifetimeToTheModeUnlessTheKeyIsSet(string? configured, int expectedMinutes)
+    {
+        var values = new Dictionary<string, string?> { ["Compaction:Mode"] = "Compact" };
+        if (configured is not null)
+        {
+            values["Compaction:CacheTtl"] = configured;
+        }
+
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(values).Build();
+
+        CompactionHostSetup
+            .BindOptions(configuration)
+            .EffectiveCacheTtl(PromptCachingMode.AutoOneHour)
+            .Should()
+            .Be(TimeSpan.FromMinutes(expectedMinutes));
     }
 
     [Fact]
@@ -114,6 +135,71 @@ public class CompactionHostSetupTests
         counted.Should().BeInRange(20, 40, "o200k counts words and numbers, not quarters of characters");
         setup.TextTokens!(null).Should().Be(0);
         setup.TextTokens!("").Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData('x', 4096, 512L)]
+    [InlineData('x', 4097, 4097L)]
+    [InlineData('三', 1365, 1365L)]
+    [InlineData('三', 1366, 4098L)]
+    public void O200kTextTokenizer_BoundsNativePiecesByUtf8Bytes(char character, int length, long expected)
+    {
+        var setup = Create(
+            new Dictionary<string, string?> { ["Compaction:Mode"] = "Compact", ["Compaction:TextTokenizer"] = "o200k" }
+        );
+
+        setup!.TextTokens!(new string(character, length)).Should().Be(expected);
+        setup.Options.Mode.Should().Be(CompactionMode.Compact);
+    }
+
+    [Fact]
+    public void O200kTextTokenizer_PreservesExactCountsForLongOrdinaryCode()
+    {
+        var setup = Create(
+            new Dictionary<string, string?> { ["Compaction:Mode"] = "Compact", ["Compaction:TextTokenizer"] = "o200k" }
+        );
+        var text = string.Concat(Enumerable.Repeat("const value = 42;\n", 10_000));
+
+        // This 180KB input has short encoding pieces. A whole-input byte fallback
+        // would charge 180,000 instead of the pinned encoding's 60,000 tokens.
+        setup!.TextTokens!(text).Should().Be(60_000);
+    }
+
+    [Fact]
+    public void O200kTextTokenizer_IsSharedByEveryLoopsSetup()
+    {
+        var settings = new Dictionary<string, string?>
+        {
+            ["Compaction:Mode"] = "Compact",
+            ["Compaction:TextTokenizer"] = "o200k",
+        };
+
+        // Create runs once per root loop; a counter per call kept a ~45 MB encoder alive per loop.
+        Create(settings)!.TextTokens.Should().BeSameAs(Create(settings)!.TextTokens);
+    }
+
+    [Fact]
+    public void CountOncePerString_CountsAStringOnce_AndAnEqualCopyAgain()
+    {
+        var calls = 0;
+        var count = CompactionHostSetup.CountOncePerString(text =>
+        {
+            calls++;
+            return text.Length;
+        });
+        var history = new string('x', 1_000);
+
+        // Compaction sizes the same request several times a turn; only the first sizing should tokenize.
+        count(history).Should().Be(1_000);
+        count(history).Should().Be(1_000);
+        calls.Should().Be(1);
+
+        // Keyed by reference, never by content: an equal copy is measured on its own.
+        count(new string(history.AsSpan())).Should().Be(1_000);
+        calls.Should().Be(2);
+        count(null).Should().Be(0);
+        count("").Should().Be(0);
+        calls.Should().Be(2);
     }
 
     [Fact]

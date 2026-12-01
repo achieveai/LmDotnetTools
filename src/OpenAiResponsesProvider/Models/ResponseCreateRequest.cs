@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 
@@ -176,13 +177,56 @@ public sealed record ResponseInputItem
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Arguments { get; init; }
 
+    /// <summary>For <c>type = "reasoning"</c>: always empty on replay, but the field must be present.</summary>
+    [JsonPropertyName("summary")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<JsonNode>? Summary { get; init; }
+
+    /// <summary>For <c>type = "reasoning"</c>: the opaque blob the model returned, sent back verbatim.</summary>
+    [JsonPropertyName("encrypted_content")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? EncryptedContent { get; init; }
+
+    /// <summary>
+    ///     For a replayed <c>reasoning</c> item, and for the assistant text or function call that can follow one:
+    ///     the generation (model response) that made it. Never sent; it only lets the mapper tell one response's
+    ///     reasoning from an abandoned attempt's.
+    /// </summary>
+    [JsonIgnore]
+    internal string? ReplayGenerationId { get; init; }
+
     /// <summary>
     ///     For <c>type = "function_call_output"</c>: the textual result of the local tool
     ///     execution that the model should consume on its next turn.
     /// </summary>
+    [JsonIgnore]
+    public string? Output { get; init; }
+
+    /// <summary>Multimodal function output. Text-only callers keep using <see cref="Output"/>.</summary>
+    [JsonIgnore]
+    public IReadOnlyList<ResponseInputContent>? OutputContent { get; init; }
+
+    /// <summary>The Responses wire union: a string or an array of input content.</summary>
     [JsonPropertyName("output")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public string? Output { get; init; }
+    public JsonElement? OutputValue
+    {
+        get =>
+            OutputContent is not null ? JsonSerializer.SerializeToElement(OutputContent)
+            : Output is not null ? JsonSerializer.SerializeToElement(Output)
+            : null;
+        init
+        {
+            if (value is { ValueKind: JsonValueKind.Array } content)
+            {
+                OutputContent = content.Deserialize<List<ResponseInputContent>>();
+            }
+            else if (value is { ValueKind: JsonValueKind.String } text)
+            {
+                Output = text.GetString();
+            }
+        }
+    }
 }
 
 /// <summary>
@@ -196,6 +240,10 @@ public sealed record ResponseInputContent
     [JsonPropertyName("text")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Text { get; init; }
+
+    [JsonPropertyName("image_url")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ImageUrl { get; init; }
 }
 
 /// <summary>

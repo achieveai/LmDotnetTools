@@ -15,8 +15,10 @@ using AchieveAi.LmDotnetTools.LmMultiTurn.Lifecycle;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Messages;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Persistence;
 using AchieveAi.LmDotnetTools.LmMultiTurn.SubAgents;
+using AchieveAi.LmDotnetTools.LmMultiTurn.TodoBoard;
 using FluentAssertions;
 using LmMultiTurn.Tests.Lifecycle;
+using LmMultiTurn.Tests.Persistence;
 using Microsoft.Extensions.Logging;
 using Xunit;
 
@@ -32,6 +34,134 @@ namespace LmMultiTurn.Tests.Compaction;
 /// </summary>
 public class CompactionLoopTests
 {
+    /// <summary>
+    ///     Throws from a save when <paramref name="shouldFail"/> says so, the way SQLite does when
+    ///     BEGIN IMMEDIATE times out on a locked database. Its arguments are the row, that row's save
+    ///     attempt (1-based) and the store-wide append count (1-based). <paramref name="hold"/> can hold a
+    ///     save open: the row is written once the task it returns completes. <paramref name="failAfterWrite"/>
+    ///     makes a save throw after its row was written, the way a commit can still report a failure.
+    /// </summary>
+    private sealed class FailSaveStore(
+        IConversationStore inner,
+        Func<PersistedMessage, int, int, bool> shouldFail,
+        Func<PersistedMessage, int, Task?>? hold = null,
+        Func<PersistedMessage, int, bool>? failAfterWrite = null
+    ) : IConversationStore
+    {
+        private readonly Dictionary<string, int> _attempts = new(StringComparer.Ordinal);
+        private int _appends;
+
+        public int FailedSaves { get; private set; }
+
+        public async Task AppendMessagesAsync(
+            string threadId,
+            IReadOnlyList<PersistedMessage> messages,
+            CancellationToken ct = default
+        )
+        {
+            int attempt;
+            lock (_attempts)
+            {
+                _appends++;
+                var row = messages[0];
+                attempt = _attempts.GetValueOrDefault(row.Id) + 1;
+                _attempts[row.Id] = attempt;
+                if (shouldFail(row, attempt, _appends))
+                {
+                    FailedSaves++;
+                    throw new InvalidOperationException("SQLite Error 5: 'database is locked'.");
+                }
+            }
+
+            if (hold?.Invoke(messages[0], attempt) is { } gate)
+            {
+                await gate;
+            }
+
+            await inner.AppendMessagesAsync(threadId, messages, ct);
+            if (failAfterWrite?.Invoke(messages[0], attempt) == true)
+            {
+                throw new InvalidOperationException("SQLite Error 5: 'database is locked'.");
+            }
+        }
+
+        public Task<IReadOnlyList<PersistedMessage>> LoadMessagesAsync(
+            string threadId,
+            CancellationToken ct = default
+        ) => inner.LoadMessagesAsync(threadId, ct);
+
+        public Task<long> GetMessageWatermarkAsync(string threadId, CancellationToken ct = default) =>
+            inner.GetMessageWatermarkAsync(threadId, ct);
+
+        public Task<IReadOnlyList<PersistedMessage>> LoadMessageRangeAsync(
+            string threadId,
+            long fromSeq,
+            long toSeq,
+            int limit,
+            CancellationToken ct = default
+        ) => inner.LoadMessageRangeAsync(threadId, fromSeq, toSeq, limit, ct);
+
+        public Task UpdateMetadataAsync(
+            string threadId,
+            Func<ThreadMetadata?, ThreadMetadata> update,
+            CancellationToken ct = default
+        ) => inner.UpdateMetadataAsync(threadId, update, ct);
+
+        public Task SaveMetadataAsync(string threadId, ThreadMetadata metadata, CancellationToken ct = default) =>
+            inner.SaveMetadataAsync(threadId, metadata, ct);
+
+        public Task<ThreadMetadata?> LoadMetadataAsync(string threadId, CancellationToken ct = default) =>
+            inner.LoadMetadataAsync(threadId, ct);
+
+        public Task ReplaceMessageAsync(
+            string threadId,
+            PersistedMessage replacement,
+            CancellationToken ct = default
+        ) => inner.ReplaceMessageAsync(threadId, replacement, ct);
+
+        public Task DeleteThreadAsync(string threadId, CancellationToken ct = default) =>
+            inner.DeleteThreadAsync(threadId, ct);
+
+        public Task<IReadOnlyList<ThreadMetadata>> ListThreadsAsync(
+            int limit = 50,
+            int offset = 0,
+            ConversationListOptions? options = null,
+            CancellationToken ct = default
+        ) => inner.ListThreadsAsync(limit, offset, options, ct);
+    }
+
+    /// <summary>For each rule, runs its action the first time the loop logs a message containing its text.</summary>
+    private sealed class ActOnLogLogger(params (string Text, Action Act)[] rules) : ILogger<MultiTurnAgentLoop>
+    {
+        private readonly int[] _done = new int[rules.Length];
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter
+        )
+        {
+            var message = formatter(state, exception);
+            for (var i = 0; i < rules.Length; i++)
+            {
+                if (
+                    message.Contains(rules[i].Text, StringComparison.Ordinal)
+                    && Interlocked.Exchange(ref _done[i], 1) == 0
+                )
+                {
+                    rules[i].Act();
+                }
+            }
+        }
+    }
+
     private const string Thread = "thread-compaction";
     private const string Model = "test-model";
     private const long Window = 2_400;
@@ -46,6 +176,9 @@ public class CompactionLoopTests
         /// <summary>The tool names offered on each call, in call order.</summary>
         public List<IReadOnlyList<string>> FunctionNames { get; } = [];
 
+        /// <summary>The tools offered on each call as the provider would send them (name and description), in call order.</summary>
+        public List<string> ToolsWire { get; } = [];
+
         public Task<IAsyncEnumerable<IMessage>> GenerateReplyStreamingAsync(
             IEnumerable<IMessage> messages,
             GenerateReplyOptions? options = null,
@@ -55,6 +188,7 @@ public class CompactionLoopTests
             var request = messages.ToList();
             Requests.Add(request);
             FunctionNames.Add([.. (options?.Functions ?? []).Select(f => f.Name)]);
+            ToolsWire.Add(string.Join('\n', (options?.Functions ?? []).Select(f => $"{f.Name}|{f.Description}")));
             var reply = script(Requests.Count).Select(m => m.WithIds(options)).ToList();
             return Task.FromResult(Stream(reply));
         }
@@ -174,13 +308,23 @@ public class CompactionLoopTests
             ILogger<MultiTurnAgentLoop>? logger = null,
             string? extraTool = null,
             bool realSummarizer = false,
-            Func<string?, long>? textTokens = null
+            PromptCachingMode promptCaching = PromptCachingMode.Off,
+            Func<string?, long>? textTokens = null,
+            Func<CheckpointActivation, CancellationToken, ValueTask<bool>>? onCheckpointActivated = null,
+            IFunctionProvider? extraProvider = null,
+            Func<IStreamingAgent, IStreamingAgent>? wrapAgent = null,
+            IPricingResolver? pricing = null,
+            bool deferTools = false
         )
         {
             Agent = new ScriptedAgent(script);
             Store = store ?? new InMemoryConversationStore();
             Task<ToolHandlerResult> Handle(string args, ToolCallContext _, CancellationToken __) =>
-                Task.FromResult<ToolHandlerResult>(ToolHandlerResult.FromText(echo?.Invoke(args) ?? Padding));
+                Task.FromResult<ToolHandlerResult>(
+                    deferTools
+                        ? new ToolHandlerResult.Deferred()
+                        : ToolHandlerResult.FromText(echo?.Invoke(args) ?? Padding)
+                );
 
             var registry = new FunctionRegistry().AddFunction(
                 new FunctionContract
@@ -204,6 +348,12 @@ public class CompactionLoopTests
                     Handle
                 );
             }
+
+            if (extraProvider is not null)
+            {
+                registry = registry.AddProvider(extraProvider);
+            }
+
             Setup = new CompactionSetup
             {
                 Options = options,
@@ -217,16 +367,23 @@ public class CompactionLoopTests
                 // Unset by default: the tests exercise the built-in verdict a host such as the sample gets.
                 IsContextOverflow = overflowVerdict,
                 TextTokens = textTokens,
+                OnCheckpointActivated = onCheckpointActivated,
             };
             KillSwitch = killSwitch;
             Loop = new MultiTurnAgentLoop(
-                Agent,
+                wrapAgent?.Invoke(Agent) ?? Agent,
                 registry,
                 Thread,
                 includeAskUserQuestionTool: false,
                 includeNotifyClientTool: false,
-                defaultOptions: new GenerateReplyOptions { ModelId = Model, MaxToken = 100 },
+                defaultOptions: new GenerateReplyOptions
+                {
+                    ModelId = Model,
+                    MaxToken = 100,
+                    PromptCaching = promptCaching,
+                },
                 store: Store,
+                pricingResolver: pricing,
                 lifecycleServices: new MultiTurnLifecycleServices { Publisher = Publisher },
                 subAgentOptions: subAgentOptions,
                 collaboration: collaboration,
@@ -1687,6 +1844,202 @@ public class CompactionLoopTests
         (await h.StateAsync())!.ConsecutiveFailures.Should().Be(0);
     }
 
+    /// <summary>A store whose conversation has a board of 400 open tasks: more than a 16k window's envelope can list.</summary>
+    private static async Task<InMemoryConversationStore> StoreWithALargeBoardAsync(int tasks = 400)
+    {
+        var store = new InMemoryConversationStore();
+        await store.SaveMetadataAsync(Thread, new ThreadMetadata { ThreadId = Thread, LastUpdated = 1 }); // a board needs its conversation
+        await ConversationTodoProjection.SaveAsync(
+            store,
+            new TodoBoardSnapshot
+            {
+                ThreadId = Thread,
+                Tasks =
+                [
+                    .. Enumerable
+                        .Range(1, tasks)
+                        .Select(n => new TodoTaskNode
+                        {
+                            Id = $"t{n}",
+                            Title = $"open task {n} " + new string('x', 40),
+                            Status = TodoTaskStatus.NotStarted,
+                        }),
+                ],
+            }
+        );
+        return store;
+    }
+
+    [Fact]
+    public async Task AnEnvelopeBetweenTargetAndHardCap_IsKeptWhole_BecauseTheRuntimeEnforcesTheHardCapNotTheTarget()
+    {
+        // An upper bound cannot tell the two caps apart: an envelope fitted to the smaller target passes it too. A 16k
+        // window has a target of 2,385 and a hard cap of 3,180, and 150 open tasks land between them.
+        const long window = 16_000;
+        const long usable = window - 100;
+        var options = Options(CompactionMode.Compact);
+        var store = await StoreWithALargeBoardAsync(tasks: 150);
+        await using var h = new Harness(EchoThenDone(60), options, _ => window, store: store);
+
+        var completed = await h.RunAsync("start");
+
+        completed.IsError.Should().BeFalse(Describe(h, completed));
+        var target = options.EffectiveCheckpointTokenCap(usable);
+        var hardCap = options.EffectiveCheckpointTokenHardCap(usable);
+        var sizes = (await h.StoredRowsAsync())
+            .OfType<CompactionCheckpointMessage>()
+            .Select(c =>
+                (
+                    Checkpoint: c,
+                    Tokens: CompactionTokenEstimate.EstimateText(c.RenderEnvelope(CheckpointRenderOptions.Default))
+                )
+            )
+            .ToList();
+        sizes.Should().NotBeEmpty(Describe(h, completed));
+        sizes
+            .Should()
+            .Contain(
+                s => s.Tokens > target && s.Tokens <= hardCap && s.Checkpoint.Manifest.Omitted == null,
+                "sizes were {0}",
+                string.Join(", ", sizes.Select(s => s.Tokens))
+            );
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(1L)]
+    public async Task AFixedPrefixNearTheWindow_WithAnEnvelopeBetweenTargetAndHardCap_Fits(long? hardCapCeiling)
+    {
+        // A 32k usable window has a target of 4,800 and a hard cap of 6,400. The pasted instruction is about 26.3k tokens
+        // and cannot be cut or trimmed, and the board lands the envelope between the two caps. An envelope that used all
+        // of the hard cap passed V9 and the view was then refused: the limit is also the room left in the window. Null is
+        // the default; 1 makes V9 enforce the target.
+        const long window = 32_100;
+        var options = Options(CompactionMode.Compact) with { CheckpointTokenHardCap = hardCapCeiling };
+        var store = await StoreWithALargeBoardAsync(tasks: 340);
+        await using var h = new Harness(
+            EchoThenDone(8),
+            options,
+            _ => window,
+            store: store,
+            echo: _ => new string('e', 4_000)
+        );
+        (await h.RunAsync("start")).IsError.Should().BeFalse();
+
+        var completed = await h.RunAsync(new string('p', 105_200));
+
+        var sizes = (await h.StoredRowsAsync())
+            .OfType<CompactionCheckpointMessage>()
+            .Select(c => CompactionTokenEstimate.EstimateText(c.RenderEnvelope(CheckpointRenderOptions.Default)));
+        completed.IsError.Should().BeFalse("{0}; envelopes {1}", Describe(h, completed), string.Join(", ", sizes));
+    }
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData(1_000, true)]
+    public async Task ABoardOverTheHardCap_ListsDownToTheConfiguredFloorBeforeTheNarrativePays(
+        int? listFloor,
+        bool narrativeTrimmed
+    )
+    {
+        // 1,000 is past the length of every list here, so no list comes down first and the narrative pays, as it did.
+        const long window = 16_000;
+        var options = Options(CompactionMode.Compact);
+        options = listFloor is { } floor ? options with { CheckpointListFloor = floor } : options;
+        var store = await StoreWithALargeBoardAsync();
+        await using var h = new Harness(EchoThenDone(60), options, _ => window, store: store);
+
+        var completed = await h.RunAsync("start");
+
+        completed.IsError.Should().BeFalse(Describe(h, completed));
+        var checkpoint = (await h.StoredRowsAsync()).OfType<CompactionCheckpointMessage>().First();
+        checkpoint.Manifest.Omitted.Should().NotBeNull();
+        checkpoint
+            .Narrative.StartsWith('…')
+            .Should()
+            .Be(narrativeTrimmed, "the narrative was: {0}", checkpoint.Narrative);
+    }
+
+    [Fact]
+    public async Task ASchemaThreeCheckpoint_IsAdoptedAfterARestart_AndTheFirstRequestStillCountsTheOmittedTasks()
+    {
+        const long window = 16_000;
+        var options = Options(CompactionMode.Compact);
+        var store = await StoreWithALargeBoardAsync();
+        string? activeBeforeRestart;
+        var first = new Harness(EchoThenDone(60), options, _ => window, store: store);
+        try
+        {
+            var completed = await first.RunAsync("start");
+            completed.IsError.Should().BeFalse(Describe(first, completed));
+            activeBeforeRestart = (await first.StateAsync())!.ActiveCheckpointId;
+            activeBeforeRestart.Should().NotBeNull();
+            (await first.StoredRowsAsync())
+                .OfType<CompactionCheckpointMessage>()
+                .Single(c => c.CheckpointId == activeBeforeRestart)
+                .SchemaVersion.Should()
+                .Be(3);
+        }
+        finally
+        {
+            await first.DisposeAsync();
+        }
+
+        await using var second = new Harness(EchoThenDone(0), options, _ => window, store: store);
+        (await second.RunAsync("continue")).IsError.Should().BeFalse();
+
+        (await second.StateAsync())!.ActiveCheckpointId.Should().Be(activeBeforeRestart);
+        second
+            .Agent.Requests[0]
+            .OfType<TextMessage>()
+            .Should()
+            .Contain(m => m.Text.Contains("omitted] more tasks are not listed here", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ABoardLargerThanTheEnvelope_NoLongerRefusesEveryTurn_TheCheckpointCountsTheOldestOpenTasks(
+        bool summarizerHealthy
+    )
+    {
+        // #812: the whole board was copied into every checkpoint, so a big enough board broke V9 on the summarised build
+        // and the fallback alike. Nothing activated, the fit check refused the turn with overflow_after_compaction, and
+        // the next turn did the same. Now the checkpoint lists the newest open tasks and counts the rest.
+        const long window = 16_000;
+        const long usable = window - 100;
+        var store = await StoreWithALargeBoardAsync();
+        await using var h = new Harness(EchoThenDone(60), Options(CompactionMode.Compact), _ => window, store: store);
+        if (!summarizerHealthy)
+        {
+            h.Summarizer.Fail = _ => new InvalidOperationException("summary model down");
+        }
+
+        var completed = await h.RunAsync("start");
+
+        completed.IsError.Should().BeFalse(Describe(h, completed));
+        var reasons = h
+            .Decisions.Concat(h.Publisher.Payloads<CompactionPayload>(LifecycleEventTypes.CompactionFailed))
+            .Select(p => p.Reason)
+            .ToList();
+        reasons.Should().NotContain(CompactionFailureReasons.OverflowAfterCompaction);
+        reasons.Should().NotContain(r => r != null && r.StartsWith("validation_failed:V9", StringComparison.Ordinal));
+        h.Agent.Requests.Should().OnlyContain(r => Estimate(r) <= usable);
+        var hardCap = Options(CompactionMode.Compact).EffectiveCheckpointTokenHardCap(usable);
+        var checkpoints = (await h.StoredRowsAsync()).OfType<CompactionCheckpointMessage>().ToList();
+        checkpoints.Should().NotBeEmpty(Describe(h, completed));
+        foreach (var checkpoint in checkpoints)
+        {
+            var manifest = checkpoint.Manifest;
+            manifest.Omitted.Should().NotBeNull("400 open tasks do not fit the hard cap");
+            (manifest.Tasks.Count + manifest.Omitted!.Tasks).Should().Be(400, "every open task is listed or counted");
+            CompactionTokenEstimate
+                .EstimateText(checkpoint.RenderEnvelope(CheckpointRenderOptions.Default))
+                .Should()
+                .BeLessThanOrEqualTo(hardCap);
+        }
+    }
+
     [Fact]
     public async Task CompactMode_ACutThatNewlyCoversTooLittle_IsSkippedInsufficientGain_WithoutASummaryCall()
     {
@@ -1713,6 +2066,196 @@ public class CompactionLoopTests
             .Should()
             .NotContain(d => d.Decision == CompactionDecisionKinds.Compact && d.CheckpointId != null);
         h.Summarizer.Requests.Should().BeEmpty("no cut frees 90 % of the usable window, and the run fits without one");
+    }
+
+    [Fact]
+    public async Task CompactMode_AfterATooSmallCut_TheHistoryIsReloadedOncePerCooldown_WhileNothingChanges()
+    {
+        // Run 1 leaves five big tool results; run 2 adds a small one per turn. Each turn of run 2 over the compact line
+        // plans the same cut over run 1, which frees ~1.0k of the ~2.5k the gate asks for, and the turns grow the
+        // request by ~0.4k in all.
+        var store = new CountingStore(new InMemoryConversationStore());
+        await using var h = await TooSmallCutAsync(store, gainRatio: 0.9, holdGenerations: 3, smallCalls: [14]);
+
+        _ = await h.RunAsync("second");
+
+        var skips = h.Decisions.Count(d => d.Reason == CompactionSkipReasons.InsufficientGain);
+        skips.Should().BeGreaterThanOrEqualTo(10, "every turn over the line still records the skip");
+        store.Loads.Should().Be((skips + 2) / 3, "the refused cut is planned again only every third turn");
+    }
+
+    [Fact]
+    public async Task CompactMode_AfterATooSmallCut_TheCutIsPlannedAgain_OnceTheRequestGrowsByTheShortfall()
+    {
+        // As above with a shortfall of ~0.15k: six small turns close it, long before the cooldown ends.
+        var store = new CountingStore(new InMemoryConversationStore());
+        await using var h = await TooSmallCutAsync(store, gainRatio: 0.42, holdGenerations: 100, smallCalls: [14]);
+
+        _ = await h.RunAsync("second");
+
+        var skips = h.Decisions.Count(d => d.Reason == CompactionSkipReasons.InsufficientGain);
+        store.Loads.Should().BeGreaterThan(1, "the request grew past the shortfall, so the cut is planned again");
+        store.Loads.Should().BeLessThan(skips, "the turns before that do not load the history");
+        (await h.StateAsync())!.ActiveCheckpointId.Should().NotBeNull("the cut planned again frees enough");
+    }
+
+    [Fact]
+    public async Task CompactMode_AfterATooSmallCut_ANewRunPlansTheCutAgain()
+    {
+        var store = new CountingStore(new InMemoryConversationStore());
+        await using var h = await TooSmallCutAsync(store, gainRatio: 0.9, holdGenerations: 100, smallCalls: [8, 4]);
+        _ = await h.RunAsync("second");
+        var before = store.Loads;
+
+        _ = await h.RunAsync("third");
+
+        (store.Loads - before).Should().Be(1, "the new run's first turn plans the cut again; the rest hold it");
+    }
+
+    [Fact]
+    public async Task CompactMode_WhileATooSmallCutIsHeld_ARequestOverTheWindowIsStillCut()
+    {
+        await using var h = await TooSmallCutAsync(
+            new CountingStore(new InMemoryConversationStore()),
+            gainRatio: 0.9,
+            holdGenerations: 100,
+            smallCalls: [30]
+        );
+
+        (await h.RunAsync("second")).IsError.Should().BeFalse();
+
+        h.Decisions.Should().Contain(d => d.Reason == CompactionSkipReasons.InsufficientGain);
+        (await h.StateAsync())!
+            .ActiveCheckpointId.Should()
+            .NotBeNull("the fit check cuts once the request outgrows the window");
+        h.Agent.Requests.Should().OnlyContain(r => Estimate(r) <= Usable, "no request over the window is sent");
+    }
+
+    /// <summary>
+    ///     A harness whose first run (five big tool results) is done, with history loads counted from then on. Each
+    ///     later run makes the next <paramref name="smallCalls"/> count of small tool calls.
+    /// </summary>
+    private static async Task<Harness> TooSmallCutAsync(
+        CountingStore store,
+        double gainRatio,
+        int holdGenerations,
+        int[] smallCalls
+    )
+    {
+        var h = new Harness(
+            Runs(bigCalls: 5, smallCalls),
+            Options(CompactionMode.Compact) with
+            {
+                MinCompactionGainRatio = gainRatio,
+                CooldownGenerations = holdGenerations,
+            },
+            _ => Window,
+            store: store,
+            echo: args => args.Contains("big", StringComparison.Ordinal) ? Padding : "ok"
+        );
+        _ = await h.RunAsync("first");
+        store.Counting = true;
+        return h;
+    }
+
+    /// <summary>
+    ///     Run 1 makes <paramref name="bigCalls"/> Echo calls with big results; each later run makes the next count of
+    ///     <paramref name="smallCalls"/> with small ones. Every run ends with a text reply.
+    /// </summary>
+    private static Func<int, IReadOnlyList<IMessage>> Runs(int bigCalls, int[] smallCalls) =>
+        call =>
+        {
+            var first = 1;
+            foreach (var calls in (int[])[bigCalls, .. smallCalls])
+            {
+                if (call < first + calls)
+                {
+                    return
+                    [
+                        new ToolCallMessage
+                        {
+                            ToolCallId = $"tc-{call}",
+                            FunctionName = "Echo",
+                            FunctionArgs = first == 1 ? """{"size":"big"}""" : "{}",
+                            Role = Role.Assistant,
+                        },
+                    ];
+                }
+
+                if (call == first + calls)
+                {
+                    break;
+                }
+
+                first += calls + 1;
+            }
+
+            return [new TextMessage { Text = "done", Role = Role.Assistant }];
+        };
+
+    /// <summary>Counts full history loads once <see cref="Counting"/> is set.</summary>
+    private sealed class CountingStore(IConversationStore inner) : IConversationStore
+    {
+        private int _loads;
+
+        public bool Counting { get; set; }
+
+        public int Loads => Volatile.Read(ref _loads);
+
+        public Task<IReadOnlyList<PersistedMessage>> LoadMessagesAsync(string threadId, CancellationToken ct = default)
+        {
+            if (Counting)
+            {
+                _ = Interlocked.Increment(ref _loads);
+            }
+
+            return inner.LoadMessagesAsync(threadId, ct);
+        }
+
+        public Task<long> GetMessageWatermarkAsync(string threadId, CancellationToken ct = default) =>
+            inner.GetMessageWatermarkAsync(threadId, ct);
+
+        public Task<IReadOnlyList<PersistedMessage>> LoadMessageRangeAsync(
+            string threadId,
+            long fromSeq,
+            long toSeq,
+            int limit,
+            CancellationToken ct = default
+        ) => inner.LoadMessageRangeAsync(threadId, fromSeq, toSeq, limit, ct);
+
+        public Task UpdateMetadataAsync(
+            string threadId,
+            Func<ThreadMetadata?, ThreadMetadata> update,
+            CancellationToken ct = default
+        ) => inner.UpdateMetadataAsync(threadId, update, ct);
+
+        public Task SaveMetadataAsync(string threadId, ThreadMetadata metadata, CancellationToken ct = default) =>
+            inner.SaveMetadataAsync(threadId, metadata, ct);
+
+        public Task<ThreadMetadata?> LoadMetadataAsync(string threadId, CancellationToken ct = default) =>
+            inner.LoadMetadataAsync(threadId, ct);
+
+        public Task AppendMessagesAsync(
+            string threadId,
+            IReadOnlyList<PersistedMessage> messages,
+            CancellationToken ct = default
+        ) => inner.AppendMessagesAsync(threadId, messages, ct);
+
+        public Task ReplaceMessageAsync(
+            string threadId,
+            PersistedMessage replacement,
+            CancellationToken ct = default
+        ) => inner.ReplaceMessageAsync(threadId, replacement, ct);
+
+        public Task DeleteThreadAsync(string threadId, CancellationToken ct = default) =>
+            inner.DeleteThreadAsync(threadId, ct);
+
+        public Task<IReadOnlyList<ThreadMetadata>> ListThreadsAsync(
+            int limit = 50,
+            int offset = 0,
+            ConversationListOptions? options = null,
+            CancellationToken ct = default
+        ) => inner.ListThreadsAsync(limit, offset, options, ct);
     }
 
     [Fact]
@@ -1750,6 +2293,412 @@ public class CompactionLoopTests
         h.Decisions.Should().NotContain(d => d.Reason == CompactionReasons.WatermarkDrift);
         (await h.StateAsync())!.ActiveCheckpointId.Should().NotBeNull();
     }
+
+    [Fact]
+    public async Task CompactMode_ARecoveredThreadWithARenumberedRow_StillCompacts()
+    {
+        // A row can be stored with an order another row of its generation already holds: a deferred result is
+        // persisted with its raw order before history renumbers it. Restore meets the later row as a tie and appends
+        // it as a renumbered copy. Compaction tracked the loaded original instead, so the copy had no identity and
+        // every compaction of the recovered thread answered watermark_drift until the run overflowed.
+        IReadOnlyList<PersistedMessage> rows;
+        ThreadMetadata? metadata;
+        await using (var first = new Harness(EchoThenDone(3), Options(CompactionMode.Compact), _ => 1_000_000))
+        {
+            (await first.RunAsync("start")).IsError.Should().BeFalse();
+            rows = await first.Store.LoadMessagesAsync(Thread);
+            metadata = await first.Store.LoadMetadataAsync(Thread);
+        }
+        var call = rows.First(r =>
+            r.MessageType == nameof(ToolCallMessage) && r.GenerationId is not null && r.MessageOrderIdx is not null
+        );
+        var result = rows.First(r =>
+            r.MessageType == nameof(ToolCallResultMessage)
+            && r.GenerationId == call.GenerationId
+            && r.MessageOrderIdx > call.MessageOrderIdx
+        );
+        var tied = MessagePersistenceConverter.FromPersistedMessage(result) switch
+        {
+            ToolCallResultMessage m => MessagePersistenceConverter.ToPersistedMessage(
+                m with
+                {
+                    MessageOrderIdx = call.MessageOrderIdx,
+                },
+                Thread,
+                result.RunId
+            ),
+            var other => throw new InvalidOperationException($"Unexpected {other.GetType().Name}"),
+        };
+        var store = new InMemoryConversationStore();
+        var reordered = rows.Where(r => r != call).Select(r => r == result ? tied : r).ToList();
+        reordered.Insert(reordered.IndexOf(tied) + 1, call);
+        // One append per row keeps the stored order: the in-memory store sorts a batch by timestamp.
+        foreach (var row in reordered)
+        {
+            await store.AppendMessagesAsync(Thread, [row with { Seq = null }]);
+        }
+        await store.SaveMetadataAsync(Thread, metadata!);
+
+        await using var h = new Harness(EchoThenDone(4), Options(CompactionMode.Compact), _ => Window, store: store);
+        (await h.RunAsync("continue")).IsError.Should().BeFalse();
+
+        h.Decisions.Should().NotContain(d => d.Reason == CompactionReasons.WatermarkDrift);
+        (await h.StateAsync())!.ActiveCheckpointId.Should().NotBeNull();
+    }
+
+    // Live on 2026-11-09 one "database is locked" lost a row, and the thread then refused every request.
+    // Null is the control: no save fails.
+    [Theory]
+    [InlineData(null)]
+    [InlineData(6)]
+    public async Task CompactMode_OneFailedSave_DoesNotBlockCompactionForTheRestOfTheLoop(int? failingAppend)
+    {
+        var store = new FailSaveStore(
+            new InMemoryConversationStore(),
+            (_, attempt, append) => attempt == 1 && append == failingAppend
+        );
+        await using var h = new Harness(EchoThenDone(9), Options(CompactionMode.Compact), _ => Window, store: store);
+
+        var completed = await h.RunAsync("start");
+
+        var decisions = string.Join(", ", h.Decisions.Select(d => $"{d.Decision}/{d.Reason}"));
+        store.FailedSaves.Should().Be(failingAppend is null ? 0 : 1);
+        completed
+            .IsError.Should()
+            .BeFalse($"one lost save must not end the run. error='{completed.ErrorMessage}' decisions=[{decisions}]");
+        h.Decisions.Should().NotContain(d => d.Reason == CompactionReasons.WatermarkDrift, decisions);
+        (await h.StateAsync())!.ActiveCheckpointId.Should().NotBeNull(decisions);
+    }
+
+    [Fact]
+    public async Task CompactMode_ALostToolCall_IsStoredBeforeItsResult_AndTheThreadStillCompacts()
+    {
+        // The live shape: the call's save fails. Its result must wait, so the store never holds the result alone.
+        var store = new FailSaveStore(
+            new InMemoryConversationStore(),
+            (row, attempt, _) => attempt == 1 && IsCall(row, "tc-3")
+        );
+        await using var h = new Harness(EchoThenDone(9), Options(CompactionMode.Compact), _ => Window, store: store);
+
+        var completed = await h.RunAsync("start");
+
+        var decisions = string.Join(", ", h.Decisions.Select(d => $"{d.Decision}/{d.Reason}"));
+        store.FailedSaves.Should().Be(1);
+        completed.IsError.Should().BeFalse($"error='{completed.ErrorMessage}' decisions=[{decisions}]");
+        var rows = await store.LoadMessagesAsync(Thread);
+        var callSeq = rows.Single(r => IsCall(r, "tc-3")).Seq!.Value;
+        var resultSeq = rows.Single(r => IsResult(r, "tc-3")).Seq!.Value;
+        callSeq.Should().BeLessThan(resultSeq, "a result waits behind its failed call");
+        (await h.StateAsync())!.ActiveCheckpointId.Should().NotBeNull(decisions);
+    }
+
+    [Fact]
+    public async Task CompactMode_ASaveThatFailsAgain_StaysQueued_AndIsSavedOnTheNextPass()
+    {
+        // The row stays unsaveable until a compaction has had to skip because of it.
+        Harness? running = null;
+        var store = new FailSaveStore(
+            new InMemoryConversationStore(),
+            (row, _, _) =>
+                IsCall(row, "tc-3") && running?.Decisions.Any(d => d.Reason == CompactionReasons.WatermarkDrift) != true
+        );
+        await using var h = running = new Harness(
+            EchoThenDone(9),
+            Options(CompactionMode.Compact),
+            _ => Window,
+            store: store
+        );
+
+        var completed = await h.RunAsync("start");
+
+        var decisions = string.Join(", ", h.Decisions.Select(d => $"{d.Decision}/{d.Reason}"));
+        h.Decisions.Should().Contain(d => d.Reason == CompactionReasons.WatermarkDrift, decisions);
+        store.FailedSaves.Should().BeGreaterThan(1, "the row is tried again, not given up on");
+        var rows = await store.LoadMessagesAsync(Thread);
+        rows.Single(r => IsCall(r, "tc-3"))
+            .Seq!.Value.Should()
+            .BeLessThan(rows.Single(r => IsResult(r, "tc-3")).Seq!.Value);
+        completed.IsError.Should().BeFalse($"error='{completed.ErrorMessage}' decisions=[{decisions}]");
+        (await h.StateAsync())!.ActiveCheckpointId.Should().NotBeNull(decisions);
+    }
+
+    [Fact]
+    public async Task CompactMode_AFailedSaveOnSqlite_AfterARestart_SendsTheCallBeforeItsResult()
+    {
+        await using var stores = new ConversationStoreHarness();
+        var failing = new FailSaveStore(
+            stores.Open("sqlite"),
+            (row, attempt, _) => attempt == 1 && IsCall(row, "tc-8")
+        );
+        await using (
+            var first = new Harness(EchoThenDone(9), Options(CompactionMode.Compact), _ => Window, store: failing)
+        )
+        {
+            (await first.RunAsync("start")).IsError.Should().BeFalse();
+            failing.FailedSaves.Should().Be(1);
+        }
+
+        var stored = await stores.Reopen("sqlite").LoadMessagesAsync(Thread);
+        stored
+            .Single(r => IsCall(r, "tc-8"))
+            .Seq.Should()
+            .BeLessThan(stored.Single(r => IsResult(r, "tc-8")).Seq!.Value, "a result waits behind its failed call");
+
+        await using var restarted = new Harness(
+            EchoThenDone(0),
+            Options(CompactionMode.Compact),
+            _ => 1_000_000,
+            store: stores.Reopen("sqlite")
+        );
+        (await restarted.RunAsync("continue")).IsError.Should().BeFalse();
+
+        var sent = restarted.Agent.Requests[0].SelectMany(ToolEvents).ToList();
+        var callAt = sent.IndexOf(("call", "tc-8"));
+        var resultAt = sent.IndexOf(("result", "tc-8"));
+        callAt
+            .Should()
+            .BeGreaterThanOrEqualTo(0, $"the call must reach the provider. sent=[{string.Join(", ", sent)}]");
+        resultAt
+            .Should()
+            .BeGreaterThan(
+                callAt,
+                $"a provider rejects a result sent before its call. sent=[{string.Join(", ", sent)}]"
+            );
+    }
+
+    [Fact]
+    public async Task CompactMode_AToolCallIdTheModelReuses_DoesNotStopLaterRowsSaving_OnSqlite()
+    {
+        // Call ids come from the provider. When it repeats one, the second result is a different row that the
+        // old scheme gave the same store id, so the store refused it, and every row behind it waited forever.
+        await using var stores = new ConversationStoreHarness();
+        await using (
+            var h = new Harness(
+                call =>
+                    call <= 2
+                        ?
+                        [
+                            new ToolCallMessage
+                            {
+                                ToolCallId = "reused",
+                                FunctionName = "Echo",
+                                FunctionArgs = $$"""{"turn":{{call}}}""",
+                                Role = Role.Assistant,
+                            },
+                        ]
+                        : [new TextMessage { Text = "after the reused id", Role = Role.Assistant }],
+                Options(CompactionMode.Compact),
+                _ => 1_000_000,
+                store: stores.Open("sqlite")
+            )
+        )
+        {
+            (await h.RunAsync("start")).IsError.Should().BeFalse();
+        }
+
+        var stored = await stores.Reopen("sqlite").LoadMessagesAsync(Thread);
+        stored
+            .Should()
+            .Contain(
+                r => r.MessageType == nameof(TextMessage) && r.MessageJson.Contains("after the reused id"),
+                "rows after the second result are still saved"
+            );
+        stored.Count(r => IsResult(r, "reused")).Should().Be(2, "both results are kept");
+    }
+
+    [Fact]
+    public async Task CompactMode_WhenEveryResultFailsOnce_TheRowLoadRetriesTheLastRowItself()
+    {
+        // A result is the last row before the next request, so it is unsaved when compaction loads rows. Nothing
+        // issued later can retry it: only the load can.
+        var store = new FailSaveStore(
+            new InMemoryConversationStore(),
+            (row, attempt, _) => attempt == 1 && row.MessageType == nameof(ToolCallResultMessage)
+        );
+        await using var h = new Harness(EchoThenDone(9), Options(CompactionMode.Compact), _ => Window, store: store);
+
+        (await h.RunAsync("start")).IsError.Should().BeFalse();
+
+        var decisions = string.Join(", ", h.Decisions.Select(d => $"{d.Decision}/{d.Reason}"));
+        h.Decisions.Should().NotContain(d => d.Reason == CompactionReasons.WatermarkDrift, decisions);
+        (await h.StateAsync())!.ActiveCheckpointId.Should().NotBeNull(decisions);
+    }
+
+    [Fact]
+    public async Task CompactMode_ADeferredPlaceholder_WaitsBehindAFailedCall_AndIsStoredAfterIt()
+    {
+        var store = new FailSaveStore(
+            new InMemoryConversationStore(),
+            (row, attempt, _) => attempt == 1 && IsCall(row, "tc-1")
+        );
+        await using var h = new Harness(
+            EchoThenDone(1),
+            Options(CompactionMode.Compact),
+            store: store,
+            deferTools: true
+        );
+
+        (await h.RunAsync("start")).IsError.Should().BeFalse();
+
+        store.FailedSaves.Should().Be(1);
+        var rows = await store.LoadMessagesAsync(Thread);
+        rows.Single(r => IsCall(r, "tc-1"))
+            .Seq!.Value.Should()
+            .BeLessThan(rows.Single(r => IsResult(r, "tc-1")).Seq!.Value);
+    }
+
+    [Fact]
+    public async Task CompactMode_ADeferredPlaceholderThatCommitsAfterDisposalCancelsItsWrite_StaysInHistoryAndReserved()
+    {
+        var limit = TimeSpan.FromSeconds(10);
+        var holding = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new FailSaveStore(
+            new InMemoryConversationStore(),
+            (_, _, _) => false,
+            hold: (row, attempt) =>
+            {
+                if (attempt != 1 || !IsResult(row, "tc-1"))
+                {
+                    return null;
+                }
+
+                _ = holding.TrySetResult();
+                return release.Task;
+            }
+        );
+        // Disposal logs this once it has cancelled the token the placeholder's write was given, so the
+        // write commits only after the caller was told to stop.
+        var logger = new ActOnLogLogger(("Stopping", () => release.TrySetResult()));
+        var h = new Harness(
+            EchoThenDone(1),
+            Options(CompactionMode.Compact),
+            store: store,
+            deferTools: true,
+            logger: logger
+        );
+        try
+        {
+            var run = h.RunAsync("start");
+            _ = run.ContinueWith(t => t.Exception, TaskScheduler.Default);
+            await holding.Task.WaitAsync(limit);
+
+            await h.Loop.DisposeAsync().AsTask().WaitAsync(limit);
+
+            (await store.LoadMessagesAsync(Thread)).Should().ContainSingle(r => IsResult(r, "tc-1"));
+            h.Loop.GetHistorySnapshot()
+                .SelectMany(ToolEvents)
+                .Should()
+                .Contain(("result", "tc-1"), "the placeholder is durable, so the caller records it in history");
+            h.Loop.HasPendingLoopWork.Should().BeTrue("the reservation stays for the resolution still to come");
+        }
+        finally
+        {
+            _ = release.TrySetResult();
+            await h.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task CompactMode_ADeferredPlaceholderStoredThroughAFailedAppend_StaysInHistory_WhenTheLoggerThrows()
+    {
+        var limit = TimeSpan.FromSeconds(10);
+        var holding = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        // The placeholder's first append is held, then commits and still reports a failure, so the saver
+        // finds the row already stored and logs that.
+        var store = new FailSaveStore(
+            new InMemoryConversationStore(),
+            (_, _, _) => false,
+            hold: (row, attempt) =>
+            {
+                if (attempt != 1 || !IsResult(row, "tc-1"))
+                {
+                    return null;
+                }
+
+                _ = holding.TrySetResult();
+                return release.Task;
+            },
+            failAfterWrite: (row, attempt) => attempt == 1 && IsResult(row, "tc-1")
+        );
+        // Disposal cancels the placeholder's save, then logs "Stopping", which lets the append go on. The
+        // log that the row is already stored then throws.
+        var logger = new ActOnLogLogger(
+            ("Stopping", () => release.TrySetResult()),
+            ("is already stored", () => throw new InvalidOperationException("the logger failed"))
+        );
+        var h = new Harness(
+            EchoThenDone(1),
+            Options(CompactionMode.Compact),
+            store: store,
+            deferTools: true,
+            logger: logger
+        );
+        try
+        {
+            var run = h.RunAsync("start");
+            _ = run.ContinueWith(t => t.Exception, TaskScheduler.Default);
+            await holding.Task.WaitAsync(limit);
+
+            await h.Loop.DisposeAsync().AsTask().WaitAsync(limit);
+
+            (await store.LoadMessagesAsync(Thread)).Should().ContainSingle(r => IsResult(r, "tc-1"));
+            h.Loop.GetHistorySnapshot()
+                .SelectMany(ToolEvents)
+                .Should()
+                .Contain(("result", "tc-1"), "the placeholder is durable, so the caller records it in history");
+            h.Loop.HasPendingLoopWork.Should().BeTrue("the reservation stays for the resolution still to come");
+        }
+        finally
+        {
+            _ = release.TrySetResult();
+            await h.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task CompactMode_ARowStillQueuedAtDispose_IsSavedWhenTheStoreRecovers()
+    {
+        // The last row of the run: nothing issued after it can retry it, so only disposal can keep it.
+        var store = new FailSaveStore(
+            new InMemoryConversationStore(),
+            (row, attempt, _) => attempt == 1 && IsLastReply(row)
+        );
+        var h = new Harness(EchoThenDone(1), Options(CompactionMode.Compact), store: store);
+        await using (h)
+        {
+            (await h.RunAsync("start")).IsError.Should().BeFalse();
+        }
+
+        store.FailedSaves.Should().Be(1);
+        (await store.LoadMessagesAsync(Thread)).Should().ContainSingle(r => IsLastReply(r));
+    }
+
+    private static bool IsLastReply(PersistedMessage row) =>
+        row.MessageType == nameof(TextMessage) && row.Role == nameof(Role.Assistant);
+
+    private static bool IsCall(PersistedMessage row, string toolCallId) =>
+        row.MessageType == nameof(ToolCallMessage) && row.MessageJson.Contains(toolCallId, StringComparison.Ordinal);
+
+    private static bool IsResult(PersistedMessage row, string toolCallId) =>
+        row.MessageType == nameof(ToolCallResultMessage)
+        && row.MessageJson.Contains(toolCallId, StringComparison.Ordinal);
+
+    private static IEnumerable<(string Kind, string Id)> ToolEvents(IMessage message) =>
+        message switch
+        {
+            ToolsCallAggregateMessage aggregate => ToolEvents(aggregate.ToolsCallMessage)
+                .Concat(ToolEvents(aggregate.ToolsCallResult)),
+            CompositeMessage composite => composite.Messages.SelectMany(ToolEvents),
+            ToolCallMessage call => [("call", call.ToolCallId ?? string.Empty)],
+            ToolsCallMessage many => many.ToolCalls.Select(c => ("call", c.ToolCallId ?? string.Empty)),
+            ToolCallResultMessage result => [("result", result.ToolCallId ?? string.Empty)],
+            ToolsCallResultMessage results => results.ToolCallResults.Select(r =>
+                ("result", r.ToolCallId ?? string.Empty)
+            ),
+            _ => [],
+        };
 
     /// <summary>
     ///     Appends a row from another writer on the <paramref name="onWatermarkRead"/>th watermark read. The loop
@@ -1890,10 +2839,11 @@ public class CompactionLoopTests
         var row = rows.Last(r =>
             string.Equals(r.MessageType, nameof(CompactionCheckpointMessage), StringComparison.Ordinal)
         );
-        var rewritten = row.MessageJson.Replace(
-            $"\"schema_version\":{CompactionCheckpointMessage.CurrentSchemaVersion}",
-            $"\"schema_version\":{schemaVersion}",
-            StringComparison.Ordinal
+        // Whatever version the row was written at: a row is written at the lowest version its manifest needs.
+        var rewritten = System.Text.RegularExpressions.Regex.Replace(
+            row.MessageJson,
+            "\"schema_version\":\\d+",
+            $"\"schema_version\":{schemaVersion}"
         );
         rewritten.Should().NotBe(row.MessageJson, "the row must actually carry the version this rewrites");
 
@@ -2017,6 +2967,213 @@ public class CompactionLoopTests
         HasEnvelope(h.Agent.Requests[decisionsAfterRunOne]).Should().BeTrue();
     }
 
+    [Theory]
+    [InlineData(PromptCachingMode.AutoOneHour, null, "hot", 3600)]
+    [InlineData(PromptCachingMode.Auto, null, "cold", null)]
+    [InlineData(PromptCachingMode.AutoOneHour, 5, "cold", 300)]
+    public async Task AfterTenIdleMinutes_TheCacheReadsByTheLoopsOwnLifetime_AndAHostValueWins(
+        PromptCachingMode caching,
+        int? hostTtlMinutes,
+        string expectedTemperature,
+        int? expectedRecordedSeconds
+    )
+    {
+        var options = new CompactionOptions { Mode = CompactionMode.Warn };
+        if (hostTtlMinutes is { } minutes)
+        {
+            options = options with { CacheTtl = TimeSpan.FromMinutes(minutes) };
+        }
+
+        await using var h = new Harness(EchoThenDone(0), options, _ => Window, promptCaching: caching);
+
+        (await h.RunAsync("start")).IsError.Should().BeFalse();
+        h.Clock.Now += TimeSpan.FromMinutes(10);
+        (await h.RunAsync("continue")).IsError.Should().BeFalse();
+
+        h.Decisions[^1].CacheTemperature.Should().Be(expectedTemperature);
+        (await h.ObservationsAsync())[^1].PromptCacheTtlSeconds.Should().Be(expectedRecordedSeconds);
+    }
+
+    /// <summary>A primary whose provider is down, so every turn falls through to the fallback target.</summary>
+    private sealed class DownAgent : IStreamingAgent
+    {
+        public Task<IAsyncEnumerable<IMessage>> GenerateReplyStreamingAsync(
+            IEnumerable<IMessage> messages,
+            GenerateReplyOptions? options = null,
+            CancellationToken cancellationToken = default
+        ) => throw new HttpRequestException("down", null, HttpStatusCode.ServiceUnavailable);
+
+        public Task<IEnumerable<IMessage>> GenerateReplyAsync(
+            IEnumerable<IMessage> messages,
+            GenerateReplyOptions? options = null,
+            CancellationToken cancellationToken = default
+        ) => throw new HttpRequestException("down", null, HttpStatusCode.ServiceUnavailable);
+    }
+
+    [Theory]
+    [InlineData(PromptCachingMode.AutoOneHour, PromptCachingMode.Auto, 300, CacheTemperature.Cold)]
+    [InlineData(PromptCachingMode.Auto, PromptCachingMode.AutoOneHour, 3600, CacheTemperature.Hot)]
+    [InlineData(PromptCachingMode.Off, PromptCachingMode.AutoOneHour, 3600, CacheTemperature.Hot)]
+    public async Task AFallbackReply_RecordsTheLifetimeOfTheAttemptThatAnswered_AndTheReportReadsItAfterARestart(
+        PromptCachingMode primary,
+        PromptCachingMode target,
+        int expectedSeconds,
+        CacheTemperature expectedAfterTenIdleMinutes
+    )
+    {
+        var store = new InMemoryConversationStore();
+        await using (
+            var h = new Harness(
+                _ =>
+                    [
+                        new TextMessage { Text = "done", Role = Role.Assistant },
+                        new UsageMessage
+                        {
+                            Usage = new Usage
+                            {
+                                PromptTokens = 10,
+                                CompletionTokens = 3,
+                                TotalTokens = 13,
+                            },
+                        },
+                    ],
+                new CompactionOptions { Mode = CompactionMode.Warn },
+                _ => Window,
+                store: store,
+                promptCaching: primary,
+                wrapAgent: scripted => new ModelFallbackAgent(
+                    new DownAgent(),
+                    [new FallbackTarget("target-model", scripted, o => o with { PromptCaching = target })]
+                )
+            )
+        )
+        {
+            (await h.RunAsync("start")).IsError.Should().BeFalse();
+        }
+
+        // The loop is gone: everything below is read from what it persisted.
+        var persisted = await ContextObservationProjection.LoadLatestAsync(store, Thread);
+        persisted!.PromptCacheTtlSeconds.Should().Be(expectedSeconds);
+
+        var report = await ConversationContextReport.BuildAsync(
+            store,
+            Thread,
+            [AgentExecutionRef.Root(Thread)],
+            new ConversationContextReportOptions
+            {
+                TimeProvider = new FixedClock { Now = DateTimeOffset.UtcNow.AddMinutes(10) },
+            }
+        );
+
+        report.Agents[0].CacheTemperature.Should().Be(expectedAfterTenIdleMinutes);
+    }
+
+    private sealed class WriteRates(decimal fiveMinutes, decimal? oneHour) : IPricingResolver
+    {
+        public ModelPricing? Resolve(string modelId) =>
+            new()
+            {
+                ModelId = modelId,
+                PromptPerMillion = EconomicInputRate,
+                CompletionPerMillion = 0m,
+                CacheWrite5mPerMillion = fiveMinutes,
+                CacheWrite1hPerMillion = oneHour,
+            };
+    }
+
+    private const int EconomicInputRate = 100;
+    private const int FiveMinuteWriteRate = 125;
+    private const int OneHourWriteRate = 200;
+
+    [Theory]
+    [InlineData(PromptCachingMode.AutoOneHour, null, OneHourWriteRate, CompactionSkipReasons.BelowThreshold)]
+    [InlineData(PromptCachingMode.Auto, null, FiveMinuteWriteRate, CompactionPolicy.EconomicReason)]
+    [InlineData(PromptCachingMode.AutoOneHour, 5, OneHourWriteRate, CompactionSkipReasons.BelowThreshold)]
+    [InlineData(PromptCachingMode.Auto, 60, FiveMinuteWriteRate, CompactionPolicy.EconomicReason)]
+    public async Task EconomicBand_PricesTheCacheRewriteAtTheRateTheRequestsMarkersCost_WhateverLifetimeAHostSet(
+        PromptCachingMode caching,
+        int? hostTtlMinutes,
+        int expectedWriteRate,
+        string expectedReason
+    )
+    {
+        var options = new CompactionOptions
+        {
+            Mode = CompactionMode.Warn,
+            ReserveMarginTokens = 0,
+            MinPredictedSavingsMicros = 1,
+        };
+        if (hostTtlMinutes is { } minutes)
+        {
+            options = options with { CacheTtl = TimeSpan.FromMinutes(minutes) };
+        }
+
+        await using var h = new Harness(
+            EchoThenDone(0),
+            options,
+            _ => Window,
+            promptCaching: caching,
+            pricing: new WriteRates(FiveMinuteWriteRate, OneHourWriteRate)
+        );
+
+        (await h.RunAsync("start")).IsError.Should().BeFalse();
+        h.Clock.Now += TimeSpan.FromHours(2);
+        (await h.RunAsync(new string('x', 7_700))).IsError.Should().BeFalse();
+
+        var decision = h.Decisions[^1];
+        decision.CacheTemperature.Should().Be("cold");
+        var target = (long)(options.TargetRatio * (decision.Window!.Value - decision.Reserve));
+        var removed = decision.Tokens - target;
+        var expectedSavings =
+            (removed * options.ExpectedFutureGenerations * EconomicInputRate)
+            - (removed * EconomicInputRate)
+            - (target * expectedWriteRate);
+        decision.PredictedSavingsMicros.Should().Be(expectedSavings);
+        decision.Reason.Should().Be(expectedReason);
+    }
+
+    [Theory]
+    [InlineData(PromptCachingMode.AutoOneHour, false)]
+    [InlineData(PromptCachingMode.Auto, true)]
+    public async Task EconomicBand_WithNoOneHourRateInTheCatalog_LeavesAOneHourLoopUnpriced(
+        PromptCachingMode caching,
+        bool expectPriced
+    )
+    {
+        // The catalog knows only the 5-minute write rate. Pricing a 1-hour rewrite at it would understate the
+        // rewrite and could clear the savings floor; the 5-minute loop it does price stays priced.
+        var options = new CompactionOptions
+        {
+            Mode = CompactionMode.Warn,
+            ReserveMarginTokens = 0,
+            MinPredictedSavingsMicros = 1,
+        };
+
+        await using var h = new Harness(
+            EchoThenDone(0),
+            options,
+            _ => Window,
+            promptCaching: caching,
+            pricing: new WriteRates(FiveMinuteWriteRate, oneHour: null)
+        );
+
+        (await h.RunAsync("start")).IsError.Should().BeFalse();
+        h.Clock.Now += TimeSpan.FromHours(2);
+        (await h.RunAsync(new string('x', 7_700))).IsError.Should().BeFalse();
+
+        var decision = h.Decisions[^1];
+        if (expectPriced)
+        {
+            decision.PredictedSavingsMicros.Should().NotBeNull();
+            decision.Reason.Should().Be(CompactionPolicy.EconomicReason);
+        }
+        else
+        {
+            decision.PredictedSavingsMicros.Should().BeNull("a 1-hour write with no 1-hour rate has no honest price");
+            decision.Reason.Should().NotBe(CompactionPolicy.EconomicReason);
+        }
+    }
+
     [Fact]
     public async Task ModeOff_LeavesTheLoopByteIdentical()
     {
@@ -2097,9 +3254,7 @@ public class CompactionLoopTests
         completed.IsError.Should().BeFalse();
         var applied = h.Publisher.Payloads<CompactionPayload>(LifecycleEventTypes.CompactionApplied).Single();
         var persisted = await h.Store.LoadMessagesAsync(Thread);
-        var answerRow = persisted.Single(p =>
-            p.Id == MessagePersistenceConverter.BuildToolResultPersistedId(Thread, "recall-1")
-        );
+        var answerRow = persisted.Single(p => IsResult(p, "recall-1"));
         answerRow.Seq.Should().BeGreaterThan(applied.BoundarySeq!.Value, "the answer is a tail row");
         var answer = (ToolCallResultMessage)MessagePersistenceConverter.FromPersistedMessage(answerRow);
         answer.Result.Should().Contain($"\"boundary_seq\":{applied.BoundarySeq}");
@@ -2275,23 +3430,38 @@ public class CompactionLoopTests
         }
     }
 
-    /// <summary>Collects every live message until cancelled; <c>RunCompletedMessage</c> proves the reader is registered.</summary>
+    /// <summary>Collects every live message until cancelled. The reader is registered before this returns.</summary>
+    /// <remarks>
+    /// SubscribeAsync registers its subscriber synchronously on the first MoveNextAsync, so that call runs
+    /// here. Started inside Task.Run instead, a loaded machine let the caller's first run finish before the
+    /// subscriber existed, and the run's messages were never seen.
+    /// </remarks>
     private static Task CollectLive(
         Harness h,
         System.Collections.Concurrent.ConcurrentQueue<IMessage> into,
         CancellationToken ct
-    ) =>
-        Task.Run(async () =>
+    )
+    {
+        var messages = h.Loop.SubscribeAsync(ct).GetAsyncEnumerator(ct);
+        var next = messages.MoveNextAsync();
+        return ReadAsync();
+
+        async Task ReadAsync()
         {
             try
             {
-                await foreach (var message in h.Loop.SubscribeAsync(ct))
+                await using (messages)
                 {
-                    into.Enqueue(message);
+                    while (await next)
+                    {
+                        into.Enqueue(messages.Current);
+                        next = messages.MoveNextAsync();
+                    }
                 }
             }
             catch (OperationCanceledException) { }
-        });
+        }
+    }
 
     /// <summary>Polls until <paramref name="done"/> holds; throws, never returns quietly, when it does not.</summary>
     private static async Task WaitUntilAsync(Func<Task<bool>> done, string what)
@@ -2349,6 +3519,167 @@ public class CompactionLoopTests
             () => Task.FromResult(h.Loop.Reconfigure(Spec()) == ReconfigureOutcome.Applied),
             "the reconfigure to apply once the compaction ended"
         );
+    }
+
+    public enum ManualPassHold
+    {
+        ReadingTheRequest,
+        SummaryCall,
+        SavingTheResult,
+    }
+
+    /// <summary>
+    /// #869: an idle loop's manual compaction runs with no run id, yet only this process can finish it. The live-work
+    /// predicates the pool's idle unload reads count it from the request until its result is saved, wherever the pass is
+    /// held: reading the claimed request, the summary call, or saving its result.
+    /// </summary>
+    [Theory]
+    [InlineData(ManualPassHold.ReadingTheRequest)]
+    [InlineData(ManualPassHold.SummaryCall)]
+    [InlineData(ManualPassHold.SavingTheResult)]
+    public async Task ManualCompaction_OnAnIdleLoop_IsLiveWork_UntilItsResultIsSaved(ManualPassHold hold)
+    {
+        var store = new HoldingManualPassStore(new InMemoryConversationStore(), hold);
+        await using var h = new Harness(EchoThenDone(3), Options(CompactionMode.Compact), _ => Window, store: store);
+        (await h.RunAsync("start")).IsError.Should().BeFalse();
+        (await h.RunAsync("again")).IsError.Should().BeFalse();
+        await WaitUntilAsync(() => Task.FromResult(!h.Loop.HasOwnLiveWork), "the loop to go idle");
+        h.Summarizer.Hold = async ct =>
+        {
+            store.SummaryCalled = true;
+            if (hold == ManualPassHold.SummaryCall)
+            {
+                store.Reached.TrySetResult();
+                await store.Release.Task.WaitAsync(ct);
+            }
+        };
+
+        (await h.Loop.RequestCompactionAsync()).Accepted.Should().BeTrue();
+        await store.Reached.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        h.Loop.HasOwnLiveWork.Should().BeTrue("the manual compaction is held at {0}", hold);
+        (await h.Loop.HasLiveWorkAsync()).Should().BeTrue("the manual compaction is held at {0}", hold);
+
+        store.Release.SetResult();
+        await WaitUntilAsync(() => Task.FromResult(!h.Loop.HasOwnLiveWork), "the manual compaction to end");
+        store.ResultSaved.Should().BeTrue("the loop reads idle only after the compaction's result is saved");
+        (await h.Loop.HasLiveWorkAsync()).Should().BeFalse();
+        (await h.StoredRowsAsync()).OfType<CompactionCheckpointMessage>().Should().ContainSingle();
+    }
+
+    /// <summary>
+    /// Holds one step of an idle loop's manual compaction pass: the pass's read of the claimed request (the first metadata
+    /// read that still shows it pending), or the save of its result (the first context observation written after the
+    /// summary call). Records when that result has been saved.
+    /// </summary>
+    private sealed class HoldingManualPassStore(IConversationStore inner, ManualPassHold hold) : IConversationStore
+    {
+        private int _held;
+
+        public TaskCompletionSource Reached { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public volatile bool SummaryCalled;
+
+        public volatile bool ResultSaved;
+
+        public async Task<ThreadMetadata?> LoadMetadataAsync(string threadId, CancellationToken ct = default)
+        {
+            var metadata = await inner.LoadMetadataAsync(threadId, ct);
+            if (
+                hold == ManualPassHold.ReadingTheRequest
+                && CompactionStateProjection.FromMetadata(metadata)?.PendingManual is not null
+                && Interlocked.CompareExchange(ref _held, 1, 0) == 0
+            )
+            {
+                Reached.TrySetResult();
+                await Release.Task.WaitAsync(ct);
+            }
+
+            return metadata;
+        }
+
+        public async Task UpdateMetadataAsync(
+            string threadId,
+            Func<ThreadMetadata?, ThreadMetadata> update,
+            CancellationToken ct = default
+        )
+        {
+            var observation = false;
+            await inner.UpdateMetadataAsync(
+                threadId,
+                existing =>
+                {
+                    var next = update(existing);
+                    observation =
+                        SummaryCalled
+                        && next.Properties?.TryGetValue(ContextObservationProjection.LatestPropertyKey, out var latest)
+                            == true
+                        && (
+                            existing?.Properties?.TryGetValue(
+                                ContextObservationProjection.LatestPropertyKey,
+                                out var was
+                            ) != true
+                            || !Equals(latest, was)
+                        );
+                    return next;
+                },
+                ct
+            );
+            if (!observation)
+            {
+                return;
+            }
+
+            ResultSaved = true;
+            if (hold == ManualPassHold.SavingTheResult && Interlocked.CompareExchange(ref _held, 1, 0) == 0)
+            {
+                Reached.TrySetResult();
+                await Release.Task.WaitAsync(ct);
+            }
+        }
+
+        public Task<IReadOnlyList<PersistedMessage>> LoadMessagesAsync(
+            string threadId,
+            CancellationToken ct = default
+        ) => inner.LoadMessagesAsync(threadId, ct);
+
+        public Task<long> GetMessageWatermarkAsync(string threadId, CancellationToken ct = default) =>
+            inner.GetMessageWatermarkAsync(threadId, ct);
+
+        public Task<IReadOnlyList<PersistedMessage>> LoadMessageRangeAsync(
+            string threadId,
+            long fromSeq,
+            long toSeq,
+            int limit,
+            CancellationToken ct = default
+        ) => inner.LoadMessageRangeAsync(threadId, fromSeq, toSeq, limit, ct);
+
+        public Task SaveMetadataAsync(string threadId, ThreadMetadata metadata, CancellationToken ct = default) =>
+            inner.SaveMetadataAsync(threadId, metadata, ct);
+
+        public Task AppendMessagesAsync(
+            string threadId,
+            IReadOnlyList<PersistedMessage> messages,
+            CancellationToken ct = default
+        ) => inner.AppendMessagesAsync(threadId, messages, ct);
+
+        public Task ReplaceMessageAsync(
+            string threadId,
+            PersistedMessage replacement,
+            CancellationToken ct = default
+        ) => inner.ReplaceMessageAsync(threadId, replacement, ct);
+
+        public Task DeleteThreadAsync(string threadId, CancellationToken ct = default) =>
+            inner.DeleteThreadAsync(threadId, ct);
+
+        public Task<IReadOnlyList<ThreadMetadata>> ListThreadsAsync(
+            int limit = 50,
+            int offset = 0,
+            ConversationListOptions? options = null,
+            CancellationToken ct = default
+        ) => inner.ListThreadsAsync(limit, offset, options, ct);
     }
 
     [Fact]
@@ -3484,5 +4815,337 @@ public class CompactionLoopTests
         parameters
             .Should()
             .NotContain(typeof(CompactionSetup), "a provider-owned session is never compacted by the harness");
+    }
+
+    // OnCheckpointActivated (the host's rotation hook). Every test here is named CheckpointHook_* so one filter runs them.
+
+    [Fact]
+    public async Task CheckpointHook_FiresOncePerActivation_WithThreadCheckpointSeqAndSeqTaggedCalls()
+    {
+        var activations = new List<CheckpointActivation>();
+        await using var h = new Harness(
+            EchoThenDone(14),
+            Options(CompactionMode.Compact),
+            _ => Window,
+            onCheckpointActivated: (activation, _) =>
+            {
+                activations.Add(activation);
+                return ValueTask.FromResult(false);
+            }
+        );
+
+        (await h.RunAsync("start")).IsError.Should().BeFalse();
+
+        var applied = h.Publisher.Payloads<CompactionPayload>(LifecycleEventTypes.CompactionApplied);
+        applied.Should().HaveCountGreaterThanOrEqualTo(2, "fourteen tool turns cross the compact band twice");
+        activations
+            .Select(a => a.CheckpointId)
+            .Should()
+            .Equal(applied.Select(p => p.CheckpointId), "one call per activation, in activation order");
+        var rows = (await h.Store.LoadMessagesAsync(Thread))
+            .Select(p => (Seq: p.Seq!.Value, Message: MessagePersistenceConverter.FromPersistedMessage(p)))
+            .ToList();
+        rows.Count(r => r.Message is CompactionCheckpointMessage).Should().Be(activations.Count);
+        foreach (var activation in activations)
+        {
+            activation.ThreadId.Should().Be(Thread);
+            activation.AgentId.Should().Be("root");
+            var checkpointSeq = rows.Single(r =>
+                r.Message is CompactionCheckpointMessage c && c.CheckpointId == activation.CheckpointId
+            ).Seq;
+            activation.CheckpointSeq.Should().Be(checkpointSeq);
+            var before = rows.Where(r => r.Seq < checkpointSeq && r.Message is not CompactionCheckpointMessage)
+                .ToList();
+            activation.LastMessageSeq.Should().Be(before.Max(r => r.Seq));
+            activation
+                .ToolCalls.Select(c => (c.Seq, c.Call.ToolCallId))
+                .Should()
+                .Equal(
+                    before.SelectMany(r => ToolRows.CallsOf(r.Message).Select(call => (r.Seq, call.ToolCallId))),
+                    "every call in the thread's rows, tagged with its row's seq, in seq order"
+                );
+            activation.ToolCalls.Should().OnlyContain(c => c.Call.FunctionName == "Echo");
+        }
+    }
+
+    [Theory]
+    [InlineData(CompactionMode.Shadow, false)]
+    [InlineData(CompactionMode.Warn, false)]
+    [InlineData(CompactionMode.Compact, true)]
+    public async Task CheckpointHook_NotFiredForShadowSkippedOrFailedAttempts(CompactionMode mode, bool summaryDown)
+    {
+        var calls = 0;
+        await using var h = new Harness(
+            EchoThenDone(9),
+            Options(mode) with
+            {
+                MaxCompactionsPerRun = 20,
+            },
+            _ => Window,
+            onCheckpointActivated: (_, _) =>
+            {
+                calls++;
+                return ValueTask.FromResult(true);
+            }
+        );
+        if (summaryDown)
+        {
+            h.Summarizer.Fail = _ => new InvalidOperationException("summary model down");
+        }
+
+        (await h.RunAsync("start")).IsError.Should().BeFalse();
+
+        calls
+            .Should()
+            .Be(
+                h.Publisher.Payloads<CompactionPayload>(LifecycleEventTypes.CompactionApplied).Count,
+                "the hook runs for an activated checkpoint and nothing else"
+            );
+        if (summaryDown)
+        {
+            // Failed attempts, then attempts skipped by the failure backoff: neither may reach the hook.
+            h.Publisher.Payloads<CompactionPayload>(LifecycleEventTypes.CompactionFailed).Should().NotBeEmpty();
+            h.Decisions.Select(d => d.Reason).Should().Contain(CompactionSkipReasons.FailureBackoff);
+        }
+        else
+        {
+            calls.Should().Be(0);
+            h.Decisions.Select(d => d.Decision)
+                .Should()
+                .Contain(mode == CompactionMode.Shadow ? CompactionDecisionKinds.Shadow : CompactionDecisionKinds.Warn);
+        }
+    }
+
+    [Fact]
+    public async Task CheckpointHook_ThatThrows_LeavesTheCheckpointApplied_AndTheRunContinuing()
+    {
+        var logger = new CapturingLogger<MultiTurnAgentLoop>();
+        var calls = 0;
+        await using var h = new Harness(
+            EchoThenDone(7),
+            Options(CompactionMode.Compact),
+            _ => Window,
+            logger: logger,
+            onCheckpointActivated: (_, _) =>
+            {
+                calls++;
+                throw new InvalidOperationException("the host hook broke");
+            }
+        );
+
+        var completed = await h.RunAsync("start");
+
+        completed.IsError.Should().BeFalse(completed.ErrorMessage);
+        calls.Should().Be(1);
+        h.Agent.Requests.Should().HaveCount(8, "every scripted turn still ran");
+        var applied = h.Publisher.Payloads<CompactionPayload>(LifecycleEventTypes.CompactionApplied).Single();
+        h.Publisher.Payloads<CompactionPayload>(LifecycleEventTypes.CompactionFailed).Should().BeEmpty();
+        (await h.StateAsync())!.ActiveCheckpointId.Should().Be(applied.CheckpointId);
+        var first = h.Agent.Requests.FindIndex(HasEnvelope);
+        first.Should().BePositive();
+        h.Agent.Requests.Skip(first).Should().OnlyContain(r => HasEnvelope(r), "the view stays in force");
+        logger
+            .Entries.Should()
+            .ContainSingle(e =>
+                e.Level == LogLevel.Warning && e.Message.StartsWith("Checkpoint hook failed", StringComparison.Ordinal)
+            )
+            .Which.Exception.Should()
+            .BeOfType<InvalidOperationException>();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CheckpointHook_ReEstimatesToolSchemaTokens_OnlyWhenItReturnsTrue(bool hookSaysChanged)
+    {
+        var tools = new MutableToolProvider();
+        Harness h = null!;
+        long? tokensBeforeHook = null;
+        await using var _ = h = new Harness(
+            EchoThenDone(7),
+            Options(CompactionMode.Compact),
+            _ => Window,
+            extraProvider: tools,
+            onCheckpointActivated: (_, _) =>
+            {
+                tokensBeforeHook = h.Loop.ToolSchemaTokens;
+                tools.Description = new string('d', 4_000);
+                return ValueTask.FromResult(hookSaysChanged);
+            }
+        );
+        var startTokens = h.Loop.ToolSchemaTokens;
+
+        (await h.RunAsync("start")).IsError.Should().BeFalse();
+
+        tokensBeforeHook.Should().Be(startTokens, "nothing re-estimated before the activation");
+        var growth = h.Loop.ToolSchemaTokens - startTokens;
+        if (hookSaysChanged)
+        {
+            growth.Should().BeInRange(900, 1_100, "4,000 more description chars, read from the registry");
+        }
+        else
+        {
+            growth.Should().Be(0, "only the hook's answer moves the estimate");
+        }
+
+        // tools[] is byte-identical between activations and changes once, at the first request after the hook.
+        var first = h.Agent.Requests.FindIndex(HasEnvelope);
+        first.Should().BePositive();
+        h.Agent.ToolsWire.Take(first).Distinct().Should().ContainSingle();
+        h.Agent.ToolsWire.Skip(first).Distinct().Should().ContainSingle().Which.Should().NotBe(h.Agent.ToolsWire[0]);
+    }
+
+    // MT 1b gap: the activation of an AUTOMATIC compaction lands mid-run, and the request right after it, in the same
+    // run, must already carry the re-listed Skill text and an estimate that counts it.
+    [Fact]
+    public async Task CheckpointHook_MidRunAutomaticActivation_TheNextRequestOfTheSameRunCarriesTheSwappedSkill()
+    {
+        const string Listed = "Skills: alpha:a, alpha:p";
+        var relisted = "Skills: " + string.Join(", ", Enumerable.Range(1, 200).Select(i => $"plugin-{i:000}:skill"));
+        var skill = new MutableToolProvider("Skill") { Description = Listed };
+        var tokensAtRequest = new List<long>();
+        Harness h = null!;
+        await using var _ = h = new Harness(
+            call =>
+            {
+                tokensAtRequest.Add(h.Loop.ToolSchemaTokens);
+                return EchoThenDone(7)(call);
+            },
+            Options(CompactionMode.Compact),
+            _ => Window,
+            extraProvider: skill,
+            onCheckpointActivated: (_, _) =>
+            {
+                skill.Description = relisted; // what a rotation's PATCH + re-list leaves the provider serving
+                return ValueTask.FromResult(true);
+            }
+        );
+        var startTokens = h.Loop.ToolSchemaTokens;
+
+        var completed = await h.RunAsync("start");
+
+        completed.IsError.Should().BeFalse(completed.ErrorMessage);
+        h.Publisher.Payloads<CompactionPayload>(LifecycleEventTypes.CompactionApplied).Should().ContainSingle();
+        (await h.StoredRowsAsync())
+            .OfType<CompactionCheckpointMessage>()
+            .Single()
+            .Trigger.Should()
+            .Be(CompactionTrigger.Preemptive, "an automatic compaction, not a manual one");
+        var next = h.Agent.Requests.FindIndex(HasEnvelope);
+        next.Should().BeInRange(1, h.Agent.Requests.Count - 2, "requests of this one run went out before and after it");
+        h.Agent.ToolsWire.Take(next).Should().OnlyContain(w => w.Contains($"Skill|{Listed}"));
+        h.Agent.ToolsWire.Skip(next).Should().OnlyContain(w => w.Contains($"Skill|{relisted}"));
+        tokensAtRequest.Take(next).Should().OnlyContain(t => t == startTokens);
+        tokensAtRequest
+            .Skip(next)
+            .Should()
+            .OnlyContain(
+                t =>
+                    t
+                    == startTokens
+                        + CompactionTokenEstimate.EstimateText(relisted)
+                        - CompactionTokenEstimate.EstimateText(Listed),
+                "the estimate of the request after the activation already counts the new Skill text"
+            );
+    }
+
+    // A child inherits the root's setup, hook included. Its compaction reports the child's own thread and agent id,
+    // and only the calls in the child's rows, though parent and child share one store (as the sample host does).
+    [Fact]
+    public async Task CheckpointHook_ChildCompaction_ReportsTheChildThread_AndOnlyItsOwnCalls()
+    {
+        var activations = new System.Collections.Concurrent.ConcurrentQueue<CheckpointActivation>();
+        var childDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var child = new ScriptedAgent(call =>
+        {
+            if (call <= 14)
+            {
+                return
+                [
+                    new ToolCallMessage
+                    {
+                        ToolCallId = $"child-tc-{call}",
+                        FunctionName = "Echo",
+                        FunctionArgs = "{}",
+                        Role = Role.Assistant,
+                    },
+                ];
+            }
+
+            childDone.TrySetResult();
+            return [new TextMessage { Text = "child done", Role = Role.Assistant }];
+        });
+        var shared = new InMemoryConversationStore();
+        var subAgents = new SubAgentOptions
+        {
+            Templates = new Dictionary<string, SubAgentTemplate>(StringComparer.Ordinal)
+            {
+                ["worker"] = new SubAgentTemplate { SystemPrompt = "You work.", AgentFactory = () => child },
+            },
+            DefaultConversationStoreFactory = _ => shared,
+        };
+        await using var h = new Harness(
+            EchoThenDone(2),
+            Options(CompactionMode.Compact),
+            _ => Window,
+            store: shared,
+            subAgentOptions: subAgents,
+            onCheckpointActivated: (activation, _) =>
+            {
+                activations.Enqueue(activation);
+                return ValueTask.FromResult(false);
+            }
+        );
+        (await h.RunAsync("start")).IsError.Should().BeFalse();
+        activations.Should().BeEmpty("guard: two parent tool turns stay under the band");
+
+        var receipt = await h.Loop.SubAgentManager!.SpawnAsync("worker", "go", runInBackground: true);
+        await childDone.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        using var doc = System.Text.Json.JsonDocument.Parse(receipt);
+        var agentId = doc.RootElement.GetProperty("agent_id").GetString()!;
+        var childThread = SubAgentThreadIds.For(Thread, agentId);
+        activations.Should().NotBeEmpty("fourteen child tool turns cross the compact band");
+        activations.Should().OnlyContain(a => a.ThreadId == childThread && a.AgentId == agentId);
+        var rows = (await shared.LoadMessagesAsync(childThread))
+            .Select(p => (Seq: p.Seq!.Value, Message: MessagePersistenceConverter.FromPersistedMessage(p)))
+            .ToList();
+        foreach (var activation in activations)
+        {
+            activation
+                .ToolCalls.Select(c => c.Call.ToolCallId)
+                .Should()
+                .Equal(
+                    rows.Where(r => r.Seq < activation.CheckpointSeq)
+                        .SelectMany(r => ToolRows.CallsOf(r.Message).Select(call => call.ToolCallId)),
+                    "the child's own rows, never the parent's tc-1 and tc-2"
+                )
+                .And.OnlyContain(id => id!.StartsWith("child-tc-", StringComparison.Ordinal));
+        }
+    }
+
+    /// <summary>One tool whose description a hook can change between requests, as a host's rotation does.</summary>
+    private sealed class MutableToolProvider(string name = "Notes") : IFunctionProvider
+    {
+        public string Description { get; set; } = "Keeps notes for the task.";
+
+        public string ProviderName => "MutableTools";
+
+        public int Priority => 100;
+
+        public IEnumerable<FunctionDescriptor> GetFunctions()
+        {
+            yield return new FunctionDescriptor
+            {
+                Contract = new FunctionContract
+                {
+                    Name = name,
+                    Description = Description,
+                    Parameters = [],
+                },
+                Handler = (_, _, _) => Task.FromResult<ToolHandlerResult>(ToolHandlerResult.FromText("noted")),
+                ProviderName = ProviderName,
+            };
+        }
     }
 }

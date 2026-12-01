@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using AchieveAi.LmDotnetTools.GithubCopilotProvider.Models;
 using AchieveAi.LmDotnetTools.LmCore.Agents;
 using AchieveAi.LmDotnetTools.LmCore.Core;
 using AchieveAi.LmDotnetTools.LmCore.Identity;
@@ -9,10 +10,12 @@ using AchieveAi.LmDotnetTools.LmMultiTurn.SubAgents;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Triggers;
 using AchieveAi.LmDotnetTools.LmMultiTurn.UsageAccounting;
 using AchieveAi.LmDotnetTools.LmTestUtils;
+using LmStreaming.Sample.Identity;
 using LmStreaming.Sample.Services;
 using LmStreaming.Sample.Tests.Agents;
 using LmStreaming.Sample.Tests.Services;
 using LmStreaming.Sample.Tests.TestDoubles;
+using Microsoft.Extensions.Configuration;
 
 namespace LmStreaming.Sample.Tests.Controllers;
 
@@ -36,6 +39,7 @@ public class ConversationsControllerTests
         ConversationStatusResolver? statusResolver = null,
         SandboxSessionRegistry? sandboxSessionRegistry = null,
         SandboxEnvApplier? envApplier = null,
+        ConversationAuthorizer? authorizer = null,
         LmStreaming.Sample.Configuration.WorkflowPublicationOptions? workflowPublication = null
     )
     {
@@ -49,7 +53,7 @@ public class ConversationsControllerTests
                 ?? new ConversationStatusResolver(store, store as IRunLedgerStore ?? new InMemoryConversationStore()),
             TimeProvider.System,
             new WorkflowRunRegistry(),
-            TestAuthorizers.Disabled(),
+            authorizer ?? TestAuthorizers.Disabled(),
             NullLogger<ConversationsController>.Instance,
             NullLogger<AgentHierarchyService>.Instance,
             new SubAgentScanCoverageCache(),
@@ -71,6 +75,61 @@ public class ConversationsControllerTests
             .Setup(m => m.GetModeAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync((string modeId, CancellationToken _) => SystemChatModes.GetById(modeId));
         return modeStore.Object;
+    }
+
+    [Fact]
+    public async Task List_UsesOptionalListingRowsWithoutFullMetadataReads()
+    {
+        var store = new Mock<IConversationStore>(MockBehavior.Strict);
+        var listing = store.As<IConversationListingStore>();
+        listing
+            .Setup(s =>
+                s.ListConversationRowsAsync(
+                    It.Is<IReadOnlySet<string>>(keys =>
+                        keys.SetEquals(
+                            new[]
+                            {
+                                "title",
+                                "preview",
+                                MultiTurnAgentPool.ProviderPropertyKey,
+                                MultiTurnAgentPool.WorkspacePropertyKey,
+                                MultiTurnAgentPool.ModePropertyKey,
+                                ConversationLineage.PropertyKey,
+                                ConversationClientTools.PropertyKey,
+                            }
+                        )
+                    ),
+                    null,
+                    30,
+                    0,
+                    It.IsAny<ConversationListOptions>(),
+                    It.IsAny<CancellationToken>()
+                )
+            )
+            .ReturnsAsync([
+                new ConversationListingRow
+                {
+                    ThreadId = "canonical",
+                    LastUpdated = 42,
+                    Properties = new Dictionary<string, string?>
+                    {
+                        ["title"] = "Projected title",
+                        ["preview"] = "Projected preview",
+                        [ConversationLineage.PropertyKey] = """{"schema_version":1,"deleted_at":5}""",
+                    },
+                },
+            ]);
+        await using var pool = CreatePool();
+        var controller = CreateController(store.Object, pool, ModeStoreResolvingSystemModes());
+        var response = Assert.IsType<OkObjectResult>(await controller.List(includeDeleted: true));
+        var row = Assert.IsType<List<ConversationSummary>>(response.Value).Single();
+        row.ThreadId.Should().Be("canonical");
+        row.Title.Should().Be("Projected title");
+        row.Preview.Should().Be("Projected preview");
+        row.Deleted.Should().BeTrue("the lineage is read off the projected listing row");
+        row.CanShare.Should().BeTrue();
+        listing.VerifyAll();
+        store.VerifyNoOtherCalls();
     }
 
     [Fact]
@@ -289,6 +348,97 @@ public class ConversationsControllerTests
         // deferred call) is simply gone.
         pool.TryGet(threadId, out _).Should().BeFalse();
         pool.GetAgentMode(threadId).Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task Delete_CallerCancellation_StopsBeforeCommitAndFinishesAfterAnEmptyRegistryCommits(
+        bool callerCancels,
+        bool hostHasRegistry
+    )
+    {
+        const string threadId = "thread-delete-without-registry";
+        var backing = new InMemoryConversationStore();
+        var metadata = new ThreadMetadata { ThreadId = threadId, LastUpdated = 1 };
+        var message = MessagePersistenceConverter.ToPersistedMessage(
+            new TextMessage { Role = Role.User, Text = "Keep unless deleted" },
+            threadId,
+            "run-1"
+        );
+        await backing.SaveMetadataAsync(threadId, metadata);
+        await backing.AppendMessagesAsync(threadId, [message]);
+        var persisted = (await backing.LoadMessagesAsync(threadId)).Should().ContainSingle().Which;
+
+        using var caller = new CancellationTokenSource();
+        var store = new Mock<IConversationStore>(MockBehavior.Strict);
+        store
+            .Setup(s => s.LoadMetadataAsync(threadId, It.IsAny<CancellationToken>()))
+            .Returns(
+                async (string id, CancellationToken token) =>
+                {
+                    var loaded = await backing.LoadMetadataAsync(id, token);
+                    if (callerCancels && !hostHasRegistry)
+                    {
+                        await caller.CancelAsync();
+                    }
+
+                    return loaded;
+                }
+            );
+        store
+            .Setup(s => s.ListThreadsAsync(int.MaxValue, 0, null, It.IsAny<CancellationToken>()))
+            .Returns(
+                async (int limit, int offset, ConversationListOptions? options, CancellationToken token) =>
+                {
+                    // With the registry configured, this lookup begins only after its delete has committed.
+                    if (callerCancels && hostHasRegistry)
+                    {
+                        await caller.CancelAsync();
+                    }
+
+                    token.ThrowIfCancellationRequested();
+                    return await backing.ListThreadsAsync(limit, offset, options, token);
+                }
+            );
+        store
+            .Setup(s => s.DeleteThreadAsync(threadId, It.IsAny<CancellationToken>()))
+            .Returns((string id, CancellationToken token) => backing.DeleteThreadAsync(id, token));
+        await using var pool = CreatePool();
+        using var workspace = hostHasRegistry ? new SandboxEnvTestSupport.TempWorkspaceBase() : null;
+        await using var registry = workspace is null
+            ? null
+            : SandboxEnvTestSupport.CreateRegistry(workspace.Path, out _);
+        var controller = CreateController(
+            store.Object,
+            pool,
+            ModeStoreResolvingSystemModes(),
+            sandboxSessionRegistry: registry
+        );
+
+        if (callerCancels && !hostHasRegistry)
+        {
+            await FluentActions
+                .Awaiting(() => controller.Delete(threadId, caller.Token))
+                .Should()
+                .ThrowAsync<OperationCanceledException>();
+            store.Verify(s => s.DeleteThreadAsync(threadId, It.IsAny<CancellationToken>()), Times.Never);
+            (await backing.LoadMetadataAsync(threadId)).Should().BeEquivalentTo(metadata);
+            (await backing.LoadMessagesAsync(threadId))
+                .Should()
+                .ContainSingle()
+                .Which.Should()
+                .BeEquivalentTo(persisted);
+        }
+        else
+        {
+            (await controller.Delete(threadId, caller.Token)).Should().BeOfType<NoContentResult>();
+            caller.IsCancellationRequested.Should().Be(callerCancels);
+            store.Verify(s => s.ListThreadsAsync(int.MaxValue, 0, null, It.IsAny<CancellationToken>()), Times.Once);
+            (await backing.LoadMetadataAsync(threadId)).Should().BeNull();
+            (await backing.LoadMessagesAsync(threadId)).Should().BeEmpty();
+        }
     }
 
     [Fact]
@@ -544,12 +694,43 @@ public class ConversationsControllerTests
     /// nothing anywhere to notice. The same reasoning covers the paging bounds - a negative offset
     /// that quietly became zero would serve page 1 while the client believed it had gone backwards.
     /// </remarks>
+    [Fact]
+    public async Task List_AllowsOneThousandSummariesWithoutIncludingAgentOwnedThreads()
+    {
+        var store = new InMemoryConversationStore();
+        for (var index = 0; index < 1001; index++)
+        {
+            var threadId = $"thread-{index:D4}";
+            await store.SaveMetadataAsync(threadId, new ThreadMetadata { ThreadId = threadId, LastUpdated = index });
+        }
+
+        await store.SaveMetadataAsync(
+            "subagent-newer",
+            new ThreadMetadata { ThreadId = "subagent-newer", LastUpdated = 10_000 }
+        );
+        await using var pool = CreatePool();
+        var controller = CreateController(store, pool, ModeStoreResolvingSystemModes());
+
+        var first = await controller.List(limit: 1000) as OkObjectResult;
+        var second = await controller.List(limit: 1000, offset: 1000) as OkObjectResult;
+
+        first.Should().NotBeNull();
+        second.Should().NotBeNull();
+        var page = ((IEnumerable<ConversationSummary>)first!.Value!).ToList();
+        page.Should().HaveCount(1000);
+        page.Should().OnlyContain(summary => !SubAgentSummary.IsAgentOwnedThreadId(summary.ThreadId));
+        page.Select(summary => summary.ThreadId)
+            .Concat(((IEnumerable<ConversationSummary>)second!.Value!).Select(summary => summary.ThreadId))
+            .Should()
+            .Equal(Enumerable.Range(0, 1001).Reverse().Select(index => $"thread-{index:D4}"));
+    }
+
     [Theory]
     [InlineData(30, 0, "lastUsedish")]
     [InlineData(30, 0, "createdAt")]
     [InlineData(30, -1, null)]
     [InlineData(0, 0, null)]
-    [InlineData(101, 0, null)]
+    [InlineData(1001, 0, null)]
     public async Task List_ReturnsBadRequest_ForAnUnusableQuery(int limit, int offset, string? sort)
     {
         var store = new InMemoryConversationStore();
@@ -716,7 +897,7 @@ public class ConversationsControllerTests
     /// single <c>AskUserQuestion</c> tool call, parking a deferred placeholder and ending the run.
     /// Patterned on <c>ChatWebSocketManagerClientToolResultTests.CreatePoolWithParkedAskUserQuestionAsync</c>.
     /// </summary>
-    private static async Task<MultiTurnAgentPool> CreatePoolWithParkedAskUserQuestionAsync(
+    internal static async Task<MultiTurnAgentPool> CreatePoolWithParkedAskUserQuestionAsync(
         string threadId,
         string toolCallId
     )
@@ -824,6 +1005,7 @@ public class ConversationsControllerTests
             )
             .Returns(() => Task.FromResult(ToAsyncEnumerable(childAskCall)));
 
+        var parentRunStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var parentAgent = new Mock<IStreamingAgent>();
         parentAgent
             .Setup(a =>
@@ -833,7 +1015,11 @@ public class ConversationsControllerTests
                     It.IsAny<CancellationToken>()
                 )
             )
-            .Returns(() => Task.FromResult(ToAsyncEnumerable()));
+            .Returns(() =>
+            {
+                _ = parentRunStarted.TrySetResult();
+                return Task.FromResult(ToAsyncEnumerable());
+            });
 
         var subAgentOptions = new SubAgentOptions
         {
@@ -875,12 +1061,26 @@ public class ConversationsControllerTests
         using var doc = JsonDocument.Parse(spawnJson);
         var agentId = doc.RootElement.GetProperty("agent_id").GetString()!;
 
-        using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        // Longer than both 30 s waits below together, so a wait that never holds fails with its own
+        // named timeout rather than as an anonymous cancellation of this token.
+        using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(65));
         await WaitUntilChildAwaitingQuestionAsync(loop.SubAgentManager!, agentId, ct.Token);
         await Wait.UntilAsync(
             () => !pool.IsRunInProgress(threadId),
             "the parent notification turn settled before testing the pending-question guard",
             TimeSpan.FromSeconds(10),
+            TimeSpan.FromMilliseconds(20),
+            cancellationToken: ct.Token
+        );
+
+        // The parked background child also relays "[AwaitingAnswer]" to the primary, which starts a
+        // short primary run. Wait for that run to start and finish, or SwitchMode can land inside it
+        // and the run-in-progress guard answers before the pending-question guard under test.
+        await parentRunStarted.Task.WaitAsync(ct.Token);
+        await Wait.UntilAsync(
+            () => !pool.GetRunStateInfo(threadId).IsInProgress,
+            "the primary finished the run the child's [AwaitingAnswer] relay started",
+            TimeSpan.FromSeconds(30),
             TimeSpan.FromMilliseconds(20),
             cancellationToken: ct.Token
         );
@@ -945,12 +1145,74 @@ public class ConversationsControllerTests
         response.SpawnSuppression.Should().BeTrue();
         response.ActionToolSuppression.Should().BeTrue();
         response.MessageIdempotency.Should().Be(supportsIdempotency);
+        response.ModelFallbackSourceProviders.Should().BeEmpty();
         // No sandbox registry is wired into this controller, so nothing here could apply env to a
         // session. It used to report true regardless — a claim about the BUILD rather than about the
         // running gateway, which is what a client gates its env editors on. See
         // GetCapabilities_SandboxEnv_FollowsTheRegistrysObservedGatewaySupport below for the pair
         // that pins both answers.
         response.SandboxEnv.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task GetCapabilities_ReportsResponsesPricingOnlyWhenBothGpt62EntriesAreConfigured()
+    {
+        await using var pool = CreatePool();
+        var controller = CreateController(new InMemoryConversationStore(), pool, Mock.Of<IChatModeStore>());
+        var pricing = new Mock<IPricingResolver>();
+        var rate = new ModelPricing
+        {
+            ModelId = "gpt-6.2-sol",
+            PromptPerMillion = 2m,
+            CompletionPerMillion = 10m,
+            ResponsesCacheWrite30mPerMillion = 2.5m,
+            ResponsesCacheWrite12hPerMillion = 5m,
+            UnobservedCacheWritesFromInputTokens = 1024,
+        };
+        pricing.Setup(r => r.Resolve("gpt-6.2-sol")).Returns(rate);
+        ReadCapabilities(controller.GetCapabilities(pricing.Object)).ResponsesCacheWritePricing.Should().BeFalse();
+
+        pricing.Setup(r => r.Resolve("gpt-6.2-astra")).Returns(rate with { ModelId = "gpt-6.2-astra" });
+        ReadCapabilities(controller.GetCapabilities(pricing.Object)).ResponsesCacheWritePricing.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task GetCapabilities_ReportsConfiguredSourcesWithAvailableTargets()
+    {
+        await using var pool = CreatePool();
+        var registry = new ProviderRegistry(
+            new FakeFileSystemProbe(),
+            () => false,
+            [
+                new CopilotModelInfo(
+                    "gpt-6.2-astra",
+                    "GPT-6.2 Astra",
+                    CopilotModelVendor.OpenAI,
+                    CopilotModelTransport.Responses
+                ),
+            ],
+            copilotTokenAvailable: () => true
+        );
+        var controller = CreateController(
+            new InMemoryConversationStore(),
+            pool,
+            Mock.Of<IChatModeStore>(),
+            providerRegistry: registry
+        );
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(
+                new Dictionary<string, string?>
+                {
+                    ["LmStreaming:ModelFallback:gpt-6.2-astra:0"] = "test",
+                    ["LmStreaming:ModelFallback:gpt-6.2-sol:0"] = "unknown-provider",
+                    ["LmStreaming:ModelFallback:gpt-6.2-luna:0"] = "test",
+                }
+            )
+            .Build();
+
+        var response = ReadCapabilities(controller.GetCapabilities(configuration: configuration));
+
+        response.ModelFallbackSourceProviders.Should().Equal("gpt-6.2-astra", "gpt-6.2-luna");
     }
 
     /// <summary>
@@ -1285,7 +1547,7 @@ public class ConversationsControllerTests
     [Theory]
     [InlineData(".worktrees/Nova-0", ".worktrees/Nova-0")]
     [InlineData("./.worktrees//Nova-1/", ".worktrees/Nova-1")]
-    [InlineData(".", null)]
+    [InlineData(".", ".")]
     [InlineData(null, null)]
     public async Task Provision_PersistsNormalizedConversationCwdWithoutChangingWorkspace(string? cwd, string? expected)
     {
@@ -1293,19 +1555,23 @@ public class ConversationsControllerTests
         await using var pool = CreatePool();
         var workspaces = new Mock<IWorkspaceStore>();
         workspaces.Setup(w => w.GetAsync("ws-1", It.IsAny<CancellationToken>())).ReturnsAsync(TestWorkspace("ws-1"));
+        // An explicit working directory needs a sandbox mode and a host sandbox registry.
+        using var workspace = new SandboxEnvTestSupport.TempWorkspaceBase();
+        await using var registry = SandboxEnvTestSupport.CreateRegistry(workspace.Path, out _);
         var controller = CreateController(
             store,
             pool,
             ModeStoreResolvingSystemModes(),
             workspaceStore: workspaces.Object,
-            providerRegistry: new FakeProviderRegistry(defaultProviderId: "test", available: ["test"]).ToReal()
+            providerRegistry: new FakeProviderRegistry(defaultProviderId: "test", available: ["test"]).ToReal(),
+            sandboxSessionRegistry: registry
         );
         var result = await controller.Provision(
             new ProvisionConversationRequest
             {
                 WorkspaceId = "ws-1",
                 ProviderId = "test",
-                ModeId = SystemChatModes.DefaultModeId,
+                ModeId = SystemChatModes.WorkspaceAgentModeId,
                 WorkingDirectoryRelPath = cwd,
             },
             default
@@ -1728,6 +1994,158 @@ public class ConversationsControllerTests
 
         var readBack = await ConversationSubAgentModel.ReadAsync(store, threadId, CancellationToken.None);
         readBack.Should().BeNull();
+        (await ConversationClientTools.ReadDisabledAsync(store, threadId, CancellationToken.None))
+            .Should()
+            .BeFalse("a UI or legacy conversation keeps its client tools");
+    }
+
+    [Fact]
+    public async Task Provision_WithDisableClientTools_IsReadBackByTheAgentBuild()
+    {
+        // Same round trip as the sub-agent model: the assertion goes through the reader the agent build
+        // calls, so a flag stored and never read fails here.
+        var store = new InMemoryConversationStore();
+        await using var pool = CreatePool();
+        var workspaceStore = new Mock<IWorkspaceStore>();
+        workspaceStore
+            .Setup(w => w.GetAsync("ws-1", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(TestWorkspace("ws-1"));
+        var registry = new FakeProviderRegistry(defaultProviderId: "test", available: ["test"]).ToReal();
+
+        var controller = CreateController(
+            store,
+            pool,
+            ModeStoreResolvingSystemModes(),
+            workspaceStore: workspaceStore.Object,
+            providerRegistry: registry
+        );
+
+        var result = await controller.Provision(
+            new ProvisionConversationRequest
+            {
+                WorkspaceId = "ws-1",
+                ProviderId = "test",
+                ModeId = SystemChatModes.DefaultModeId,
+                DisableClientTools = true,
+            },
+            CancellationToken.None
+        );
+
+        var threadId = Assert
+            .IsType<ProvisionConversationResponse>(Assert.IsType<OkObjectResult>(result).Value)
+            .ThreadId;
+
+        (await ConversationClientTools.ReadDisabledAsync(store, threadId, CancellationToken.None)).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData(true, true, true)]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false)]
+    public async Task Provision_ReadOnlyEgress_IsStoredAndAcknowledged_OnlyForASandboxedThread(
+        bool readOnlyEgress,
+        bool sandboxMode,
+        bool hostHasRegistry
+    )
+    {
+        // The ack is the caller's only proof the host will enforce the flag, so a host that cannot give the
+        // thread a sandbox must refuse it rather than store a bit nothing enforces.
+        var store = new InMemoryConversationStore();
+        await using var pool = CreatePool();
+        using var baseDir = new SandboxEnvTestSupport.TempWorkspaceBase();
+        await using var sandbox = SandboxEnvTestSupport.CreateRegistry(baseDir.Path, out _);
+        var workspaceStore = new Mock<IWorkspaceStore>();
+        workspaceStore
+            .Setup(w => w.GetAsync("ws-1", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(TestWorkspace("ws-1"));
+        var controller = CreateController(
+            store,
+            pool,
+            ModeStoreResolvingSystemModes(),
+            workspaceStore: workspaceStore.Object,
+            providerRegistry: new FakeProviderRegistry(defaultProviderId: "test", available: ["test"]).ToReal(),
+            sandboxSessionRegistry: hostHasRegistry ? sandbox : null
+        );
+
+        var result = await controller.Provision(
+            new ProvisionConversationRequest
+            {
+                WorkspaceId = "ws-1",
+                ProviderId = "test",
+                ModeId = sandboxMode ? SystemChatModes.WorkspaceAgentModeId : SystemChatModes.DefaultModeId,
+                ReadOnlyEgress = readOnlyEgress,
+            },
+            CancellationToken.None
+        );
+
+        if (readOnlyEgress && !(sandboxMode && hostHasRegistry))
+        {
+            Assert
+                .IsType<BadRequestObjectResult>(result)
+                .Value.Should()
+                .BeEquivalentTo(new { code = "read_only_egress_unsupported" });
+            return;
+        }
+
+        var response = Assert.IsType<ProvisionConversationResponse>(Assert.IsType<OkObjectResult>(result).Value);
+        response.ReadOnlyEgressAccepted.Should().Be(readOnlyEgress);
+        response.ReadOnlyGitHubAccepted.Should().Be(readOnlyEgress);
+        (await ConversationReadOnlyEgress.ReadAsync(store, response.ThreadId)).Should().Be(readOnlyEgress);
+        (await store.LoadMetadataAsync(response.ThreadId))!
+            .Properties!.ContainsKey(ConversationReadOnlyEgress.PropertyKey)
+            .Should()
+            .Be(readOnlyEgress, "the flag is written only when true");
+    }
+
+    [Fact]
+    public async Task List_ReportsWhetherEachConversationWasProvisionedHeadless()
+    {
+        // Reviewd reuses a conversation only when this field says it has no client tools; a thread
+        // provisioned before the flag existed must read false so it is replaced, not continued.
+        var store = new InMemoryConversationStore();
+        await using var pool = CreatePool();
+        var workspaceStore = new Mock<IWorkspaceStore>();
+        workspaceStore
+            .Setup(w => w.GetAsync("ws-1", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(TestWorkspace("ws-1"));
+        var registry = new FakeProviderRegistry(defaultProviderId: "test", available: ["test"]).ToReal();
+        var controller = CreateController(
+            store,
+            pool,
+            ModeStoreResolvingSystemModes(),
+            workspaceStore: workspaceStore.Object,
+            providerRegistry: registry
+        );
+
+        async Task<string> ProvisionAsync(bool headless) =>
+            Assert
+                .IsType<ProvisionConversationResponse>(
+                    Assert
+                        .IsType<OkObjectResult>(
+                            await controller.Provision(
+                                new ProvisionConversationRequest
+                                {
+                                    WorkspaceId = "ws-1",
+                                    ProviderId = "test",
+                                    ModeId = SystemChatModes.DefaultModeId,
+                                    DisableClientTools = headless,
+                                },
+                                CancellationToken.None
+                            )
+                        )
+                        .Value
+                )
+                .ThreadId;
+
+        var headlessThread = await ProvisionAsync(headless: true);
+        var plainThread = await ProvisionAsync(headless: false);
+
+        var rows = Assert.IsType<List<ConversationSummary>>(
+            Assert.IsType<OkObjectResult>(await controller.List()).Value
+        );
+        rows.Single(r => r.ThreadId == headlessThread).ClientToolsDisabled.Should().BeTrue();
+        rows.Single(r => r.ThreadId == plainThread).ClientToolsDisabled.Should().BeFalse();
     }
 
     [Fact]
@@ -2489,6 +2907,8 @@ public class ConversationsControllerTests
         await store.UpsertRunLedgerAsync(
             new RunLedgerEntry(threadId, "run-ok", RunStatus.InProgress, ["input-ok"], now, now)
         );
+        // A live agent holds the conversation, so the store's in-progress row stands.
+        _ = pool.GetOrCreateAgent(threadId, SystemChatModes.GetById(SystemChatModes.DefaultModeId)!);
 
         var controller = CreateController(store, pool, ModeStoreResolvingSystemModes());
 
@@ -2499,6 +2919,50 @@ public class ConversationsControllerTests
         response.ThreadId.Should().Be(threadId);
         response.RunId.Should().Be("run-ok");
         response.Status.Should().Be(nameof(ConversationRunStatus.InProgress));
+    }
+
+    [Fact]
+    public async Task GetStatus_ReportsAnInProgressRun_AsInterrupted_WhenNoLiveAgentHoldsTheConversation()
+    {
+        // The host was killed mid-run, so the ledger row still says in progress. A review batch polled it
+        // for 15 hours.
+        var store = new InMemoryConversationStore();
+        await using var pool = CreatePool();
+        const string threadId = "thread-status-killed-host";
+        const string childThreadId = "subagent-status-killed-host-agent-1";
+        var now = DateTimeOffset.UtcNow;
+        foreach (var id in new[] { threadId, childThreadId })
+        {
+            await store.SaveMetadataAsync(
+                id,
+                new ThreadMetadata
+                {
+                    ThreadId = id,
+                    LastUpdated = 1,
+                    Properties = ImmutableDictionary<string, object>.Empty,
+                }
+            );
+            await store.UpsertRunLedgerAsync(
+                new RunLedgerEntry(id, $"run-{id}", RunStatus.InProgress, [$"input-{id}"], now, now)
+            );
+        }
+
+        var controller = CreateController(store, pool, ModeStoreResolvingSystemModes());
+
+        async Task<string> StatusAsync(string id, string? runId, string? inputId) =>
+            Assert
+                .IsType<ConversationStatusResponse>(
+                    Assert
+                        .IsType<OkObjectResult>(await controller.GetStatus(id, runId, inputId, CancellationToken.None))
+                        .Value
+                )
+                .Status;
+
+        (await StatusAsync(threadId, $"run-{threadId}", null)).Should().Be(nameof(ConversationRunStatus.Interrupted));
+        (await StatusAsync(threadId, null, $"input-{threadId}")).Should().Be(nameof(ConversationRunStatus.Interrupted));
+        (await StatusAsync(childThreadId, $"run-{childThreadId}", null))
+            .Should()
+            .Be(nameof(ConversationRunStatus.InProgress), "a sub-agent runs in its parent's loop, not the pool");
     }
 
     [Fact]
@@ -2585,6 +3049,49 @@ public class ConversationsControllerTests
             .Warning.Should()
             .BeNull("the loop and its trigger runtime were kept, so the wait is still armed");
         (await pool.HasArmedWaitAsync(threadId)).Should().BeTrue("and it really did survive");
+    }
+
+    // A recreate that also failed to stage the mode's skill tiers owes the caller BOTH warnings: one
+    // replacing the other would hide either the lost wait or the inert tiers. Both endpoints build the
+    // same text, so each one is pinned.
+    [Theory]
+    [InlineData("mode")]
+    [InlineData("provider")]
+    public async Task Switch_ReturnsTheArmedWaitThenTheTierSetupWarning_WhenBothApply(string endpoint)
+    {
+        var threadId = $"thread-wait-tiers-{endpoint}";
+        await using var pool = await CreatePoolWithArmedWaitAsync(threadId, servesSwitchInPlace: false);
+        var controller = CreateController(Mock.Of<IConversationStore>(), pool, ModeStoreResolvingSystemModes());
+        // Stands in for the agent factory, which notes on the request that the tiers did not fully take.
+        var httpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        httpContext.Items[ConversationsController.TierSetupWarningItem] = "The skill tiers did not take.";
+        controller.ControllerContext = new ControllerContext { HttpContext = httpContext };
+
+        var result =
+            endpoint == "mode"
+                ? await controller.SwitchMode(
+                    threadId,
+                    new SwitchModeRequest { ModeId = "math-helper" },
+                    CancellationToken.None
+                )
+                : await controller.SwitchProvider(
+                    threadId,
+                    new SwitchProviderRequest { ProviderId = "test" },
+                    CancellationToken.None
+                );
+
+        var warning = Assert.IsType<OkObjectResult>(result).Value switch
+        {
+            SwitchModeResponse mode => mode.Warning,
+            SwitchProviderResponse provider => provider.Warning,
+            var other => throw new InvalidOperationException($"Unexpected switch response {other}."),
+        };
+        warning
+            .Should()
+            .Be(
+                "A pending Wait was armed on this conversation; it was discarded when the agent was recreated for the switch. The skill tiers did not take.",
+                "both apply, so the caller is told both: the discarded wait first, then the tier warning, one space apart"
+            );
     }
 
     [Fact]

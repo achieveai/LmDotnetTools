@@ -311,9 +311,12 @@ internal sealed class ReviewWorkflowInvoker(
                     systemPromptAppendix: null,
                     options.SubAgentModelId,
                     options.ToolAssistedReasoningEffort,
+                    prepared.WorkingDirectoryRelPath,
+                    disableClientTools: false,
+                    readOnlyEgress: false,
+                    dedicatedSandbox: false,
                     ct,
-                    options.WorkspaceEnv,
-                    prepared.WorkingDirectoryRelPath
+                    options.WorkspaceEnv
                 )
                 .ConfigureAwait(false);
             binding = new(

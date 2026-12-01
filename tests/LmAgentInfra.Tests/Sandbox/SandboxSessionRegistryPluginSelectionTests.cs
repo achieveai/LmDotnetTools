@@ -6,6 +6,7 @@ using AchieveAi.LmDotnetTools.LmAgentInfra.Auth;
 using AchieveAi.LmDotnetTools.LmAgentInfra.Sandbox;
 using AchieveAi.LmDotnetTools.Sandbox;
 using Microsoft.Extensions.Logging.Abstractions;
+using Xunit.Abstractions;
 
 namespace AchieveAi.LmDotnetTools.LmAgentInfra.Tests.Sandbox;
 
@@ -16,61 +17,52 @@ namespace AchieveAi.LmDotnetTools.LmAgentInfra.Tests.Sandbox;
 /// observe changes until every candidate exists, and a failure anywhere before the swap leaves the
 /// original sessions serving traffic.
 /// </summary>
-public class SandboxSessionRegistryPluginSelectionTests
+public class SandboxSessionRegistryPluginSelectionTests(ITestOutputHelper output)
 {
+    private readonly ITestOutputHelper _output = output;
+
     private const string GatewayBaseUrl = "http://localhost:3000";
 
     /// <summary>The gateway header carrying the calling app's identity, stamped by the SDK client.</summary>
     private const string AppIdHeader = "X-Sbx-App-Id";
 
     [Fact]
-    public async Task Review_session_denies_provider_egress_without_changing_other_workspaces()
+    public async Task ConfiguredPluginMountsReachInitialAndReplacementSandboxCreates()
     {
-        await using var registry = CreateRegistryWithFakeGateway(out var gateway);
-        var review = await registry.GetOrCreateSessionAsync(new WorkspaceRef("review") { BlockProviderEgress = true });
-        var ordinary = await registry.GetOrCreateSessionAsync(new WorkspaceRef("ordinary"));
-        review.BlockProviderEgress.Should().BeTrue();
-        ordinary.BlockProviderEgress.Should().BeFalse();
-        var creates = gateway.Requests.Where(r => r.Method == HttpMethod.Post).ToArray();
-        creates[0].Body.Should().Contain("workflow-deny-github").And.Contain("workflow-deny-ado");
-        creates[1].Body.Should().NotContain("workflow-deny-");
-        using var payload = JsonDocument.Parse(creates[0].Body!);
-        foreach (var rule in payload.RootElement.GetProperty("network").GetProperty("rules").EnumerateArray())
-        {
-            rule.GetProperty("action").GetString().Should().Be("deny");
-            rule.GetProperty("priority").GetInt32().Should().Be(0);
-            rule.GetProperty("hosts").GetArrayLength().Should().BeGreaterThan(0);
-            rule.GetProperty("methods").GetArrayLength().Should().Be(0);
-            rule.GetProperty("ports").GetArrayLength().Should().Be(0);
-            rule.TryGetProperty("auth_provider", out _).Should().BeFalse();
-        }
-    }
-
-    [Fact]
-    public async Task Existing_unrestricted_session_cannot_be_reused_as_a_review_session()
-    {
-        await using var registry = CreateRegistryWithFakeGateway(out var gateway);
-        var ordinary = await registry.GetOrCreateSessionAsync(new WorkspaceRef("shared"));
-        var review = await registry.GetOrCreateSessionAsync(new WorkspaceRef("shared") { BlockProviderEgress = true });
-        review.SessionId.Should().NotBe(ordinary.SessionId);
-        review.BlockProviderEgress.Should().BeTrue();
-        (await registry.GetOrCreateSessionAsync(new WorkspaceRef("shared"))).SessionId.Should().Be(ordinary.SessionId);
-        gateway.Requests.Count(r => r.Method == HttpMethod.Post).Should().Be(2);
-    }
-
-    [Fact]
-    public async Task Plugin_replacement_preserves_review_egress_restriction()
-    {
-        await using var registry = CreateRegistryWithFakeGateway(out var gateway);
-        await registry.GetOrCreateSessionAsync(new WorkspaceRef("review") { BlockProviderEgress = true });
-        var partition = registry.SnapshotPluginSelectionPartitions("review").Single();
-        var candidate = await registry.CreatePluginSelectionCandidateAsync(
-            new WorkspaceRef("review"),
-            partition,
-            default
+        await using var registry = CreateRegistryWithFakeGateway(
+            out var gateway,
+            pluginMounts:
+            [
+                new SandboxPluginMountOptions
+                {
+                    Path = "sandbox-apps",
+                    Name = "sandbox-apps",
+                    Origin = "global",
+                },
+            ]
         );
-        candidate.BlockProviderEgress.Should().BeTrue();
-        gateway.Requests.Last(r => r.Method == HttpMethod.Post).Body.Should().Contain("workflow-deny-github");
+        _ = await registry.GetOrCreateSessionAsync(new WorkspaceRef("ws-1"));
+        var partition = registry.SnapshotPluginSelectionPartitions("ws-1").Single();
+        _ = await registry.CreatePluginSelectionCandidateAsync(
+            new WorkspaceRef("ws-1", PluginSelection: [new SandboxPluginRef("official", "code-review")]),
+            partition,
+            CancellationToken.None
+        );
+
+        var creates = gateway
+            .Requests.Where(call =>
+                call.Method == HttpMethod.Post && call.Path.EndsWith("/sandboxes", StringComparison.Ordinal)
+            )
+            .ToArray();
+        creates.Should().HaveCount(2);
+        foreach (var create in creates)
+        {
+            using var document = JsonDocument.Parse(create.Body!);
+            var mount = document.RootElement.GetProperty("plugins")[0];
+            mount.GetProperty("path").GetString().Should().Be("sandbox-apps");
+            mount.GetProperty("name").GetString().Should().Be("sandbox-apps");
+            mount.GetProperty("origin").GetString().Should().Be("global");
+        }
     }
 
     [Fact]
@@ -219,7 +211,7 @@ public class SandboxSessionRegistryPluginSelectionTests
         elapsed.Stop();
 
         snapshot.Partitions.Should().ContainSingle().Which.Key.AppId.Should().Be("app-a");
-        snapshot.Unsettled.Should().ContainSingle().Which.Should().Be(("ws-1", "app-b", null, false));
+        snapshot.Unsettled.Should().ContainSingle().Which.Should().Be(("ws-1", "app-b", false, null));
         elapsed.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(1), "a zero budget must not wait at all");
 
         gateway.ReleaseCreates();
@@ -286,6 +278,67 @@ public class SandboxSessionRegistryPluginSelectionTests
             .TryGetSessionById(partition.Session.SessionId, out _)
             .Should()
             .BeTrue("the live session must survive candidate creation untouched");
+    }
+
+    [Fact]
+    public async Task CreatePluginSelectionCandidateAsync_ReadOnlyPartition_CreatesAReadOnlyCandidate()
+    {
+        // The migration's ref comes from the workspace catalog, which has no read-only bit. Without the pin a
+        // plugin change would swap a full-write sandbox into the judge's read-only slot.
+        await using var registry = CreateRegistryWithFakeGateway(out _);
+        _ = await registry.GetOrCreateSessionAsync(new WorkspaceRef("ws-1", ReadOnlyEgress: true));
+        var partition = registry.SnapshotPluginSelectionPartitions("ws-1").Single();
+        partition.Key.ReadOnlyEgress.Should().BeTrue();
+
+        var candidate = await registry.CreatePluginSelectionCandidateAsync(
+            new WorkspaceRef("ws-1", PluginSelection: [new SandboxPluginRef("official", "code-review")]),
+            partition,
+            CancellationToken.None
+        );
+
+        candidate.ReadOnlyEgress.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task CreatePluginSelectionCandidateAsync_DedicatedPartition_KeepsItsOwnerAndItsJail()
+    {
+        // The migration's ref comes from the workspace catalog, which knows neither the owning conversation nor its
+        // directory. Unpinned, a plugin change would swap a sandbox writable everywhere into a review's jailed slot.
+        await using var registry = CreateRegistryWithFakeGateway(out var gateway);
+        _ = await registry.GetOrCreateSessionAsync(
+            new WorkspaceRef("ws-1", WorkingDir: "slots/r-1/PRs/r-7", OwnerThreadId: "thread-a")
+        );
+        var partition = registry.SnapshotPluginSelectionPartitions("ws-1").Single();
+        partition.Key.OwnerThreadId.Should().Be("thread-a");
+
+        var candidate = await registry.CreatePluginSelectionCandidateAsync(
+            new WorkspaceRef("ws-1", PluginSelection: [new SandboxPluginRef("official", "code-review")]),
+            partition,
+            CancellationToken.None
+        );
+
+        candidate.OwnerThreadId.Should().Be("thread-a");
+        candidate.WorkspaceWorkingDir.Should().Be("slots/r-1/PRs/r-7");
+        JsonDocument
+            .Parse(gateway.Requests.Last(r => r.Method == HttpMethod.Post).Body!)
+            .RootElement.GetProperty("working_dir")
+            .GetString()
+            .Should()
+            .Be("slots/r-1/PRs/r-7");
+
+        // Committed: the owner's reusable slot now serves the candidate, still jailed, and the shared slot is
+        // untouched.
+        registry.SwapPluginSelectionSessions([(partition, candidate)]).Should().BeEmpty();
+        var committed = registry.TryGetExistingSession("ws-1", readOnlyEgress: false, ownerThreadId: "thread-a");
+        _output.WriteLine(
+            $"Owner thread-a: partition {partition.Session.SessionId} -> candidate {candidate.SessionId}; slot now "
+                + $"{committed?.SessionId} (owner {committed?.OwnerThreadId}, jail {committed?.WorkspaceWorkingDir}); "
+                + $"gateway calls: {string.Join(", ", gateway.Requests.Select(r => $"{r.Method} {r.Path}"))}"
+        );
+        committed.Should().BeSameAs(candidate);
+        committed!.OwnerThreadId.Should().Be("thread-a");
+        committed.WorkspaceWorkingDir.Should().Be("slots/r-1/PRs/r-7");
+        registry.TryGetExistingSession("ws-1", readOnlyEgress: false).Should().BeNull();
     }
 
     [Fact]
@@ -687,13 +740,19 @@ public class SandboxSessionRegistryPluginSelectionTests
         int failCreateAfter = int.MaxValue,
         bool failDelete = false,
         string? marketplaces = null,
-        bool omitPluginResolution = false
+        bool omitPluginResolution = false,
+        IReadOnlyList<SandboxPluginMountOptions>? pluginMounts = null
     )
     {
         var fake = new FakeGateway(failCreateAfter, failDelete, omitPluginResolution);
         gateway = fake;
 
-        var options = new SandboxGatewayOptions { BaseUrl = GatewayBaseUrl, Marketplaces = marketplaces };
+        var options = new SandboxGatewayOptions
+        {
+            BaseUrl = GatewayBaseUrl,
+            Marketplaces = marketplaces,
+            PluginMounts = pluginMounts?.ToList() ?? [],
+        };
         var lifetime = new SandboxGatewayLifetime(
             options,
             NullLogger<SandboxGatewayLifetime>.Instance,
@@ -834,9 +893,15 @@ public class SandboxSessionRegistryPluginSelectionTests
             }
 
             var resolution = omitPluginResolution ? string.Empty : ResolutionPrefix + RequestedField(body) + " }";
+            // Echoes a requested working directory, as the gateway does: the SDK refuses a create whose reply does
+            // not acknowledge it.
+            var workingDir =
+                body is not null && JsonDocument.Parse(body).RootElement.TryGetProperty("working_dir", out var dir)
+                    ? $", \"working_dir\": \"{dir.GetString()}\""
+                    : string.Empty;
             var responseBody = $$"""
                 { "session_id": "sess-{{created}}", "container_id": "c-{{created}}",
-                  "volumes": { "workspace": { "container_path": "/workspace", "read_only": false } }{{resolution}} }
+                  "volumes": { "workspace": { "container_path": "/workspace", "read_only": false{{workingDir}} } }{{resolution}} }
                 """;
             return new HttpResponseMessage(HttpStatusCode.OK)
             {

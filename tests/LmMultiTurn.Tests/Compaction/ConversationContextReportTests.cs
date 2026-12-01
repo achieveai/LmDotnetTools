@@ -40,7 +40,8 @@ public sealed class ConversationContextReportTests : IAsyncLifetime
         string agentId,
         long ordinal,
         long? measured = null,
-        bool? caching = true
+        bool? caching = true,
+        int? cacheTtlSeconds = null
     ) =>
         new()
         {
@@ -57,6 +58,7 @@ public sealed class ConversationContextReportTests : IAsyncLifetime
             WindowTokens = 200_000,
             ReserveTokens = 8_000,
             PromptCachingEnabled = caching,
+            PromptCacheTtlSeconds = cacheTtlSeconds,
             RowsInView = 10,
         };
 
@@ -148,6 +150,55 @@ public sealed class ConversationContextReportTests : IAsyncLifetime
 
         var reloaded = await ConversationContextReport.BuildAsync(_harness.Reopen(kind), Root, Roster(), options);
         reloaded.Should().BeEquivalentTo(report, o => o.Excluding(r => r.GeneratedAtUtc));
+    }
+
+    [Fact]
+    public async Task Build_ReportsTheSameUsage_FromSqliteCapabilityAndMetadataFallback()
+    {
+        var metadataStore = _harness.Open("memory");
+        var sqliteStore = _harness.Open("sqlite");
+        await SeedAsync(metadataStore);
+        await SeedAsync(sqliteStore);
+        var options = new ConversationContextReportOptions { TimeProvider = new FixedClock(T0.AddMinutes(1)) };
+
+        var fromMetadata = await ConversationContextReport.BuildAsync(metadataStore, Root, Roster(), options);
+        var fromCapability = await ConversationContextReport.BuildAsync(sqliteStore, Root, Roster(), options);
+
+        fromCapability.Should().BeEquivalentTo(fromMetadata);
+
+        var aggregateOnlyRecord = new UsageRecord
+        {
+            LogicalCallId = "legacy",
+            ProviderAttemptId = "legacy",
+            RootConversationId = "aggregate-only",
+            RequestedModel = "model-a",
+            InputTokens = 75,
+            OutputTokens = 25,
+            Revision = 50,
+        };
+        var aggregateOnly = ConversationUsageAggregate.Fold(
+            "aggregate-only",
+            [aggregateOnlyRecord],
+            50,
+            UsageCompleteness.Partial
+        );
+        await ConversationUsageProjection.SaveAsync(metadataStore, aggregateOnly);
+        await ConversationUsageProjection.SaveAsync(sqliteStore, aggregateOnly);
+
+        var aggregateOnlyMetadata = await ConversationContextReport.BuildAsync(
+            metadataStore,
+            "aggregate-only",
+            [],
+            options
+        );
+        var aggregateOnlyCapability = await ConversationContextReport.BuildAsync(
+            sqliteStore,
+            "aggregate-only",
+            [],
+            options
+        );
+        aggregateOnlyCapability.Should().BeEquivalentTo(aggregateOnlyMetadata);
+        aggregateOnlyCapability.Total.UsageCompleteness.Should().Be(UsageCompleteness.Partial);
     }
 
     [Fact]
@@ -274,6 +325,31 @@ public sealed class ConversationContextReportTests : IAsyncLifetime
 
         cold.Agents[0].CacheTemperature.Should().Be(CacheTemperature.Cold);
         cold.Agents[1].CacheTemperature.Should().Be(CacheTemperature.Unknown, "that loop sends without caching");
+    }
+
+    [Theory]
+    [InlineData(3600, CacheTemperature.Hot)]
+    [InlineData(null, CacheTemperature.Cold)]
+    public async Task CacheTemperature_AfterTenIdleMinutes_UsesTheLifetimeTheLoopRecorded(
+        int? cacheTtlSeconds,
+        CacheTemperature expected
+    )
+    {
+        var store = _harness.Open("memory");
+        await SeedAsync(store);
+        await ContextObservationProjection.RecordAsync(
+            store,
+            Observation(Root, "root", 4, cacheTtlSeconds: cacheTtlSeconds)
+        );
+
+        var report = await ConversationContextReport.BuildAsync(
+            store,
+            Root,
+            Roster(),
+            new ConversationContextReportOptions { TimeProvider = new FixedClock(DateTimeOffset.UtcNow.AddMinutes(10)) }
+        );
+
+        report.Agents[0].CacheTemperature.Should().Be(expected);
     }
 
     [Fact]

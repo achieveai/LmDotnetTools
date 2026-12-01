@@ -14,6 +14,7 @@ using AchieveAi.LmDotnetTools.LmMultiTurn.Persistence;
 using AchieveAi.LmDotnetTools.LmMultiTurn.SubAgents;
 using LmStreaming.Sample.Models;
 using LmStreaming.Sample.Persistence;
+using LmStreaming.Sample.Services;
 using Serilog.Context;
 
 namespace LmStreaming.Sample.WebSocket;
@@ -46,6 +47,12 @@ public sealed class ChatWebSocketManager
     /// pooled agent. See <see cref="Services.SandboxEnvApplier.ApplyForActivationAsync"/>.
     /// </summary>
     private readonly Services.SandboxEnvApplier _envApplier;
+
+    /// <summary>
+    /// Resolves an unloaded parent's persisted mode so a sub-agent tab can rebuild it (#868). Null leaves
+    /// that tab on the read-only persisted replay, as it was before.
+    /// </summary>
+    private readonly IChatModeStore? _modeStore;
     private readonly JsonSerializerOptions _jsonOptions;
     private readonly ILogger<ChatWebSocketManager> _logger;
 
@@ -80,6 +87,9 @@ public sealed class ChatWebSocketManager
     /// </summary>
     internal Func<string, CancellationToken, Task>? OutboundPumpGate { get; set; }
 
+    /// <summary>How long a refusal waits for the peer to answer its close before aborting the socket.</summary>
+    internal TimeSpan RefusalCloseTimeout { get; set; } = TimeSpan.FromSeconds(5);
+
     /// <summary>
     /// <c>$type</c> discriminator for an inbound frame resolving a previously-deferred client-hosted tool
     /// call (issue #246: <c>AskUserQuestion</c>/other client-tool answers). Recognized on BOTH the
@@ -96,7 +106,8 @@ public sealed class ChatWebSocketManager
         PendingAuthCoordinator pendingAuth,
         IConversationStore conversationStore,
         Services.SandboxEnvApplier envApplier,
-        ILogger<ChatWebSocketManager> logger
+        ILogger<ChatWebSocketManager> logger,
+        IChatModeStore? modeStore = null
     )
     {
         _agentPool = agentPool ?? throw new ArgumentNullException(nameof(agentPool));
@@ -106,8 +117,144 @@ public sealed class ChatWebSocketManager
         _conversationStore = conversationStore ?? throw new ArgumentNullException(nameof(conversationStore));
         _envApplier = envApplier ?? throw new ArgumentNullException(nameof(envApplier));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _modeStore = modeStore;
         _jsonOptions = JsonSerializerOptionsFactory.CreateForProduction();
     }
+
+    /// <summary>
+    /// Puts an unloaded root conversation back in the pool so a sub-agent tab opened on it reaches the
+    /// live sub-agent rather than its read-only transcript (#868). The rebuilt root registers its finished
+    /// sub-agents again while it starts, so this waits for it to be ready.
+    /// </summary>
+    /// <remarks>
+    /// A root that is already pooled is only waited for. Only a root that is not pooled, not a running
+    /// workflow, and has persisted metadata is rebuilt, in its persisted mode, as
+    /// <c>ConversationsController</c> does. A sub-agent parent is never pooled: it
+    /// is reached through its own parent's manager, which a follow-up rebuilds. Any failure is logged and
+    /// leaves the tab on the replay path it took before. The caller must hold write on the parent: the
+    /// rebuild freezes the pooled agent's owner to <paramref name="ownerUserId"/>.
+    /// </remarks>
+    private async Task RebuildUnloadedParentAsync(string parentThreadId, string? ownerUserId, CancellationToken ct)
+    {
+        if (_agentPool.TryGet(parentThreadId, out var pooled))
+        {
+            // A root pooled moments ago may still be restoring its sub-agents, so wait for its startup too.
+            if (pooled is IStartupReadinessAgent pooledStartup)
+            {
+                try
+                {
+                    await WaitUntilStartedAndReadyAsync(pooledStartup, ct);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(
+                        ex,
+                        "Pooled parent {ParentThreadId} did not become ready; its sub-agent tab may replay the transcript",
+                        parentThreadId
+                    );
+                }
+            }
+
+            return;
+        }
+
+        if (
+            _modeStore is null
+            || _workflowRunRegistry.TryGet(parentThreadId, out _)
+            || SubAgentThreadIds.TryGetAgentId(parentThreadId, out _)
+        )
+        {
+            return;
+        }
+
+        try
+        {
+            var metadata = await _conversationStore.LoadMetadataAsync(parentThreadId, ct);
+            if (metadata is null)
+            {
+                return;
+            }
+
+            var persistedModeId =
+                metadata.Properties?.TryGetValue(MultiTurnAgentPool.ModePropertyKey, out var modeObj) == true
+                    ? modeObj?.ToString()
+                    : null;
+            var mode =
+                await _modeStore.GetModeAsync(persistedModeId ?? SystemChatModes.DefaultModeId, ct)
+                ?? await _modeStore.GetModeAsync(SystemChatModes.DefaultModeId, ct);
+            if (mode is null)
+            {
+                _logger.LogWarning(
+                    "Could not resolve the mode of unloaded parent {ParentThreadId}; its sub-agent tab replays the transcript",
+                    parentThreadId
+                );
+                return;
+            }
+
+            _ = _agentPool.GetOrCreateAgent(
+                parentThreadId,
+                mode,
+                requestedProviderId: null,
+                requestResponseDumpFileName: null,
+                ownerUserId: ownerUserId
+            );
+            var agent = (
+                await _agentPool.EnsureCurrentAgentAsync(parentThreadId, ct: ct, ownerUserId: ownerUserId)
+            ).Agent;
+            if (agent is IStartupReadinessAgent startup)
+            {
+                await WaitUntilStartedAndReadyAsync(startup, ct);
+            }
+
+            _logger.LogInformation("Rebuilt unloaded parent {ParentThreadId} for a sub-agent tab", parentThreadId);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "Could not rebuild unloaded parent {ParentThreadId}; its sub-agent tab replays the transcript",
+                parentThreadId
+            );
+        }
+    }
+
+    /// <summary>
+    /// Waits for a freshly pooled agent's startup. The pool starts <c>RunAsync</c> on a worker thread, so
+    /// for a moment after <see cref="MultiTurnAgentPool.GetOrCreateAgent(string, AgentProfile, string?)"/>
+    /// returns there is no startup to wait for yet and <see cref="IStartupReadinessAgent.WaitUntilReadyAsync"/>
+    /// throws. Retried for <see cref="RebuildStartupTimeout"/> at most.
+    /// </summary>
+    private static async Task WaitUntilStartedAndReadyAsync(IStartupReadinessAgent agent, CancellationToken ct)
+    {
+        var deadline = DateTimeOffset.UtcNow + RebuildStartupTimeout;
+        while (true)
+        {
+            Task ready;
+            try
+            {
+                ready = agent.WaitUntilReadyAsync(ct);
+            }
+            catch (InvalidOperationException) when (DateTimeOffset.UtcNow < deadline)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(10), ct);
+                continue;
+            }
+
+            await ready.WaitAsync(RebuildStartupTimeout, ct);
+            return;
+        }
+    }
+
+    /// <summary>How long a sub-agent tab waits for an unloaded parent to start and restore its sub-agents.</summary>
+    private static readonly TimeSpan RebuildStartupTimeout = TimeSpan.FromSeconds(30);
 
     /// <summary>
     /// Handles a WebSocket connection for chat.
@@ -300,6 +447,20 @@ public sealed class ChatWebSocketManager
                 await SendAgentReleasedAsync(connection, recordWriter, cancellationToken);
                 return;
             }
+            catch (DedicatedSandboxModeUnsupportedException ex)
+            {
+                // A dedicated thread whose stored mode serves Mini Apps (a fork, or a mode edited after the
+                // thread took it): the factory refuses to build its agent. The REST routes answer this 409;
+                // without this catch the socket would close with no frame and the UI would just reconnect.
+                _logger.LogWarning(
+                    ex,
+                    "Connection setup for thread {ThreadId} refused: its mode is not allowed in a dedicated sandbox",
+                    threadId
+                );
+
+                await SendDedicatedModeUnsupportedErrorAsync(connection, ex, recordWriter, cancellationToken);
+                return;
+            }
 
             // Create linked cancellation for connection lifetime
             using var connectionCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -356,8 +517,10 @@ public sealed class ChatWebSocketManager
     /// Handles a WebSocket connection focused on a single FOCUSED child sub-agent: streams that
     /// child's live + replayed output to the client (via the manager's restart-spanning
     /// <see cref="SubAgentManager.SubscribeToAgentAcrossRestartsAsync"/> fed through
-    /// <see cref="PumpMessagesToClientAsync"/>) and relays inbound text frames to it in background mode.
-    /// Presentation-only — it never mutates the parent connection or drives agent execution.
+    /// <see cref="PumpMessagesToClientAsync"/>). For a caller who may write the parent it also relays
+    /// inbound text frames to the child in background mode, which starts a run, and rebuilds an unloaded
+    /// root parent first (#868); every other caller's frames are refused as <c>read_only</c>. It never
+    /// touches the parent's own connection.
     /// </summary>
     /// <param name="webSocket">The WebSocket connection.</param>
     /// <param name="parentThreadId">Thread id of the parent agent that owns the sub-agent.</param>
@@ -378,13 +541,26 @@ public sealed class ChatWebSocketManager
     /// legitimate callers.
     /// </para>
     /// </param>
+    /// <param name="mayWrite">
+    /// Whether the caller may write the parent (#868) - see
+    /// <see cref="LmStreaming.Sample.Identity.SubAgentSocketAdmission.MayWrite"/>. Only then are inbound
+    /// frames relayed to the child and an unloaded parent rebuilt; otherwise each inbound frame is
+    /// answered with a <c>read_only</c> error. REQUIRED for the same reason as
+    /// <paramref name="mayReplayPersistedTranscript"/>.
+    /// </param>
     /// <param name="cancellationToken">Cancellation token.</param>
+    /// <param name="ownerUserId">
+    /// The caller's user id, passed to the pool when an unloaded parent is rebuilt, exactly as the
+    /// primary <c>/ws</c> socket passes it (#399).
+    /// </param>
     public async Task HandleSubAgentConnectionAsync(
         System.Net.WebSockets.WebSocket webSocket,
         string parentThreadId,
         string agentId,
         bool mayReplayPersistedTranscript,
-        CancellationToken cancellationToken
+        bool mayWrite,
+        CancellationToken cancellationToken,
+        string? ownerUserId = null
     )
     {
         ArgumentNullException.ThrowIfNull(webSocket);
@@ -414,6 +590,11 @@ public sealed class ChatWebSocketManager
             System.Collections.Generic.IAsyncEnumerable<AchieveAi.LmDotnetTools.LmCore.Messages.IMessage>? stream =
                 null;
             SubAgentManager? subAgentManager = null;
+
+            if (mayWrite && mayReplayPersistedTranscript)
+            {
+                await RebuildUnloadedParentAsync(parentThreadId, ownerUserId, connectionCts.Token);
+            }
 
             if (
                 _agentPool.TryGet(parentThreadId, out var parentAgent)
@@ -483,7 +664,12 @@ public sealed class ChatWebSocketManager
                         parentThreadId
                     );
 
-                    await SendSubAgentUnavailableErrorAsync(connection, agentId, cancellationToken);
+                    await SendSubAgentUnavailableErrorAsync(
+                        connection,
+                        agentId,
+                        clientMessageId: null,
+                        cancellationToken
+                    );
                     return;
                 }
 
@@ -501,11 +687,12 @@ public sealed class ChatWebSocketManager
                 if (await connection.TrySendTextAsync(doneJson, connectionCts.Token))
                 {
                     // Keep the read-only socket open until the client disconnects (or shutdown cancels),
-                    // mirroring a completed shared-provider tab. Drain inbound frames without relaying.
+                    // mirroring a completed shared-provider tab. Nothing live to relay to, so each inbound
+                    // frame is refused rather than dropped.
                     await ReceiveTextMessagesAsync(
                         webSocket,
                         $"subagent-replay {agentId}",
-                        (_, _) => Task.CompletedTask,
+                        (frame, token) => RefuseReadOnlyFrameAsync(connection, parentThreadId, agentId, frame, token),
                         connectionCts.Token
                     );
                 }
@@ -515,25 +702,27 @@ public sealed class ChatWebSocketManager
 
             // The sub-agent wrapper reuses the shared frame pump (the {"$type":"done"} sentinel after
             // RunCompletedMessage) but adds failure-to-structured-error handling scoped to this path.
-            // This is a presentation-only view, so no recording.
+            // No recording on this tab.
             var subscriptionTask = PumpSubAgentStreamAsync(connection, stream, agentId, connectionCts.Token);
 
-            // Follow-up messages relay only to an Agent-tool sub-agent; a workflow tab is read-only, so its
-            // receive loop just drains client frames to detect disconnect.
-            var receiveTask = subAgentManager is not null
-                ? ReceiveSubAgentMessagesFromClientAsync(
-                    webSocket,
-                    connection,
-                    subAgentManager,
-                    agentId,
-                    connectionCts.Token
-                )
-                : ReceiveTextMessagesAsync(
-                    webSocket,
-                    $"workflow {agentId}",
-                    (_, _) => Task.CompletedTask,
-                    connectionCts.Token
-                );
+            // Follow-up messages relay only to an Agent-tool sub-agent and only for a caller who may write
+            // the parent (#868). Every other frame - a reader's, or any on a workflow tab, which is
+            // read-only - is refused.
+            var receiveTask =
+                subAgentManager is not null && mayWrite
+                    ? ReceiveSubAgentMessagesFromClientAsync(
+                        webSocket,
+                        connection,
+                        subAgentManager,
+                        agentId,
+                        connectionCts.Token
+                    )
+                    : ReceiveTextMessagesAsync(
+                        webSocket,
+                        subAgentManager is null ? $"workflow {agentId}" : $"sub-agent-read-only {agentId}",
+                        (frame, token) => RefuseReadOnlyFrameAsync(connection, parentThreadId, agentId, frame, token),
+                        connectionCts.Token
+                    );
 
             try
             {
@@ -1275,7 +1464,7 @@ public sealed class ChatWebSocketManager
                 byteCount,
                 "subagent_unavailable"
             );
-            await SendSubAgentUnavailableErrorAsync(connection, agentId, ct);
+            await SendSubAgentUnavailableErrorAsync(connection, agentId, request.ClientMessageId, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -1285,7 +1474,7 @@ public sealed class ChatWebSocketManager
             // stable category and content-free identifiers are logged; the exception object is never
             // handed to the logger (its message/ToString can echo prompt/transcript/tool content — EUII).
             LogSubAgentRelayFailure(agentId, byteCount, ex);
-            await SendRelayFailedErrorAsync(connection, agentId, ct);
+            await SendRelayFailedErrorAsync(connection, agentId, request.ClientMessageId, ct);
         }
     }
 
@@ -1584,11 +1773,12 @@ public sealed class ChatWebSocketManager
     /// <summary>
     /// Sends a structured, correlated <c>relay_failed</c> error frame to the client without closing the
     /// connection — a transient relay failure must not silently drop the client's input nor tear down the
-    /// presentation-only view. The frame carries no message body (EUII).
+    /// sub-agent tab. The frame carries no message body (EUII), only the message's client id when it had one.
     /// </summary>
     private async Task SendRelayFailedErrorAsync(
         RegisteredWebSocketConnection connection,
         string agentId,
+        string? clientMessageId,
         CancellationToken ct
     )
     {
@@ -1599,15 +1789,48 @@ public sealed class ChatWebSocketManager
             ["agentId"] = agentId,
             ["message"] = $"Failed to relay the message to sub-agent '{agentId}'. Please retry.",
         };
+        AddClientMessageId(payload, clientMessageId);
         var json = JsonSerializer.Serialize(payload, _jsonOptions);
 
         // Best-effort: a dying connection turns this into a quiet false. No close (transient failure).
         _ = await connection.TrySendTextAsync(json, ct);
     }
 
+    /// <summary>
+    /// Answers an inbound frame on a tab that cannot relay - a caller without write on the parent, a
+    /// persisted replay with no live child, or a workflow tab (#868) - with a <c>read_only</c> error, so the client's input
+    /// is refused visibly instead of dropped. No close and no message body (EUII); the refused frame's
+    /// client id is echoed when it had one.
+    /// </summary>
+    private async Task RefuseReadOnlyFrameAsync(
+        RegisteredWebSocketConnection connection,
+        string parentThreadId,
+        string agentId,
+        string frame,
+        CancellationToken ct
+    )
+    {
+        _logger.LogWarning(
+            "Refused an inbound frame for sub-agent {AgentId} of parent {ParentThreadId}; the tab is read-only",
+            agentId,
+            parentThreadId
+        );
+
+        var payload = new Dictionary<string, object?>
+        {
+            ["$type"] = "error",
+            ["code"] = "read_only",
+            ["agentId"] = agentId,
+            ["message"] = $"Sub-agent '{agentId}' is read-only here; the message was not sent.",
+        };
+        AddClientMessageId(payload, ReadClientMessageId(frame));
+        _ = await connection.TrySendTextAsync(JsonSerializer.Serialize(payload, _jsonOptions), ct);
+    }
+
     private async Task SendSubAgentUnavailableErrorAsync(
         RegisteredWebSocketConnection connection,
         string agentId,
+        string? clientMessageId,
         CancellationToken ct
     )
     {
@@ -1618,6 +1841,7 @@ public sealed class ChatWebSocketManager
             ["agentId"] = agentId,
             ["message"] = $"Sub-agent '{agentId}' is not available.",
         };
+        AddClientMessageId(payload, clientMessageId);
         var json = JsonSerializer.Serialize(payload, _jsonOptions);
 
         if (!await connection.TrySendTextAsync(json, ct))
@@ -1631,6 +1855,31 @@ public sealed class ChatWebSocketManager
             "Sub-agent unavailable",
             CancellationToken.None
         );
+    }
+
+    /// <summary>
+    /// Adds the <see cref="ChatRequest.ClientMessageId"/> of the message an error frame is about, so the
+    /// client knows which of its sends failed. Left out when the message had none (an older client).
+    /// </summary>
+    private static void AddClientMessageId(Dictionary<string, object?> payload, string? clientMessageId)
+    {
+        if (clientMessageId is not null)
+        {
+            payload["clientMessageId"] = clientMessageId;
+        }
+    }
+
+    /// <summary>Reads an inbound frame's optional client message id; null when it has none or is not a chat request.</summary>
+    private string? ReadClientMessageId(string frame)
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<ChatRequest>(frame, _jsonOptions)?.ClientMessageId;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 
     private async Task SendProviderUnavailableErrorAsync(
@@ -1777,6 +2026,69 @@ public sealed class ChatWebSocketManager
         );
     }
 
+    /// <summary>
+    /// Sends the <c>dedicated_sandbox_mode_unsupported</c> error frame the REST routes answer with 409, then
+    /// closes. The message names only the refused tool group, never thread content.
+    /// </summary>
+    private async Task SendDedicatedModeUnsupportedErrorAsync(
+        RegisteredWebSocketConnection connection,
+        DedicatedSandboxModeUnsupportedException ex,
+        StreamWriter? recordWriter,
+        CancellationToken ct
+    )
+    {
+        var payload = new Dictionary<string, object?>
+        {
+            ["$type"] = "error",
+            ["code"] = ConversationDedicatedSandbox.ModeUnsupportedCode,
+            ["message"] = ex.Message,
+        };
+        var json = JsonSerializer.Serialize(payload, _jsonOptions);
+
+        if (!await connection.TrySendTextAsync(json, ct))
+        {
+            return;
+        }
+
+        // The frame is out, so the close follows it whatever the recording does: a failed write must not leave the
+        // client without the reason the frame promised.
+        try
+        {
+            if (recordWriter != null)
+            {
+                await recordWriter.WriteLineAsync(json);
+                await recordWriter.FlushAsync();
+            }
+        }
+        finally
+        {
+            await CloseWithinAsync(connection, "Dedicated sandbox mode unsupported");
+        }
+    }
+
+    /// <summary>
+    /// Closes normally, but gives up after <see cref="RefusalCloseTimeout"/>: a close waits for the peer's close frame,
+    /// and a peer that never sends one would hold this connection, and its registry record, open. On expiry the
+    /// socket is aborted so the caller's cleanup runs.
+    /// </summary>
+    private async Task CloseWithinAsync(RegisteredWebSocketConnection connection, string description)
+    {
+        using var timeout = new CancellationTokenSource(RefusalCloseTimeout);
+        try
+        {
+            await connection.TryCloseAsync(WebSocketCloseStatus.NormalClosure, description, timeout.Token);
+        }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+        {
+            _logger.LogWarning(
+                "The peer of thread {ThreadId} did not answer the close within {Timeout}; aborting the socket",
+                connection.ThreadId,
+                RefusalCloseTimeout
+            );
+            connection.Abort();
+        }
+    }
+
     private async Task SendCredentialConflictErrorAsync(
         RegisteredWebSocketConnection connection,
         SandboxCredentialConflictException ex,
@@ -1821,4 +2133,9 @@ public sealed class ChatWebSocketManager
 /// <summary>
 /// Request format for chat messages from client.
 /// </summary>
-public record ChatRequest(string Message);
+/// <param name="Message">The user's text.</param>
+/// <param name="ClientMessageId">
+/// Optional id the client gave this message. A sub-agent tab's error frame about the message echoes it
+/// as <c>clientMessageId</c>, so the client knows which of its sends failed.
+/// </param>
+public record ChatRequest(string Message, string? ClientMessageId = null);

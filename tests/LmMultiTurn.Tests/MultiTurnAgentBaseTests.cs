@@ -5,6 +5,7 @@ using AchieveAi.LmDotnetTools.LmMultiTurn;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Messages;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Persistence;
 using FluentAssertions;
+using LmMultiTurn.Tests.Persistence;
 using Microsoft.Extensions.Logging;
 using Moq;
 using Xunit;
@@ -17,6 +18,55 @@ namespace LmMultiTurn.Tests;
 public class MultiTurnAgentBaseTests
 {
     private readonly Mock<ILogger<TestMultiTurnAgent>> _loggerMock = new();
+
+    [Fact]
+    public async Task Tagged_reasoning_row_is_not_published()
+    {
+        await using var agent = new TestMultiTurnAgent("thread-blob");
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var received = new List<IMessage>();
+        var reader = Task.Run(async () =>
+        {
+            await foreach (var msg in agent.SubscribeAsync(cts.Token))
+            {
+                lock (received)
+                {
+                    received.Add(msg);
+                }
+            }
+        });
+
+        const string ProbeText = "after-the-blob";
+        await AchieveAi.LmDotnetTools.LmTestUtils.Wait.UntilAsync(
+            async () =>
+            {
+                await agent.PublishForTest(
+                    new ReasoningMessage
+                    {
+                        Role = Role.Assistant,
+                        Reasoning = "BLOB",
+                        Visibility = ReasoningVisibility.Encrypted,
+                        EncryptedOrigin = "responses:m",
+                    },
+                    cts.Token
+                );
+                await agent.PublishForTest(new TextMessage { Text = ProbeText, Role = Role.System }, cts.Token);
+                lock (received)
+                {
+                    return received.OfType<TextMessage>().Any(m => m.Text == ProbeText);
+                }
+            },
+            "the subscriber saw the message published after the blob"
+        );
+
+        lock (received)
+        {
+            received.OfType<ReasoningMessage>().Should().BeEmpty("no subscriber can use a replayable blob");
+        }
+
+        await cts.CancelAsync();
+        await reader.ContinueWith(_ => { }, TaskScheduler.Default);
+    }
 
     /// <summary>
     /// Test implementation of MultiTurnAgentBase for testing purposes.
@@ -215,23 +265,27 @@ public class MultiTurnAgentBaseTests
         var testMessage = new TextMessage { Text = "Test response", Role = Role.Assistant };
         var agent = new TestMultiTurnAgent("test-thread", messagesToReturn: [testMessage]);
 
-        var receivedMessages = new List<IMessage>();
+        var receivedMessages = new System.Collections.Concurrent.ConcurrentQueue<IMessage>();
+        var runCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         // Start the loop
         using var cts = new CancellationTokenSource();
         var runTask = agent.RunAsync(cts.Token);
 
-        // Subscribe
-        var subscribeTask = Task.Run(async () =>
-        {
-            await foreach (var msg in agent.SubscribeAsync(cts.Token))
+        // Subscribe. Registered before the send, so the run cannot publish and complete before the
+        // subscriber joins (a fixed delay here raced under CI load).
+        var drain = LoopSubscription.StartDraining(
+            agent,
+            msg =>
             {
-                receivedMessages.Add(msg);
-            }
-        });
-
-        // Give time for subscription to be registered
-        await Task.Delay(100);
+                receivedMessages.Enqueue(msg);
+                if (msg is RunCompletedMessage)
+                {
+                    runCompleted.TrySetResult();
+                }
+            },
+            cts.Token
+        );
 
         // Act - send a message to trigger processing
         var messages = new List<IMessage>
@@ -240,8 +294,7 @@ public class MultiTurnAgentBaseTests
         };
         await agent.SendAsync(messages);
 
-        // Give time for processing
-        await Task.Delay(500);
+        await drain.WaitAsync(runCompleted.Task, TimeSpan.FromSeconds(5));
 
         // Assert
         receivedMessages.OfType<RunAssignmentMessage>().Should().NotBeEmpty();
@@ -2027,6 +2080,40 @@ public class MultiTurnAgentBaseTests
 
         await cts.CancelAsync();
         await agent.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task UpdateMetadataAsync_KeepsAPropertyAnotherWriterSetBetweenItsReadAndItsWrite()
+    {
+        // This write runs after every completed run, while other writers (the usage projection, a
+        // sub-agent's tier view, the todo board) update the same row through UpdateMetadataAsync. It
+        // used to read the row, rebuild it and save it back, so a property another writer set in
+        // between was erased until that writer wrote again. Seen as
+        // DuringRun_UsageAggregate_StaysInProgress finding no usage aggregate.
+        const string threadId = "test-thread-interleaved-writer";
+        var store = new InterleavingMetadataWriterStore(new InMemoryConversationStore(), threadId);
+        var agent = new TestMultiTurnAgent(threadId, store: store);
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        _ = agent.RunAsync(cts.Token);
+
+        var input = new UserInput([new TextMessage { Text = "Hello", Role = Role.User }], InputId: "input-1");
+        await foreach (var _ in agent.ExecuteRunAsync(input, cts.Token))
+        {
+            // drain the run; its completion is what writes the metadata
+        }
+
+        // Disposal stops the loop, which waits for the run task and with it the end-of-run write.
+        await agent.DisposeAsync();
+
+        var saved = await store.LoadMetadataAsync(threadId);
+        _ = saved!.LatestRunId.Should().NotBeNull("non-vacuity: the end-of-run write ran");
+        _ = store.Injections.Should().BePositive("non-vacuity: another writer landed right before it");
+        _ = saved
+            .Properties.Should()
+            .ContainKey(InterleavingMetadataWriterStore.OtherWriterKey)
+            .WhoseValue.Should()
+            .Be(store.Injections, "the end-of-run write must keep what the other writer set last");
     }
 
     [Fact]

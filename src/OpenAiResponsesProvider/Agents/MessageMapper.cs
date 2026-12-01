@@ -3,7 +3,6 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using AchieveAi.LmDotnetTools.LmCore.Core;
 using AchieveAi.LmDotnetTools.LmCore.Messages;
-using AchieveAi.LmDotnetTools.LmCore.Models;
 using AchieveAi.LmDotnetTools.LmCore.Utils;
 using AchieveAi.LmDotnetTools.OpenAiResponsesProvider.Models;
 using Microsoft.Extensions.Logging;
@@ -29,18 +28,21 @@ internal static class MessageMapper
     internal static ResponseCreateRequest BuildRequest(
         IEnumerable<IMessage> messages,
         GenerateReplyOptions? options,
-        ILogger? logger = null
+        ILogger? logger = null,
+        bool replayReasoning = false
     )
     {
         var instructionsBuilder = new StringBuilder();
         var inputItems = new List<ResponseInputItem>();
+        var replayOrigin = ReplayOrigin(replayReasoning, options?.ModelId);
 
         foreach (var message in messages)
         {
-            MapMessage(message, instructionsBuilder, inputItems);
+            MapMessage(message, instructionsBuilder, inputItems, replayOrigin);
         }
 
         DropUnpairedFunctionCallOutputs(inputItems, logger);
+        DropReasoningWithoutOutput(inputItems);
 
         // Reasoning-capable models only return reasoning summaries when asked. Mirror the Anthropic
         // "Thinking" convention: a ResponseReasoningOptions placed in ExtraProperties["Reasoning"]
@@ -54,6 +56,8 @@ internal static class MessageMapper
         {
             reasoning = reasoningValue;
         }
+
+        var askForBlob = replayOrigin is not null && reasoning is not null;
 
         IReadOnlyList<ResponseToolSpec>? tools = null;
         if (options?.Functions is { Length: > 0 } functions)
@@ -82,8 +86,62 @@ internal static class MessageMapper
             Tools = tools,
             ToolChoice = options?.ToolChoice is null ? null : JsonValue.Create(options.ToolChoice),
             Reasoning = reasoning,
+            // The blob only comes back when asked for, and only for a response the server does not keep.
+            Include = askForBlob ? ["reasoning.encrypted_content"] : null,
+            Store = askForBlob ? false : null,
         };
     }
+
+    /// <summary>
+    ///     The tag a replayable blob carries, or null when replay is off or the model is unknown. A blob is
+    ///     replayed only to the model that made it, so the whole model id is part of the tag.
+    /// </summary>
+    internal static string? ReplayOrigin(bool replayReasoning, string? modelId) =>
+        replayReasoning && !string.IsNullOrEmpty(modelId) ? $"responses:{modelId}" : null;
+
+    /// <summary>
+    ///     Removes a replayed reasoning item that no model output follows. A reasoning item belongs to the
+    ///     output after it, and history can lose that output: a Stop mid-turn, or a compaction cut.
+    /// </summary>
+    /// <remarks>
+    ///     A reasoning item is kept only when the item after it came from the same response, or its response is
+    ///     unknown. One response can hold several reasoning items, e.g. around web searches, which are not
+    ///     replayed. Anything after it from a different response means the attempt that made it was cut off and
+    ///     retried, whether the retry reasoned again or answered at once; the model never answered after it.
+    ///     A request with no reasoning item is the shape every request had before replay, and the shape it still
+    ///     has with replay off; this mapper sends no item ids, so no other item refers to a dropped one.
+    /// </remarks>
+    private static void DropReasoningWithoutOutput(List<ResponseInputItem> inputItems)
+    {
+        // Backwards, so a run of reasoning items is judged against what is left after each removal.
+        for (var i = inputItems.Count - 1; i >= 0; i--)
+        {
+            var item = inputItems[i];
+            if (item.Type != "reasoning")
+            {
+                continue;
+            }
+
+            var next = i + 1 < inputItems.Count ? inputItems[i + 1] : null;
+            var outputFollows = next switch
+            {
+                { Type: "function_call" } or { Type: "message", Role: "assistant" } => !FromAnotherResponse(item, next),
+                { Type: "reasoning" } => item.ReplayGenerationId is not null
+                    && item.ReplayGenerationId == next.ReplayGenerationId,
+                _ => false,
+            };
+            if (!outputFollows)
+            {
+                inputItems.RemoveAt(i);
+            }
+        }
+    }
+
+    /// <summary>True only when both items name their response and the two differ.</summary>
+    private static bool FromAnotherResponse(ResponseInputItem reasoning, ResponseInputItem output) =>
+        reasoning.ReplayGenerationId is not null
+        && output.ReplayGenerationId is not null
+        && reasoning.ReplayGenerationId != output.ReplayGenerationId;
 
     /// <summary>
     ///     Removes every <c>function_call_output</c> whose <c>call_id</c> has no <c>function_call</c>
@@ -155,47 +213,8 @@ internal static class MessageMapper
     ///     The contract's parameter <em>list</em> must not be serialized directly — that yields a JSON
     ///     array, which the API rejects with "expected an object, but got an array".
     /// </summary>
-    private static JsonNode? BuildParametersSchema(FunctionContract contract)
-    {
-        var properties = new Dictionary<string, JsonSchemaObject>(StringComparer.Ordinal);
-        var required = new List<string>();
-
-        if (contract.Parameters is not null)
-        {
-            foreach (var parameter in contract.Parameters)
-            {
-                if (string.IsNullOrEmpty(parameter.Name) || parameter.ParameterType is null)
-                {
-                    continue;
-                }
-
-                // Carry the parameter description onto the property schema when it has none of its own.
-                var propertySchema =
-                    parameter.ParameterType.Description is null && parameter.Description is not null
-                        ? parameter.ParameterType with
-                        {
-                            Description = parameter.Description,
-                        }
-                        : parameter.ParameterType;
-
-                properties[parameter.Name] = propertySchema;
-                if (parameter.IsRequired)
-                {
-                    required.Add(parameter.Name);
-                }
-            }
-        }
-
-        var schema = new JsonSchemaObject
-        {
-            Type = JsonSchemaTypeHelper.ToType("object"),
-            Properties = properties,
-            Required = required.Count > 0 ? required : null,
-            AdditionalProperties = false,
-        };
-
-        return JsonSerializer.SerializeToNode(schema, s_schemaSerializerOptions);
-    }
+    private static JsonNode? BuildParametersSchema(FunctionContract contract) =>
+        JsonSerializer.SerializeToNode(contract.GetParametersSchema(), s_schemaSerializerOptions);
 
     /// <summary>
     ///     Maps a single repo-native message onto Responses API input items (or instructions),
@@ -207,21 +226,41 @@ internal static class MessageMapper
     ///     Both must be unwrapped — dropping them (the original behaviour) hid the tool call + result
     ///     from the model on continuation turns, so it re-issued the same call indefinitely.
     /// </remarks>
-    private static void MapMessage(IMessage message, StringBuilder instructions, List<ResponseInputItem> inputItems)
+    private static void MapMessage(
+        IMessage message,
+        StringBuilder instructions,
+        List<ResponseInputItem> inputItems,
+        string? replayOrigin
+    )
     {
         switch (message)
         {
             case CompositeMessage composite:
                 foreach (var inner in composite.Messages)
                 {
-                    MapMessage(inner, instructions, inputItems);
+                    MapMessage(inner, instructions, inputItems, replayOrigin);
                 }
 
                 break;
 
             case ToolsCallAggregateMessage aggregate:
-                MapMessage(aggregate.ToolsCallMessage, instructions, inputItems);
-                MapMessage(aggregate.ToolsCallResult, instructions, inputItems);
+                MapMessage(aggregate.ToolsCallMessage, instructions, inputItems, replayOrigin);
+                MapMessage(aggregate.ToolsCallResult, instructions, inputItems, replayOrigin);
+                break;
+
+            case ReasoningMessage blob
+                when replayOrigin is not null
+                    && blob.Visibility == ReasoningVisibility.Encrypted
+                    && blob.EncryptedOrigin == replayOrigin:
+                inputItems.Add(
+                    new ResponseInputItem
+                    {
+                        Type = "reasoning",
+                        Summary = [],
+                        EncryptedContent = blob.Reasoning,
+                        ReplayGenerationId = blob.GenerationId,
+                    }
+                );
                 break;
 
             case TextMessage text when text.Role == Role.System:
@@ -247,6 +286,7 @@ internal static class MessageMapper
                                 Text = text.Text,
                             },
                         ],
+                        ReplayGenerationId = text.GenerationId,
                     }
                 );
                 break;
@@ -264,6 +304,7 @@ internal static class MessageMapper
                             Name = call.FunctionName,
                             Arguments = string.IsNullOrEmpty(call.FunctionArgs) ? "{}" : call.FunctionArgs,
                             Content = null,
+                            ReplayGenerationId = toolsCall.GenerationId,
                         }
                     );
                 }
@@ -279,6 +320,7 @@ internal static class MessageMapper
                             Type = "function_call_output",
                             CallId = result.ToolCallId,
                             Output = ClampFunctionCallOutput(result.Result),
+                            OutputContent = MapToolImages(result.Result, result.ContentBlocks),
                         }
                     );
                 }
@@ -294,6 +336,7 @@ internal static class MessageMapper
                         Name = singleCall.FunctionName,
                         Arguments = string.IsNullOrEmpty(singleCall.FunctionArgs) ? "{}" : singleCall.FunctionArgs,
                         Content = null,
+                        ReplayGenerationId = singleCall.GenerationId,
                     }
                 );
                 break;
@@ -305,6 +348,7 @@ internal static class MessageMapper
                         Type = "function_call_output",
                         CallId = singleResult.ToolCallId,
                         Output = ClampFunctionCallOutput(singleResult.Result),
+                        OutputContent = MapToolImages(singleResult.Result, singleResult.ContentBlocks),
                     }
                 );
                 break;
@@ -359,6 +403,33 @@ internal static class MessageMapper
     ///     limit. A result the LmCore bound already handled is far below this and passes through
     ///     unchanged; only legacy oversized history gets cut, with the same marker text.
     /// </summary>
+    private static IReadOnlyList<ResponseInputContent>? MapToolImages(
+        string? text,
+        IList<ToolResultContentBlock>? blocks
+    )
+    {
+        if (blocks is null || !blocks.OfType<ImageToolResultBlock>().Any())
+        {
+            return null;
+        }
+
+        List<ResponseInputContent> content =
+        [
+            new() { Type = "input_text", Text = ClampFunctionCallOutput(text) ?? string.Empty },
+        ];
+        foreach (var image in blocks.OfType<ImageToolResultBlock>())
+        {
+            content.Add(
+                new ResponseInputContent
+                {
+                    Type = "input_image",
+                    ImageUrl = $"data:{image.MimeType};base64,{image.Data}",
+                }
+            );
+        }
+        return content;
+    }
+
     private static string? ClampFunctionCallOutput(string? output) =>
         output == null ? null : s_functionCallOutputLimit.BoundText(output);
 

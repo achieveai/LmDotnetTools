@@ -23,6 +23,11 @@ on:
     paths:
       - 'src/Sandbox/**'
       - 'src/LmAgentInfra/Sandbox/**'
+      - 'src/LmAgentInfra/Auth/**'
+      - 'src/LmAgentInfra/Controllers/AuthWebhookController.cs'
+      - 'samples/LmStreaming.Sample/**'
+      - 'tests/LmStreaming.Sample.Tests/**'
+      - 'tests/LmStreaming.Sample.E2E.Tests/**'
       - 'samples/CodeReviewDaemon.Sample/Workspace/Sandbox/**'
       - 'tests/Sandbox.Integration.Tests/**'
       - '.github/workflows/sandbox-contract.yml'
@@ -39,10 +44,11 @@ concurrency:
 env:
   # Pin the gateway + agent image tag the SDK contract is verified against.
   # Bump deliberately when adopting a newer gateway contract.
-  # 0.1.11 is the newest published direct file/command REST contract image. GHCR
+  # 0.1.14 is the paired gateway/agent release available on 2026-10-01. GHCR
   # retention keeps only a short tail of tags: 0.1.4 vanished once (leaving 0.1.6-0.1.8),
   # then 0.1.8 vanished too (leaving 0.1.9-0.1.11), and each time the pin made this job
-  # fail at `docker pull` before exercising any SDK contract (#773).
+  # fail at `docker pull` before exercising any SDK contract (#773). Retention has
+  # now removed 0.1.11 too; both 0.1.14 manifests were verified before this bump.
   #
   # WHICH GATEWAY CONTRACT THIS TAG CARRIES. #187 named
   # SandboxedOstoolsMcpServer@c0dc9cfee3e3aeafd4c3d203ef7153255a990bb6 as the minimum
@@ -61,11 +67,50 @@ env:
   # Env_CreateThenPatch_RoundTrips_AndReachesBash contract test requires. The tag already
   # had to be at least this high for the retention reason above, so nothing moved here —
   # but a future bump must not drop BELOW 0.1.11 or that test loses its route.
-  IMAGE_TAG: '0.1.11'
+  #
+  # 0.1.16 is the floor for SandboxAgentLiveContractTests: per-agent state and the /agents
+  # routes (upstream ADR 0040) and the executable_not_runnable operation error_code (#198)
+  # first ship there. Below it those tests fail, not skip.
+  #
+  # 0.1.17 is the floor for SandboxSkillTiersLiveContractTests: per-agent skill tiers
+  # (upstream ADR 0041: the create `skills` block and GET/PATCH /sandboxes/{id}/skills)
+  # first ship there. Below it that test fails, not skips. Both 0.1.17 manifests were
+  # verified before this bump.
+  # 0.1.18 is the floor for SandboxMcpPolicyLiveContractTests: MCP library create policy,
+  # secret-free manifests and Docker-shipped sbx-mcp first ship there (upstream ADR 0046).
+  # Gateway and agent remote tag manifests were verified before this bump.
+  #
+  # 0.1.21 replaces 0.1.18 after retention deleted 0.1.18 (leaving 0.1.19-0.1.21) and this
+  # job failed at `docker pull` again (#773). It also carries gateway skill and agent search
+  # (upstream ADR 0047, #239), which #931 measures. Gateway, agent and proxy 0.1.21 tags
+  # were verified in GHCR before this bump.
+  # GHCR keeps only about the newest 3 tags: bump before this pin becomes the oldest retained tag.
+  #
+  # 0.1.23 is the floor for SandboxSourcePreparationLiveContractTests and
+  # SandboxPrivateMarketplaceLiveContractTests: source preparation (POST/GET /api/v1/apps/self/plugins/prepare),
+  # the guarded create (expectedSourceVersion) and private registrations through an app credential broker
+  # (connectionId, APP_SECRETS_FILE marketplace_broker) first ship there (upstream PR #375, tagged from master
+  # cab783d6). Below it those tests fail, not skip. 0.1.23 also removes the emptied per-operation directory on
+  # operation DELETE (upstream #172), which SandboxLiveContractTests.Operation_Delete_* pins; 0.1.21 left it behind.
+  #
+  # The external/SandboxedOstoolsMcpServer submodule is pinned to a gateway master commit for
+  # development (advance it with `git submodule update --remote`), so it may run ahead of this
+  # tag. This tag is the released contract CI verifies; CI pulls these images and never builds
+  # from the submodule.
+  IMAGE_TAG: '0.1.23'
   GATEWAY_IMAGE: ghcr.io/achieveai/mcp-gateway
   AGENT_IMAGE: ghcr.io/achieveai/llm-sandbox-agent
+  PROXY_IMAGE: ghcr.io/achieveai/egress-proxy
   GATEWAY_PORT: '3987'
   GATEWAY_APP_ID: wi187-ci
+  # A second app on the same gateway: preparation operations are app-bound (SandboxSourcePreparationLiveContractTests).
+  GATEWAY_APP_B_ID: wi187-ci-b
+  # The gateway reaches the test's credential broker at this loopback port (relayed to the runner, see below).
+  BROKER_PORT: '8099'
+  # The test's fake "github.com" listens here on the runner; a relay answers for github.com:443.
+  FAKE_GITHUB_PORT: '8443'
+  # Alias of the committed fixture marketplace (tests/Sandbox.Integration.Tests/Fixtures/marketplace).
+  FIXTURE_MARKETPLACE: lmtest
 
 jobs:
   sandbox-contract:
@@ -82,6 +127,7 @@ jobs:
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: |
+            10.0.x
             9.0.x
             8.0.x
 
@@ -96,6 +142,7 @@ jobs:
         run: |
           docker pull "${GATEWAY_IMAGE}:${IMAGE_TAG}"
           docker pull "${AGENT_IMAGE}:${IMAGE_TAG}"
+          docker pull "${PROXY_IMAGE}:${IMAGE_TAG}"
 
       # Warm the agent image once outside the assertion window: the very first
       # sandbox container after a fresh pull can transiently fail its first exec
@@ -107,15 +154,62 @@ jobs:
         id: authcreds
         run: |
           app_secret="$(openssl rand -base64 32)"
+          app_secret_b="$(openssl rand -base64 32)"
           proxy_cred="$(openssl rand -base64 32)"
+          # Authenticates the gateway to the test's credential broker; must differ from every app key.
+          broker_bearer="$(openssl rand -hex 32)"
           echo "::add-mask::$app_secret"
+          echo "::add-mask::$app_secret_b"
           echo "::add-mask::$proxy_cred"
+          echo "::add-mask::$broker_bearer"
           echo "app_secret=$app_secret" >> "$GITHUB_OUTPUT"
+          echo "app_secret_b=$app_secret_b" >> "$GITHUB_OUTPUT"
           echo "proxy_cred=$proxy_cred" >> "$GITHUB_OUTPUT"
+          echo "broker_bearer=$broker_bearer" >> "$GITHUB_OUTPUT"
+          # Runtime agents carry this ownership label (not the Compose project label).
+          echo "GATEWAY_INSTANCE_ID=$(cat /proc/sys/kernel/random/uuid)" >> "$GITHUB_ENV"
+
+      - name: Prepare isolated MCP proxy network and CA
+        run: |
+          set -euo pipefail
+          docker network create wi187-contract --subnet 172.30.187.0/24
+          certs="${RUNNER_TEMP}/mcp-canary-certs"
+          mkdir -p "$certs"
+          openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out "$certs/ca.key"
+          openssl req -new -x509 -key "$certs/ca.key" -out "$certs/ca.crt" -days 1 \
+            -subj '/CN=Ephemeral MCP canary CA' \
+            -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign'
+          chmod 644 "$certs/ca.key" "$certs/ca.crt"
+
+      # Git marketplaces (MARKETPLACE_STORE_PATH) for the source-preparation and private-marketplace contracts.
+      # mkt-src is the file:// marketplace the preparation test commits into. The gateway (uid 1000) clones it,
+      # and git refuses a repository another user owns (safe.directory; the gateway disables global git config),
+      # so the repository is handed to uid 1000 and made writable for the test, which commits with
+      # safe.directory=*. The app registry moves to APP_SECRETS_FILE: only that form carries a marketplace_broker.
+      - name: Prepare marketplace store, source repository and app registry
+        env:
+          APP_SECRET: ${{ steps.authcreds.outputs.app_secret }}
+          APP_SECRET_B: ${{ steps.authcreds.outputs.app_secret_b }}
+          BROKER_BEARER: ${{ steps.authcreds.outputs.broker_bearer }}
+        run: |
+          set -euo pipefail
+          store="${RUNNER_TEMP}/mkt-store"
+          src="${RUNNER_TEMP}/mkt-src"
+          registry="${RUNNER_TEMP}/gw-registry"
+          mkdir -p "$store" "$registry"
+          chmod 0777 "$store"
+          git init -q -b main "$src"
+          sudo chown -R 1000:1000 "$src"
+          sudo chmod -R a+rwX "$src"
+          jq -n --arg a "$GATEWAY_APP_ID" --arg sa "$APP_SECRET" --arg b "$GATEWAY_APP_B_ID" --arg sb "$APP_SECRET_B" \
+            --arg url "http://127.0.0.1:${BROKER_PORT}/" --arg bearer "$BROKER_BEARER" \
+            '{($a): {secret: $sa, marketplace_broker: {url: $url, bearer: $bearer}}, ($b): $sb}' \
+            > "$registry/apps.json"
+          # The gateway user (uid 1000) reads it through a single-file mount; the runner VM is ephemeral.
+          chmod 0644 "$registry/apps.json"
 
       - name: Start gateway container (Docker backend, AUTH_ENFORCE=true)
         env:
-          APP_SECRET: ${{ steps.authcreds.outputs.app_secret }}
           PROXY_CRED: ${{ steps.authcreds.outputs.proxy_cred }}
         run: |
           set -euo pipefail
@@ -138,24 +232,103 @@ jobs:
           # The gateway talks to the host Docker socket via bollard; it must be in
           # the socket's group to open it.
           docker_gid="$(stat -c '%g' /var/run/docker.sock)"
+          # AUTH_WEBHOOK_HTTP_LOOPBACK_HOSTS: the agent live-contract test registers an http://127.0.0.1
+          # discovery webhook; without the allowlist the gateway refuses the create with 400.
+          # PLUGINS_DIRS: the skill-tier live-contract test needs one marketplace plugin with two
+          # skills. The committed fixture is mounted read-only at the SAME path inside the gateway,
+          # because the gateway also hands that path to the host Docker daemon as the sandbox's
+          # /marketplaces/<alias> bind source (same pattern as the workspace base above).
+          fx="${GITHUB_WORKSPACE}/tests/Sandbox.Integration.Tests/Fixtures/marketplace"
+          injected="${GITHUB_WORKSPACE}/tests/LmStreaming.Sample.E2E.Tests/Fixtures/mcp-injected"
+          certs="${RUNNER_TEMP}/mcp-canary-certs"
+          # Same-path mounts again: the gateway hands store worktrees to the host daemon as marketplace binds.
+          store="${RUNNER_TEMP}/mkt-store"
+          src="${RUNNER_TEMP}/mkt-src"
+          registry="${RUNNER_TEMP}/gw-registry"
+          # github.com resolves to the fake-GitHub relay (172.30.187.10), whose certificate the ephemeral CA signs;
+          # GIT_SSL_CAINFO makes the gateway's git trust only that CA. No real provider is ever reached.
           docker run -d --name wi187-gateway \
+            --network wi187-contract --ip 172.30.187.2 \
+            --add-host host.docker.internal:host-gateway \
+            --add-host github.com:172.30.187.10 \
             -p "127.0.0.1:${GATEWAY_PORT}:3000" \
             --group-add "$docker_gid" \
             -v /var/run/docker.sock:/var/run/docker.sock \
             -v "$ws:$ws" \
+            -v "$fx:$fx:ro" \
+            -v "$injected:$injected:ro" \
+            -v "$store:$store" \
+            -v "$src:$src:ro" \
+            -v "$registry/apps.json:/run/sbx/apps.json:ro" \
+            -v "$certs/ca.crt:/run/sbx/test-ca.crt:ro" \
+            -e "MARKETPLACE_STORE_PATH=$store" \
+            -e MARKETPLACE_ALLOW_FILE_URLS=true \
+            -e MARKETPLACE_SYNC_INTERVAL_SECS=0 \
+            -e GIT_SSL_CAINFO=/run/sbx/test-ca.crt \
+            -e "PLUGINS_DIRS=${FIXTURE_MARKETPLACE}=$fx,lminjected=$injected" \
+            -e "DEFAULT_MARKETPLACES=${FIXTURE_MARKETPLACE}" \
             -e BIND_ADDRESS=0.0.0.0 \
             -e PORT=3000 \
             -e SANDBOX_BACKEND=docker \
             -e "SANDBOX_IMAGE=${AGENT_IMAGE}:${IMAGE_TAG}" \
-            -e SANDBOX_NETWORK=bridge \
+            -e SANDBOX_NETWORK=wi187-contract \
+            -e GATEWAY_INSTANCE_ID \
             -e "WORKSPACE_BASE_PATH=$ws" \
-            -e EGRESS_PROXY_URL= \
+            -e EGRESS_PROXY_URL=http://172.30.187.3:8080 \
+            -e EGRESS_PROXY_EXTRA_HOST=wi187-proxy:172.30.187.3 \
+            -e "CA_CERT_HOST_PATH=$certs/ca.crt" \
             -e AUTH_ENFORCE=true \
-            -e "APP_SECRETS=${GATEWAY_APP_ID}=${APP_SECRET}" \
+            -e APP_SECRETS_FILE=/run/sbx/apps.json \
             -e "PROXY_SERVICE_CRED=${PROXY_CRED}" \
             -e "GATEWAY_PROXY_CRED=${PROXY_CRED}" \
             -e DB_PATH=/tmp/gw.db \
+            -e AUTH_WEBHOOK_HTTP_LOOPBACK_HOSTS=127.0.0.1 \
+            -e WEBHOOK_LOOPBACK_REWRITE_HOST=host.docker.internal \
+            -e AUTH_WEBHOOK_TRUSTED_HOSTS=host.docker.internal \
             "${GATEWAY_IMAGE}:${IMAGE_TAG}"
+
+      - name: Start MCP egress proxy
+        env:
+          PROXY_CRED: ${{ steps.authcreds.outputs.proxy_cred }}
+        run: |
+          certs="${RUNNER_TEMP}/mcp-canary-certs"
+          docker run -d --name wi187-proxy --network wi187-contract --ip 172.30.187.3 \
+            --add-host host.docker.internal:host-gateway -v "$certs:/certs:ro" \
+            -e LISTEN_ADDR=172.30.187.3:8080 -e GATEWAY_URL=http://wi187-gateway:3000 \
+            -e CA_CERT_PATH=/certs/ca.crt -e CA_KEY_PATH=/certs/ca.key \
+            -e UPSTREAM_CA_CERT_PATH=/certs/ca.crt \
+            -e DNS_OVERRIDE=mcp.sbx.test:host.docker.internal \
+            -e SSRF_ALLOW_PRIVATE_DNS_OVERRIDE=true \
+            -e "GATEWAY_PROXY_CRED=$PROXY_CRED" "${PROXY_IMAGE}:${IMAGE_TAG}"
+
+      # The broker URL must be http loopback inside the gateway (the gateway never rewrites a broker's host), so a
+      # relay in the gateway's network namespace forwards 127.0.0.1:BROKER_PORT to the test's broker on the runner.
+      # Another relay on the contract network stands in for github.com:443 and forwards to the test's TLS Git host.
+      # Both are plain TCP: TLS ends in the test, under a github.com certificate from the ephemeral CA.
+      - name: Start marketplace relays
+        run: |
+          set -euo pipefail
+          docker run -d --name wi187-broker-relay --network container:wi187-gateway alpine/socat:1.8.0.3 \
+            "TCP-LISTEN:${BROKER_PORT},bind=127.0.0.1,fork,reuseaddr" "TCP:host.docker.internal:${BROKER_PORT}"
+          docker run -d --name wi187-fake-github --network wi187-contract --ip 172.30.187.10 \
+            --add-host host.docker.internal:host-gateway alpine/socat:1.8.0.3 \
+            TCP-LISTEN:443,fork,reuseaddr "TCP:host.docker.internal:${FAKE_GITHUB_PORT}"
+
+      - name: Wait for MCP proxy readiness
+        run: |
+          for i in $(seq 1 30); do
+            if [ "$(docker inspect --format '{{.State.Running}}' wi187-proxy)" != true ]; then
+              echo "MCP proxy exited before readiness; inspect its startup log." >&2
+              exit 1
+            fi
+            if docker exec wi187-proxy bash -c 'echo > /dev/tcp/172.30.187.3/8080' 2>/dev/null; then
+              echo "MCP proxy ready on attempt ${i}"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "MCP proxy not ready after 30 attempts" >&2
+          exit 1
 
       - name: Wait for gateway health
         run: |
@@ -170,21 +343,83 @@ jobs:
           docker logs wi187-gateway >&2 || true
           exit 1
 
+      # /health does not touch the plugin catalog, and a cold gateway's first preview can come
+      # back without the plugins it serves. Poll the authenticated preview until the fixture
+      # plugin lists both skills, so the skill-tier test never starts against a cold catalog.
+      - name: Wait for fixture marketplace in the catalog
+        env:
+          APP_SECRET: ${{ steps.authcreds.outputs.app_secret }}
+        run: |
+          deadline=$((SECONDS + 30))
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            skills="$(curl -sf --max-time 10 \
+              -H "X-Sbx-App-Id: ${GATEWAY_APP_ID}" -H "X-Sbx-App-Key: ${APP_SECRET}" \
+              "http://127.0.0.1:${GATEWAY_PORT}/api/v1/marketplaces/preview" \
+              | jq --arg m "$FIXTURE_MARKETPLACE" \
+                '[.marketplaces[] | select(.alias == $m) | .plugins[] | select(.name == "skilltiers") | .skills[]] | length' \
+              || echo 0)"
+            if [ "${skills:-0}" -ge 2 ]; then
+              echo "Fixture plugin listed with ${skills} skills after ${SECONDS}s"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "The catalog did not list the fixture plugin's two skills within 30s" >&2
+          docker logs wi187-gateway >&2 || true
+          exit 1
+
       - name: Run live contract matrix (net8.0 + net9.0)
         env:
           SANDBOX_BASE_URL: http://127.0.0.1:${{ env.GATEWAY_PORT }}
           SANDBOX_APP_ID: ${{ env.GATEWAY_APP_ID }}
           SANDBOX_APP_KEY: ${{ steps.authcreds.outputs.app_secret }}
+          SANDBOX_APP_B_ID: ${{ env.GATEWAY_APP_B_ID }}
+          SANDBOX_APP_B_KEY: ${{ steps.authcreds.outputs.app_secret_b }}
+          SANDBOX_MARKETPLACE_SRC_REPO: ${{ runner.temp }}/mkt-src
+          SANDBOX_PRIVATE_BROKER_PORT: ${{ env.BROKER_PORT }}
+          SANDBOX_PRIVATE_BROKER_BEARER: ${{ steps.authcreds.outputs.broker_bearer }}
+          SANDBOX_PRIVATE_GIT_PORT: ${{ env.FAKE_GITHUB_PORT }}
+          SANDBOX_TEST_CA_CERT: ${{ runner.temp }}/mcp-canary-certs/ca.crt
+          SANDBOX_TEST_CA_KEY: ${{ runner.temp }}/mcp-canary-certs/ca.key
           # Absence of a usable gateway is a HARD failure here (no silent skip).
           SANDBOX_CONTRACT_REQUIRED: 'true'
+        # One target framework at a time: the marketplace contracts register and remove app marketplaces, and the
+        # gateway keys every prepared source recipe on the app's whole registration list, so two frameworks running
+        # at once would invalidate each other's preparations (and both would bind the same broker and Git ports).
         run: >-
           dotnet test tests/Sandbox.Integration.Tests/AchieveAi.LmDotnetTools.Sandbox.Integration.Tests.csproj
-          -c Release
+          -c Release -p:TestTfmsInParallel=false
+
+      - name: Run actual-app injected MCP canary (net9.0)
+        env:
+          SANDBOX_BASE_URL: http://127.0.0.1:${{ env.GATEWAY_PORT }}
+          SANDBOX_APP_ID: ${{ env.GATEWAY_APP_ID }}
+          SANDBOX_APP_KEY: ${{ steps.authcreds.outputs.app_secret }}
+          SANDBOX_CONTRACT_REQUIRED: 'true'
+          SANDBOX_CANARY_CA_CERT: ${{ runner.temp }}/mcp-canary-certs/ca.crt
+          SANDBOX_CANARY_CA_KEY: ${{ runner.temp }}/mcp-canary-certs/ca.key
+        run: >-
+          dotnet test tests/LmStreaming.Sample.E2E.Tests/LmStreaming.Sample.E2E.Tests.csproj
+          -c Release --filter FullyQualifiedName~SandboxMcpInjectedLiveTests
+
+      - name: Run callback acquisition deadline and cancellation regressions
+        run: >-
+          dotnet test tests/LmStreaming.Sample.Tests/LmStreaming.Sample.Tests.csproj -c Release
+          --filter 'FullyQualifiedName~AuthRequest_StalledProviderIgnoringCancellation_ReturnsPendingWithinTheDeadline|FullyQualifiedName~AuthRequest_CallerCancelledDuringAcquisition_PropagatesCancellation'
 
       - name: Dump gateway log on failure
         if: failure()
-        run: docker logs wi187-gateway || true
+        run: |
+          docker logs wi187-gateway || true
+          docker logs wi187-proxy || true
+          docker logs wi187-broker-relay || true
+          docker logs wi187-fake-github || true
 
       - name: Stop gateway
         if: always()
-        run: docker rm -f wi187-gateway || true
+        run: |
+          docker rm -f wi187-broker-relay wi187-fake-github wi187-gateway wi187-proxy || true
+          if [ -n "${GATEWAY_INSTANCE_ID:-}" ]; then
+            docker ps -aq --filter "label=gateway-instance=${GATEWAY_INSTANCE_ID}" | xargs -r docker rm -f
+          fi
+          docker network rm wi187-contract || true

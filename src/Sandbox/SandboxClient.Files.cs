@@ -281,8 +281,9 @@ public sealed partial class SandboxClient
                 .Content.ReadFromJsonAsync<WriteFileResponseDto>(SandboxJson.RestOptions, ct)
                 .ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is JsonException or NotSupportedException)
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or NotSupportedException)
         {
+            ct.ThrowIfCancellationRequested(); // A cancel as the body ends is the caller's, not a malformed reply.
             throw new SandboxException(
                 SandboxErrorKind.Protocol,
                 $"Sandbox gateway returned a malformed write response for '{displayPath}'.",
@@ -334,7 +335,8 @@ public sealed partial class SandboxClient
         var status = await SubmitOperationAsync(sessionId, operationId, requestDto, ct).ConfigureAwait(false);
         if (IsRunning(status.Status))
         {
-            status = await PollOperationAsync(sessionId, operationId, ct).ConfigureAwait(false);
+            status = await PollOperationAsync(sessionId, operationId, _options.ExecutionTimeout, ct)
+                .ConfigureAwait(false);
         }
 
         // Happy path: an EXPLICIT exit-0 mkdir -p needs no artifact download — proceed straight to the
@@ -537,8 +539,9 @@ public sealed partial class SandboxClient
                         $"Sandbox gateway returned an empty response for {operation}."
                     );
             }
-            catch (Exception ex) when (ex is JsonException or NotSupportedException)
+            catch (Exception ex) when (ex is JsonException or InvalidOperationException or NotSupportedException)
             {
+                ct.ThrowIfCancellationRequested(); // A cancel as the body ends is the caller's, not a malformed reply.
                 throw new SandboxException(
                     SandboxErrorKind.Protocol,
                     $"Sandbox gateway returned a malformed directory listing for {operation}.",

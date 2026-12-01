@@ -36,7 +36,7 @@ public static class SubAgentProvenance
     public const string ThreadIdPrefix = SubAgentThreadIds.Prefix;
 
     /// <summary>Thread id of the parent conversation that spawned the sub-agent.</summary>
-    public const string ParentThreadIdKey = "sample.subAgentOf";
+    public const string ParentThreadIdKey = ConversationRelationKeys.SubAgentParentThreadId;
 
     /// <summary>
     /// The sub-agent's own id (<c>agent-N</c>, #705). Stamped so the roster never has to be reverse-engineered
@@ -110,6 +110,13 @@ public static class SubAgentProvenance
     /// (#529) from a child that simply inherited its parent's.
     /// </summary>
     public const string ModelSelectionSourceKey = "sample.subAgentModelSource";
+
+    /// <summary>
+    /// UTC ticks at which the stamp's live state was resolved. <see cref="NonOwningConversationStore"/>
+    /// resolves stamps outside the store lock, so a slow lock can let a newer write land first; the
+    /// merge refuses a stamp older than this persisted value rather than restoring a superseded status.
+    /// </summary>
+    public const string StampedAtKey = "sample.subAgentStampedAt";
 
     /// <summary>Normalized effort requested before provider capability shaping.</summary>
     public const string RequestedReasoningEffortKey = "sample.subAgentRequestedReasoningEffort";
@@ -306,6 +313,37 @@ public static class SubAgentProvenance
     }
 
     /// <summary>
+    /// Every persisted sub-agent parent link. A store with compact relation reads answers directly;
+    /// any other store is listed once and read with the same key and ordering the SQLite projection
+    /// uses, so a decorator can offer the capability whatever store it wraps.
+    /// </summary>
+    public static async Task<IReadOnlyList<ConversationParentLink>> ListParentLinksAsync(
+        IConversationStore store,
+        CancellationToken ct = default
+    )
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        if (store is IConversationRelationStore relations)
+        {
+            return await relations.ListSubAgentParentLinksAsync(ct).ConfigureAwait(false);
+        }
+
+        var metadata = await store.ListThreadsAsync(int.MaxValue, 0, ct: ct).ConfigureAwait(false);
+        return
+        [
+            .. metadata
+                .Select(row =>
+                    ReadString(row, ParentThreadIdKey) is { } parent
+                        ? new ConversationParentLink(row.ThreadId, parent)
+                        : null
+                )
+                .OfType<ConversationParentLink>()
+                .OrderBy(link => link.ParentThreadId, StringComparer.Ordinal)
+                .ThenBy(link => link.ThreadId, StringComparer.Ordinal),
+        ];
+    }
+
+    /// <summary>
     /// Reads a string property from the bag. Values round-trip through JSON, so a persisted string
     /// comes back as a <c>JsonElement</c> — <c>ToString()</c> yields the underlying string for both
     /// shapes (the same read the conversation-list projection uses).
@@ -340,7 +378,13 @@ public static class SubAgentProvenance
     /// (<c>JsonElement</c>/<see cref="long"/>/<see cref="int"/> all possible depending on how the
     /// value reached the store) the same way <see cref="ReadString"/> tolerates it for strings.
     /// </summary>
-    private static DateTimeOffset? ReadUnixMillis(ThreadMetadata metadata, string key)
+    private static DateTimeOffset? ReadUnixMillis(ThreadMetadata metadata, string key) =>
+        ReadInt64(metadata, key) is { } ms ? DateTimeOffset.FromUnixTimeMilliseconds(ms) : null;
+
+    /// <summary>Reads the persisted <see cref="StampedAtKey"/>, or null when the metadata was never stamped.</summary>
+    internal static long? ReadStampedAt(ThreadMetadata metadata) => ReadInt64(metadata, StampedAtKey);
+
+    private static long? ReadInt64(ThreadMetadata metadata, string key)
     {
         if (metadata.Properties?.TryGetValue(key, out var value) != true || value is null)
         {
@@ -349,11 +393,9 @@ public static class SubAgentProvenance
 
         return value switch
         {
-            long l => DateTimeOffset.FromUnixTimeMilliseconds(l),
-            int i => DateTimeOffset.FromUnixTimeMilliseconds(i),
-            System.Text.Json.JsonElement je when je.TryGetInt64(out var ms) => DateTimeOffset.FromUnixTimeMilliseconds(
-                ms
-            ),
+            long l => l,
+            int i => i,
+            System.Text.Json.JsonElement je when je.TryGetInt64(out var parsed) => parsed,
             _ => null,
         };
     }

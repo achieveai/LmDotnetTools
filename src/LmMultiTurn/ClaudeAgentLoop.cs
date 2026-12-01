@@ -44,10 +44,12 @@ public sealed class ClaudeAgentLoop : MultiTurnAgentBase
     /// is configured. SDK metadata such as <c>SystemInitMessage</c> is intentionally
     /// NOT published into the common message stream — read this property instead.
     ///
-    /// May also be pre-populated via the <c>initialSessionId</c> constructor
-    /// parameter so callers driving session resumption can have the first
-    /// underlying run pass <c>--resume &lt;SessionId&gt;</c> before any
-    /// <c>SystemInitMessage</c> has been observed.
+    /// May also be pre-populated before any <c>SystemInitMessage</c> has been
+    /// observed, so the first underlying run passes <c>--resume &lt;SessionId&gt;</c>:
+    /// explicitly via the <c>initialSessionId</c> constructor parameter, or
+    /// automatically on recovery from the store's <see cref="ThreadMetadata.SessionMappings"/>
+    /// (see <see cref="OnThreadRecoveredAsync"/>), so a loop rebuilt after a host
+    /// restart continues its CLI session without the caller passing anything.
     /// </summary>
     public string? CurrentSessionId { get; private set; }
 
@@ -124,7 +126,9 @@ public sealed class ClaudeAgentLoop : MultiTurnAgentBase
     /// the seed is preserved regardless so callers managing persistence externally are not
     /// silently overridden, and a Warning is logged on each request build.
     /// Mutually exclusive with <see cref="ClaudeAgentSdkOptions.AssignSessionId"/>; passing
-    /// both throws <see cref="ArgumentException"/>.
+    /// both throws <see cref="ArgumentException"/>. Not needed to resume a conversation after a
+    /// restart when <paramref name="store"/> is set: recovery restores the stored session id.
+    /// When passed, it takes precedence over the stored one.
     /// </param>
     /// <param name="persistRunLedger">
     /// When true, enables durable run-ledger persistence via <see cref="IRunLedgerStore"/>
@@ -257,10 +261,128 @@ public sealed class ClaudeAgentLoop : MultiTurnAgentBase
     }
 
     /// <summary>
+    /// Key prefix for this loop's entries in <see cref="ThreadMetadata.SessionMappings"/>.
+    /// </summary>
+    private const string SessionMappingKeyPrefix = "claude-sdk:";
+
+    /// <summary>
+    /// Restores <see cref="CurrentSessionId"/> from <see cref="ThreadMetadata.SessionMappings"/> so a
+    /// loop rebuilt after a host restart or agent-pool eviction resumes its CLI session
+    /// (<c>--resume</c>) instead of starting a new one. The CLI holds the conversation: each turn
+    /// sends only the new input, so a fresh session means the agent forgets everything.
+    /// </summary>
+    /// <remarks>
+    /// Precedence, highest first: an id already held (the <c>initialSessionId</c> constructor seed,
+    /// or one captured live) is kept; <see cref="ClaudeAgentSdkOptions.AssignSessionId"/> suppresses
+    /// the restore, because the host has taken explicit control of session identity and the loop
+    /// never emits both <c>--resume</c> and <c>--session-id</c>; with
+    /// <see cref="ClaudeAgentSdkOptions.DisableSessionPersistence"/> nothing was written to disk to
+    /// resume, and a profile with skills or subagents points <c>CLAUDE_CONFIG_DIR</c> (where the CLI
+    /// keeps sessions) at a new temp directory per loop, so in both cases nothing is restored.
+    /// The restored id is seeded exactly like the constructor seed.
+    /// </remarks>
+    protected override async Task OnThreadRecoveredAsync(CancellationToken ct)
+    {
+        await base.OnThreadRecoveredAsync(ct);
+
+        if (!string.IsNullOrEmpty(CurrentSessionId))
+        {
+            return;
+        }
+
+        // Use the metadata recovery already loaded. Reading it again could fail after the first
+        // read succeeded, and that failure would silently start a fresh CLI session.
+        var storedSessionId = SelectStoredSessionId(RecoveredMetadata);
+        if (storedSessionId == null)
+        {
+            return;
+        }
+
+        if (!string.IsNullOrEmpty(_claudeOptions.AssignSessionId))
+        {
+            Logger.LogInformation(
+                "Not restoring stored Claude SDK SessionId {StoredSessionId} for thread {ThreadId}: AssignSessionId {AssignedSessionId} takes precedence",
+                storedSessionId,
+                ThreadId,
+                _claudeOptions.AssignSessionId
+            );
+            return;
+        }
+
+        if (_claudeOptions.DisableSessionPersistence)
+        {
+            Logger.LogWarning(
+                "Not restoring stored Claude SDK SessionId {StoredSessionId} for thread {ThreadId}: DisableSessionPersistence=true, so the CLI has no session on disk to resume",
+                storedSessionId,
+                ThreadId
+            );
+            return;
+        }
+
+        if (_materializedProfile.StagingDirectory != null)
+        {
+            Logger.LogWarning(
+                "Not restoring stored Claude SDK SessionId {StoredSessionId} for thread {ThreadId}: the profile stages a fresh CLAUDE_CONFIG_DIR per loop, so the previous session is not on disk to resume",
+                storedSessionId,
+                ThreadId
+            );
+            return;
+        }
+
+        CaptureSessionId(storedSessionId, isSeed: true);
+        Logger.LogInformation(
+            "Restored Claude SDK SessionId {SessionId} for thread {ThreadId} from stored session mappings (LatestRunId: {LatestRunId})",
+            storedSessionId,
+            ThreadId,
+            RecoveredMetadata?.LatestRunId
+        );
+    }
+
+    /// <summary>
+    /// Picks the Claude session to resume from stored mappings: the <c>claude-sdk:</c> entry whose
+    /// run id equals <see cref="ThreadMetadata.LatestRunId"/> (the session the latest run used);
+    /// otherwise the last <c>claude-sdk:</c> entry in stored order. Stored order is insertion order
+    /// (<see cref="UpdateMetadataAsync"/> adds a new session's key at the end, and the JSON round
+    /// trip preserves it), so the fallback is the most recently added session. When several entries
+    /// match the latest run, the last one wins for the same reason. Null when there is none.
+    /// </summary>
+    private static string? SelectStoredSessionId(ThreadMetadata? metadata)
+    {
+        if (metadata?.SessionMappings is not { Count: > 0 } mappings)
+        {
+            return null;
+        }
+
+        string? latestRunMatch = null;
+        string? lastClaudeEntry = null;
+        foreach (var (key, runId) in mappings)
+        {
+            if (!key.StartsWith(SessionMappingKeyPrefix, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var sessionId = key[SessionMappingKeyPrefix.Length..];
+            if (string.IsNullOrEmpty(sessionId))
+            {
+                continue;
+            }
+
+            lastClaudeEntry = sessionId;
+            if (!string.IsNullOrEmpty(metadata.LatestRunId) && runId == metadata.LatestRunId)
+            {
+                latestRunMatch = sessionId;
+            }
+        }
+
+        return latestRunMatch ?? lastClaudeEntry;
+    }
+
+    /// <summary>
     /// Persist the latest Claude SDK session id into <see cref="ThreadMetadata.SessionMappings"/>
     /// alongside the base metadata. The mapping uses the conventional
     /// <c>"claude-sdk:{sessionId}"</c> key shape so it does not collide with mappings
-    /// from other providers.
+    /// from other providers. <see cref="OnThreadRecoveredAsync"/> reads it back on recovery.
     /// </summary>
     protected override async Task UpdateMetadataAsync(CancellationToken ct)
     {
@@ -272,37 +394,46 @@ public sealed class ClaudeAgentLoop : MultiTurnAgentBase
         try
         {
             var latestRun = LatestRunId;
-            var existing = await Store.LoadMetadataAsync(ThreadId, ct);
+            var sessionId = CurrentSessionId;
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
-            // Merge claude-sdk session mapping into the existing dictionary.
-            var sessionMappings = existing?.SessionMappings;
-            if (!string.IsNullOrEmpty(CurrentSessionId) && !string.IsNullOrEmpty(latestRun))
-            {
-                var merged = sessionMappings == null ? [] : new Dictionary<string, string>(sessionMappings);
-                merged[$"claude-sdk:{CurrentSessionId}"] = latestRun;
-                sessionMappings = merged;
-            }
+            // Atomic for the same reason as the base write: a separate load then save drops
+            // whatever another writer set in between.
+            await Store.UpdateMetadataAsync(
+                ThreadId,
+                existing =>
+                {
+                    // Merge claude-sdk session mapping into the existing dictionary.
+                    var sessionMappings = existing?.SessionMappings;
+                    if (!string.IsNullOrEmpty(sessionId) && !string.IsNullOrEmpty(latestRun))
+                    {
+                        var merged = sessionMappings == null ? [] : new Dictionary<string, string>(sessionMappings);
+                        merged[$"{SessionMappingKeyPrefix}{sessionId}"] = latestRun;
+                        sessionMappings = merged;
+                    }
 
-            var metadata = new ThreadMetadata
-            {
-                ThreadId = ThreadId,
-                CurrentRunId = null,
-                LatestRunId = latestRun,
-                LastUpdated = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                Properties = existing?.Properties,
-                SessionMappings = sessionMappings,
+                    return new ThreadMetadata
+                    {
+                        ThreadId = ThreadId,
+                        CurrentRunId = null,
+                        LatestRunId = latestRun,
+                        LastUpdated = now,
+                        Properties = existing?.Properties,
+                        SessionMappings = sessionMappings,
 
-                // Carried, exactly as the base implementation does. This override REPLACES the
-                // base write rather than extending it, so the base class's carry-forward does not
-                // reach here - a field omitted below is written back as NULL, and a conversation
-                // with a null tenant is invisible to its own owner under Identity:Enforce.
-                TenantId = existing?.TenantId,
-                OwnerUserId = existing?.OwnerUserId,
-                OwnerAppId = existing?.OwnerAppId,
-                Visibility = existing?.Visibility,
-            };
-
-            await Store.SaveMetadataAsync(ThreadId, metadata, ct);
+                        // Carried, exactly as the base implementation does. This override REPLACES
+                        // the base write rather than extending it, so the base class's carry-forward
+                        // does not reach here - a field omitted below is written back as NULL, and a
+                        // conversation with a null tenant is invisible to its own owner under
+                        // Identity:Enforce.
+                        TenantId = existing?.TenantId,
+                        OwnerUserId = existing?.OwnerUserId,
+                        OwnerAppId = existing?.OwnerAppId,
+                        Visibility = existing?.Visibility,
+                    };
+                },
+                ct
+            );
         }
         catch (Exception ex)
         {
@@ -343,8 +474,8 @@ public sealed class ClaudeAgentLoop : MultiTurnAgentBase
 
     /// <summary>
     /// Tracks whether the current <see cref="CurrentSessionId"/> originated from the
-    /// <c>initialSessionId</c> constructor parameter (i.e. caller-seeded for
-    /// <c>--resume</c>) rather than from a live SDK event. Used by
+    /// <c>initialSessionId</c> constructor parameter or was restored from the store on
+    /// recovery (i.e. seeded for <c>--resume</c>) rather than from a live SDK event. Used by
     /// <see cref="CaptureSessionId"/> to escalate the log level when a seeded id is
     /// later replaced by a live one — that transition is a correctness signal for
     /// callers driving resume workflows.
@@ -362,7 +493,8 @@ public sealed class ClaudeAgentLoop : MultiTurnAgentBase
     /// </summary>
     /// <param name="sessionId">The session id to record.</param>
     /// <param name="isSeed">
-    /// True when the source is the constructor's <c>initialSessionId</c> parameter; false
+    /// True when the source is the constructor's <c>initialSessionId</c> parameter or the
+    /// store-restored id (<see cref="OnThreadRecoveredAsync"/>); false
     /// when the source is the live SDK (<see cref="SystemInitMessage"/> or
     /// <see cref="IClaudeAgentSdkClient.CurrentSession"/>).
     /// </param>
@@ -486,17 +618,24 @@ public sealed class ClaudeAgentLoop : MultiTurnAgentBase
             while (!ct.IsCancellationRequested)
             {
                 // Before waiting for new input, send any queued messages from previous run
-                // This ensures queued messages are fully processed before new input arrives
-                await SendQueuedMessagesBeforeNewInputAsync(ct);
+                // This ensures queued messages are fully processed before new input arrives.
+                // A batch a stop left held goes first: it is already out of the queue, and the merge
+                // would have to hold a second batch, which RetainInputs refuses. It is not always the
+                // oldest input. Input queued locally during a merged run waits behind the next channel
+                // batch, because the loop takes from the channel straight after a merged run. That
+                // order (later channel input before earlier locally queued input) predates the hold.
+                if (RetainedInputCount == 0)
+                {
+                    await SendQueuedMessagesBeforeNewInputAsync(ct);
+                }
 
-                // Wait for at least one input
-                if (!await InputReader.WaitToReadAsync(ct))
+                // The held batch, or else the drained channel, held until it reaches history
+                var batch = await TakeNextInputBatchAsync(ct);
+                if (batch == null)
                 {
                     break; // Channel completed
                 }
 
-                // Drain all available inputs
-                TryDrainInputs(out var batch);
                 if (batch.Count == 0)
                 {
                     continue;
@@ -521,13 +660,7 @@ public sealed class ClaudeAgentLoop : MultiTurnAgentBase
                 var messagesToSend = GetMessagesForClaudeSdk(batch).ToList();
 
                 // Add messages to history
-                foreach (var input in batch)
-                {
-                    foreach (var msg in input.Input.Messages)
-                    {
-                        AddToHistory(msg);
-                    }
-                }
+                AppendRetainedInputsToHistory();
 
                 // The CLI runs its own agentic loop behind this one generation id, so the run has
                 // exactly one turn from the lifecycle's point of view. The run's outcome is
@@ -753,67 +886,40 @@ public sealed class ClaudeAgentLoop : MultiTurnAgentBase
     }
 
     /// <summary>
-    /// Watch for new inputs and inject them to CLI immediately (Interactive mode only).
+    /// Watch for input that arrives during a run and queue it locally (Interactive mode only).
     /// </summary>
+    /// <remarks>
+    /// Between runs the watcher leaves input on the channel and exits: the main loop takes it next and
+    /// holds it until it reaches history. Starting a run from here raced the main loop, which never
+    /// completed that run, and it took input outside the hold that keeps it across Stop/Run.
+    /// </remarks>
     private async Task WatchAndInjectInputsAsync(CancellationToken ct)
     {
         try
         {
             while (!ct.IsCancellationRequested)
             {
-                await InputReader.WaitToReadAsync(ct);
+                // _runInProgress covers the entire run (generation + tool calls) and only resets
+                // on ResultEventMessage. Once it is false the run is over and the main loop is
+                // about to take the next input itself.
+                if (!await InputReader.WaitToReadAsync(ct) || !_runInProgress)
+                {
+                    return;
+                }
 
                 if (TryDrainInputs(out var newInputs) && newInputs.Count > 0)
                 {
                     // Collect messages
                     var messagesToSend = GetMessagesForClaudeSdk(newInputs).ToList();
 
-                    // Check if we should queue locally:
-                    // _runInProgress covers the entire run (generation + tool calls) and only resets
-                    // on ResultEventMessage. When true, SDK will REMOVE messages, so we queue locally.
-                    //
-                    // Note: _awaitingDequeue is no longer needed here because _runInProgress is set
-                    // BEFORE SendAsync and only reset on ResultEventMessage, so it covers the entire
-                    // period when messages would be removed.
-                    if (_runInProgress)
-                    {
-                        // Queue locally - run is in progress (would get removed)
-                        _localMessageQueue.Enqueue((messagesToSend, newInputs));
-                        Logger.LogDebug(
-                            "Queued {MessageCount} messages locally (run in progress, tools pending: {PendingTools}). InputCount: {InputCount}",
-                            messagesToSend.Count,
-                            _pendingToolCalls,
-                            newInputs.Count
-                        );
-                    }
-                    else
-                    {
-                        // Safe to send directly
-                        // Track inputs for dequeue correlation
-                        var assignment = await StartRunAsync(newInputs, ct: ct);
-                        foreach (var input in newInputs)
-                        {
-                            _pendingCliInputs.Enqueue((input, assignment));
-                        }
-
-                        // Add to history
-                        foreach (var input in newInputs)
-                        {
-                            foreach (var msg in input.Input.Messages)
-                            {
-                                AddToHistory(msg);
-                            }
-                        }
-
-                        await ReportContextLoadedAsync(assignment.RunId, assignment.GenerationId, messagesToSend, ct);
-
-                        // Set flags BEFORE SendAsync to prevent race condition
-                        _runInProgress = true;
-                        _awaitingDequeue = true;
-                        await _client!.SendAsync(messagesToSend, ct);
-
-                        Logger.LogInformation("Injected {Count} inputs to CLI mid-run", newInputs.Count);
-                    }
+                    // Queue locally - run is in progress, and the SDK would REMOVE a message sent now
+                    _localMessageQueue.Enqueue((messagesToSend, newInputs));
+                    Logger.LogDebug(
+                        "Queued {MessageCount} messages locally (run in progress, tools pending: {PendingTools}). InputCount: {InputCount}",
+                        messagesToSend.Count,
+                        _pendingToolCalls,
+                        newInputs.Count
+                    );
                 }
             }
         }
@@ -846,6 +952,10 @@ public sealed class ClaudeAgentLoop : MultiTurnAgentBase
             mergedInputs.AddRange(nextBatch.Inputs);
         }
 
+        // Out of the local queue now: held until it reaches history, so a stop inside StartRunAsync
+        // leaves it for the next run, which takes it through the ordinary run path.
+        RetainInputs(mergedInputs);
+
         Logger.LogInformation(
             "Merged {BatchCount} queued batches into single run. Total messages: {MessageCount}, Total inputs: {InputCount}",
             mergedInputs.Count,
@@ -865,13 +975,7 @@ public sealed class ClaudeAgentLoop : MultiTurnAgentBase
         }
 
         // Add ALL messages to history
-        foreach (var input in mergedInputs)
-        {
-            foreach (var msg in input.Input.Messages)
-            {
-                AddToHistory(msg);
-            }
-        }
+        AppendRetainedInputsToHistory();
 
         // One generation id, one lifecycle turn — same shape as the ordinary run path above.
         BeginTurn(assignment.RunId, assignment.GenerationId);
@@ -887,13 +991,17 @@ public sealed class ClaudeAgentLoop : MultiTurnAgentBase
 
             await CompleteTurnAsync(assignment.RunId, assignment.GenerationId, ct: ct);
 
-            // No pending messages after merge (we processed all of them)
+            // Before the completion, as on the ordinary run path: a client must be told which run took
+            // its input before it hears that run ended.
+            await FlushPendingRunAssignmentsAsync(assignment.RunId, ct);
+
+            // Input that arrived while this merged run was running is still queued locally.
             await CompleteRunAsync(
                 assignment.RunId,
                 assignment.GenerationId,
                 wasForked: isExplicitFork,
                 forkedToRunId: isExplicitFork ? assignment.RunId : null,
-                pendingMessageCount: 0,
+                pendingMessageCount: _localMessageQueue.Count,
                 ct: ct
             );
         }
@@ -903,12 +1011,14 @@ public sealed class ClaudeAgentLoop : MultiTurnAgentBase
             // reported as failed, so the turn swept behind it does not claim success.
             Logger.LogError(ex, "Error during merged run {RunId}", assignment.RunId);
 
+            await FlushPendingRunAssignmentsAsync(assignment.RunId, ct);
+
             await CompleteRunAsync(
                 assignment.RunId,
                 assignment.GenerationId,
                 wasForked: isExplicitFork,
                 forkedToRunId: isExplicitFork ? assignment.RunId : null,
-                pendingMessageCount: 0,
+                pendingMessageCount: _localMessageQueue.Count,
                 isError: true,
                 errorMessage: ex.Message,
                 ct: ct

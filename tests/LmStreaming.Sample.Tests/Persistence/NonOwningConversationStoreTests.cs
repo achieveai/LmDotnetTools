@@ -26,6 +26,66 @@ public sealed class NonOwningConversationStoreTests
     }
 
     [Fact]
+    public async Task NonOwningWrapper_ForwardsPrefixLookup_ToUnderlyingCapability()
+    {
+        var underlying = new Mock<IConversationStore>(MockBehavior.Strict);
+        var lookup = underlying.As<IConversationThreadIdLookupStore>();
+        lookup
+            .Setup(store => store.ListThreadIdsByPrefixAsync("subagent-scope-", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(["subagent-scope-agent-1"]);
+        var wrapper = new NonOwningConversationStore(underlying.Object);
+
+        var ids = await wrapper.ListThreadIdsByPrefixAsync("subagent-scope-");
+
+        ids.Should().Equal("subagent-scope-agent-1");
+        lookup.Verify(
+            capability => capability.ListThreadIdsByPrefixAsync("subagent-scope-", It.IsAny<CancellationToken>()),
+            Times.Once
+        );
+    }
+
+    [Fact]
+    public async Task NonOwningWrapper_PrefixLookup_FallsBackToListing_WhenTheStoreLacksTheCapability()
+    {
+        // A wrapped store without the capability must still answer through the paged listing, or the
+        // allocator's first spawn on a counterless root throws instead of falling back.
+        var inner = new Mock<IConversationStore>(MockBehavior.Strict);
+        inner
+            .Setup(store => store.ListThreadsAsync(500, 0, null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([
+                new ThreadMetadata { ThreadId = "subagent-scope-agent-2", LastUpdated = 0 },
+                new ThreadMetadata { ThreadId = "thread-unrelated", LastUpdated = 0 },
+                new ThreadMetadata { ThreadId = "subagent-scope-agent-1", LastUpdated = 0 },
+            ]);
+        var wrapper = new NonOwningConversationStore(inner.Object);
+
+        var ids = await wrapper.ListThreadIdsByPrefixAsync("subagent-scope-");
+
+        ids.Should().Equal("subagent-scope-agent-1", "subagent-scope-agent-2");
+    }
+
+    [Fact]
+    public async Task NonOwningWrapper_ForwardsBothRelationReadsAndCancellation()
+    {
+        var underlying = new Mock<IConversationStore>(MockBehavior.Strict);
+        var relations = underlying.As<IConversationRelationStore>();
+        using var cancellation = new CancellationTokenSource();
+        IReadOnlyList<ConversationParentLink> links = [new("child", "root")];
+        IReadOnlyList<string> forks = ["fork"];
+        relations.Setup(store => store.ListSubAgentParentLinksAsync(cancellation.Token)).ReturnsAsync(links);
+        relations.Setup(store => store.ListDirectForkThreadIdsAsync("root", cancellation.Token)).ReturnsAsync(forks);
+        var wrapper = new NonOwningConversationStore(underlying.Object);
+
+        var actualLinks = await wrapper.ListSubAgentParentLinksAsync(cancellation.Token);
+        var actualForks = await wrapper.ListDirectForkThreadIdsAsync("root", cancellation.Token);
+
+        actualLinks.Should().BeSameAs(links);
+        actualForks.Should().BeSameAs(forks);
+        relations.VerifyAll();
+        underlying.VerifyNoOtherCalls();
+    }
+
+    [Fact]
     public async Task NonOwningWrapper_ForwardsMessageWritesAndReads_ToUnderlyingStore()
     {
         var underlying = new InMemoryConversationStore();
@@ -61,6 +121,36 @@ public sealed class NonOwningConversationStoreTests
 
         var fromWrapper = await wrapper.ListAcceptedInputIdsAsync(ThreadId);
         fromWrapper.Should().Contain("input-1");
+    }
+
+    [Fact]
+    public async Task NonOwningWrapper_ForwardsListingArgumentsAndResult_ToUnderlyingStore()
+    {
+        var store = new Mock<IConversationStore>(MockBehavior.Strict);
+        var listing = store.As<IConversationListingStore>();
+        var keys = new HashSet<string>(StringComparer.Ordinal) { "title" };
+        var scope = ConversationListScope.ForTenant("tenant-a");
+        var options = new ConversationListOptions { ExcludedThreadIdPrefixes = ["subagent-"], ExcludeDeleted = true };
+        using var cancellation = new CancellationTokenSource();
+        IReadOnlyList<ConversationListingRow> expected =
+        [
+            new ConversationListingRow
+            {
+                ThreadId = "thread-1",
+                LastUpdated = 42,
+                Properties = new Dictionary<string, string?> { ["title"] = "Title" },
+            },
+        ];
+        listing
+            .Setup(inner => inner.ListConversationRowsAsync(keys, scope, 7, 3, options, cancellation.Token))
+            .ReturnsAsync(expected);
+        var wrapper = new NonOwningConversationStore(store.Object);
+
+        var actual = await wrapper.ListConversationRowsAsync(keys, scope, 7, 3, options, cancellation.Token);
+
+        actual.Should().BeSameAs(expected);
+        listing.VerifyAll();
+        store.VerifyNoOtherCalls();
     }
 
     private static NonOwningConversationStore WithProvenance(
@@ -311,5 +401,105 @@ public sealed class NonOwningConversationStoreTests
                     + "in its PERSISTED metadata"
             );
         SubAgentProvenance.TryProject(afterRestart, "thread-parent")!.Status.Should().Be("running");
+    }
+
+    /// <summary>
+    /// The stamp is resolved BEFORE the store lock (the supplier walks the live registry), so a slow
+    /// lock lets a newer run write first. When the older write then runs, its unrelated caller update
+    /// must survive, while the wrapper refuses the older run's terminal stamp over the newer run's write.
+    /// </summary>
+    [Fact]
+    public async Task NonOwningWrapper_DoesNotApplyStaleStamp_OverANewerRunsWrite_WhenTheLockWasSlow()
+    {
+        var underlying = new InMemoryConversationStore();
+        var status = SubAgentStatus.Completed;
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var holdNextLock = true;
+
+        // Holds the first metadata update before it takes the underlying store's lock.
+        var gated = new Mock<IConversationStore>(MockBehavior.Strict);
+        _ = gated
+            .Setup(store =>
+                store.UpdateMetadataAsync(
+                    ThreadId,
+                    It.IsAny<Func<ThreadMetadata?, ThreadMetadata>>(),
+                    It.IsAny<CancellationToken>()
+                )
+            )
+            .Returns(
+                async (string threadId, Func<ThreadMetadata?, ThreadMetadata> update, CancellationToken ct) =>
+                {
+                    if (holdNextLock)
+                    {
+                        holdNextLock = false;
+                        entered.SetResult();
+                        await gate.Task;
+                    }
+
+                    await underlying.UpdateMetadataAsync(threadId, update, ct);
+                }
+            );
+
+        var wrapper = new NonOwningConversationStore(
+            gated.Object,
+            ThreadId,
+            () =>
+                SubAgentProvenance.Build(
+                    "thread-parent",
+                    new SubAgentSnapshot(
+                        AgentId: "child-1",
+                        Name: "alpha",
+                        TemplateName: "code-reviewer:security",
+                        Task: "check auth",
+                        Status: status,
+                        ThreadId: ThreadId,
+                        LastActivityUtc: null,
+                        TerminalAtUtc: status == SubAgentStatus.Completed
+                            ? DateTimeOffset.FromUnixTimeMilliseconds(1_000_000)
+                            : null
+                    )
+                )
+        );
+
+        // Epoch E: the terminal push resolves its Completed stamp, then waits on the lock.
+        // Its unrelated caller update must still run even when the stamp is refused.
+        var terminalPush = wrapper.UpdateMetadataAsync(
+            ThreadId,
+            existing =>
+                (existing ?? new ThreadMetadata { ThreadId = ThreadId, LastUpdated = 1 }) with
+                {
+                    Properties = (existing?.Properties ?? ImmutableDictionary<string, object>.Empty).SetItem(
+                        "caller.marker",
+                        "kept"
+                    ),
+                }
+        );
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Epoch E+1: a newer run is admitted and its write reaches the store first.
+        status = SubAgentStatus.Running;
+        await wrapper.UpdateMetadataAsync(
+            ThreadId,
+            existing =>
+                (existing ?? new ThreadMetadata { ThreadId = ThreadId, LastUpdated = 1 }) with
+                {
+                    LastUpdated = 2,
+                }
+        );
+
+        // The superseded push finally runs; its caller update survives without the old stamp.
+        gate.SetResult();
+        await terminalPush.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var saved = await underlying.LoadMetadataAsync(ThreadId);
+        saved!
+            .Properties!.Should()
+            .NotContainKey(
+                SubAgentProvenance.TerminalAtKey,
+                "the older run's terminal instant must not land over the newer run's write"
+            );
+        SubAgentProvenance.TryProject(saved, "thread-parent")!.Status.Should().Be("running");
+        saved.Properties!["caller.marker"].Should().Be("kept");
     }
 }

@@ -1,3 +1,6 @@
+using System.Runtime.CompilerServices;
+using System.Text;
+using System.Text.RegularExpressions;
 using AchieveAi.LmDotnetTools.LmCore.Models;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Compaction;
 
@@ -22,7 +25,11 @@ public static class CompactionHostSetup
     public static CompactionOptions BindOptions(IConfiguration configuration)
     {
         ArgumentNullException.ThrowIfNull(configuration);
-        return configuration.GetSection(SectionName).Get<CompactionOptions>() ?? new CompactionOptions();
+        var section = configuration.GetSection(SectionName);
+        var options = section.Get<CompactionOptions>() ?? new CompactionOptions();
+
+        // Bound with no CacheTtl key, the option reads as a host-set 5 minutes (see WithCacheTtlUnset).
+        return section[nameof(CompactionOptions.CacheTtl)] is null ? options.WithCacheTtlUnset() : options;
     }
 
     /// <summary>
@@ -71,6 +78,11 @@ public static class CompactionHostSetup
         };
     }
 
+    // Create runs once per root loop, and the o200k rank tables are ~45 MB. Building them per call kept one
+    // copy alive per live loop (19 copies, ~850 MB, in a profiled review host), so one counter is shared per
+    // process. Tiktoken's per-piece count cache is a ConcurrentDictionary, so the encoder is safe to share.
+    private static readonly Lazy<Func<string?, long>> O200kTextTokens = new(CreateO200kTextTokens);
+
     /// <summary>
     ///     The tokenizer <see cref="CompactionOptions.TextTokenizer"/> names, or null for the library's length / 4
     ///     heuristic. <c>o200k</c> is the encoding of the GPT-4o and GPT-5 families, which the eval's routes use; the
@@ -90,8 +102,55 @@ public static class CompactionHostSetup
             );
         }
 
-        var encoder = new Tiktoken.Encoder(new Tiktoken.Encodings.O200KBase());
-        return text => string.IsNullOrEmpty(text) ? 0 : encoder.CountTokens(text);
+        return O200kTextTokens.Value;
+    }
+
+    private static Func<string?, long> CreateO200kTextTokens()
+    {
+        const int MaxPieceUtf8Bytes = 4096;
+        var encoding = new Tiktoken.Encodings.O200KBase();
+        var encoder = new Tiktoken.Encoder(encoding);
+        var pieces = new Regex(encoding.Pattern, RegexOptions.Compiled);
+        return CountOncePerString(text =>
+        {
+            // UTF-8 needs at most three bytes per UTF-16 code unit. Keep both
+            // GetByteCount and the native tokenizer's int count from overflowing.
+            if (text.Length > int.MaxValue / 3)
+            {
+                return 3L * text.Length;
+            }
+
+            foreach (var piece in pieces.EnumerateMatches(text.AsSpan()))
+            {
+                // Tiktoken 2.2 allocates two int[pieceBytes + 1] arrays on the
+                // stack. Screen that allocation; a whole-input cap would distort
+                // ordinary long code. One token per UTF-8 byte is an upper bound.
+                if (
+                    piece.Length > MaxPieceUtf8Bytes
+                    || Encoding.UTF8.GetByteCount(text.AsSpan(piece.Index, piece.Length)) > MaxPieceUtf8Bytes
+                )
+                {
+                    return Encoding.UTF8.GetByteCount(text);
+                }
+            }
+
+            return encoder.CountTokens(text);
+        });
+    }
+
+    /// <summary>
+    ///     <paramref name="count"/>, run once per string instance. Compaction sizes the whole request several
+    ///     times a turn (the observation, the policy pass, the measured usage), and the history's strings are the
+    ///     same instances each time, so without this every turn re-tokenized every earlier message: ~0.7 cores
+    ///     on the review host (2026-10-27 profile). Keyed by reference, so a string is never answered with another
+    ///     string's count, and an entry lives only as long as its string.
+    /// </summary>
+    internal static Func<string?, long> CountOncePerString(Func<string, long> count)
+    {
+        ArgumentNullException.ThrowIfNull(count);
+        var counts = new ConditionalWeakTable<string, StrongBox<long>>();
+        ConditionalWeakTable<string, StrongBox<long>>.CreateValueCallback measure = text => new(count(text));
+        return text => string.IsNullOrEmpty(text) ? 0 : counts.GetValue(text, measure).Value;
     }
 
     /// <summary>The text after a leading <c>---</c>…<c>---</c> block, trimmed; the whole text when there is none.</summary>

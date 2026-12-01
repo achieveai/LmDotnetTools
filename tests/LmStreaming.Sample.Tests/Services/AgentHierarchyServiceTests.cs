@@ -6,6 +6,7 @@ using AchieveAi.LmDotnetTools.LmCore.Middleware;
 using AchieveAi.LmDotnetTools.LmCore.Models;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Collaboration;
 using AchieveAi.LmDotnetTools.LmMultiTurn.SubAgents;
+using AchieveAi.LmDotnetTools.LmTestUtils;
 using LmStreaming.Sample.Services;
 using LmStreaming.Sample.Tests.TestDoubles;
 using Microsoft.Extensions.Logging;
@@ -116,6 +117,111 @@ public sealed class AgentHierarchyServiceTests
         child.Template.Should().Be("worker");
     }
 
+    [Fact]
+    public async Task BuildAsync_CompactRelations_HydratesOnlyDirectChildrenInLegacyOrder()
+    {
+        var rows = new Dictionary<string, ThreadMetadata>(StringComparer.Ordinal)
+        {
+            [RootThread] = new ThreadMetadata
+            {
+                ThreadId = RootThread,
+                LastUpdated = 0,
+                TenantId = "tenant-a",
+            },
+            ["subagent-child-a"] = PersistedChild("subagent-child-a", RootThread, "tenant-a", lastUpdated: 10),
+            ["subagent-child-b"] = PersistedChild("subagent-child-b", RootThread, "tenant-a", lastUpdated: 10),
+            ["subagent-foreign"] = PersistedChild("subagent-foreign", RootThread, "tenant-b", lastUpdated: 20),
+            ["subagent-grandchild"] = PersistedChild(
+                "subagent-grandchild",
+                "subagent-child-a",
+                "tenant-a",
+                lastUpdated: 30
+            ),
+        };
+        var loaded = new List<string>();
+        var store = new Mock<IConversationStore>(MockBehavior.Strict);
+        var relations = store.As<IConversationRelationStore>();
+        relations
+            .Setup(capability => capability.ListSubAgentParentLinksAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([
+                new ConversationParentLink("subagent-child-a", RootThread),
+                new("subagent-child-b", RootThread),
+                new("subagent-foreign", RootThread),
+                new("subagent-grandchild", "subagent-child-a"),
+            ]);
+        store
+            .Setup(inner => inner.LoadMetadataAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(
+                (string threadId, CancellationToken _) =>
+                {
+                    loaded.Add(threadId);
+                    return rows.TryGetValue(threadId, out var row) ? row : null;
+                }
+            );
+        var logger = new CapturingLogger<AgentHierarchyService>();
+        await using var pool = CreateFakeAgentPool();
+        var service = new AgentHierarchyService(
+            pool,
+            new WorkflowRunRegistry(),
+            store.Object,
+            logger,
+            new SubAgentScanCoverageCache()
+        );
+
+        var (children, isKnown, _) = await service.BuildAsync(RootThread, viewerAgentId: null, CancellationToken.None);
+
+        isKnown.Should().BeTrue();
+        children.Select(child => child.ThreadId).Should().Equal("subagent-child-b", "subagent-child-a");
+        loaded.Should().BeEquivalentTo([RootThread, "subagent-child-a", "subagent-child-b", "subagent-foreign"]);
+        loaded.Should().NotContain("subagent-grandchild");
+        logger.Entries.Should().NotContain(entry => entry.Level == LogLevel.Warning);
+        relations.VerifyAll();
+        store.VerifyAll();
+        store.Verify(
+            catalog =>
+                catalog.ListThreadsAsync(
+                    It.IsAny<int>(),
+                    It.IsAny<int>(),
+                    It.IsAny<ConversationListOptions>(),
+                    It.IsAny<CancellationToken>()
+                ),
+            Times.Never
+        );
+    }
+
+    [Fact]
+    public async Task BuildAsync_FallbackWarnsOnlyOnceAcrossServiceInstances()
+    {
+        typeof(AgentHierarchyService)
+            .GetField(
+                "s_relationFallbackWarningLogged",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static
+            )!
+            .SetValue(null, 0);
+        var logger = new CapturingLogger<AgentHierarchyService>();
+        var store = new InMemoryConversationStore();
+        await using var pool = CreateFakeAgentPool();
+
+        foreach (var threadId in new[] { "root-a", "root-b" })
+        {
+            var service = new AgentHierarchyService(
+                pool,
+                new WorkflowRunRegistry(),
+                store,
+                logger,
+                new SubAgentScanCoverageCache()
+            );
+            _ = await service.BuildAsync(threadId, viewerAgentId: null, CancellationToken.None);
+        }
+
+        logger
+            .Entries.Should()
+            .ContainSingle(entry =>
+                entry.Level == LogLevel.Warning
+                && entry.Message.Contains("falling back to full conversation listing", StringComparison.Ordinal)
+            );
+    }
+
     /// <summary>
     /// The twin of
     /// <c>ConversationDescendantScannerTests.ScanAsync_ListsEveryChild_WhenAThreadIsTouchedWhileTheScanIsRunning</c>,
@@ -186,13 +292,14 @@ public sealed class AgentHierarchyServiceTests
     }
 
     [Fact]
-    public async Task BuildAsync_ForALiveNonMultiTurnAgentLoop_NeverCallsListThreadsAsync()
+    public async Task BuildAsync_ForALiveNonMultiTurnAgentLoop_ScansOncePerHydration_AndListsTheSavedChild()
     {
-        // PRRT_kwDOOPysWM6V1mjj: `loop is null` used to stand in for "no live coverage", but a live
-        // Codex/Copilot CLI pool entry (or any other non-MultiTurnAgentLoop IMultiTurnAgent) also makes
-        // `loop` null — so it paid for the same bounded-but-expensive multi-page store scan on every
-        // 3-second hot poll, even though it can never own an Agent-tool SubAgentManager roster to begin
-        // with. A persisted provenance child is seeded to prove the scan is skipped, not merely empty.
+        // PRRT_kwDOOPysWM6V1mjj: a live Codex/Copilot/Claude CLI pool entry (or any other
+        // non-MultiTurnAgentLoop IMultiTurnAgent) used to pay for the bounded-but-expensive multi-page
+        // store scan on every 3-second hot poll. It then skipped the scan outright, which hid the
+        // children an API loop left behind when a provider switch replaced it with a CLI agent (#792).
+        // The scan now runs once per hydrated agent (the cache owner is the agent itself) and its answer
+        // is reused by every later poll.
         const string childId = "cli-sibling-child";
         var store = new InMemoryConversationStore();
         await store.SaveMetadataAsync(
@@ -233,15 +340,16 @@ public sealed class AgentHierarchyServiceTests
             new SubAgentScanCoverageCache()
         );
 
+        var (rows, _, _) = await service.BuildAsync(RootThread, viewerAgentId: null, CancellationToken.None);
+        var scansAfterHydration = countingStore.ListThreadsCallCount;
+        _ = await service.BuildAsync(RootThread, viewerAgentId: null, CancellationToken.None);
         _ = await service.BuildAsync(RootThread, viewerAgentId: null, CancellationToken.None);
 
+        rows.Should().ContainSingle(r => r.AgentId == childId, "the saved child is the only record of it");
+        scansAfterHydration.Should().BeGreaterThan(0, "guard: the first poll after hydration reads the saved roster");
         countingStore
             .ListThreadsCallCount.Should()
-            .Be(
-                0,
-                "a live CLI/non-owning agent can never have an Agent-tool SubAgentManager roster, so the "
-                    + "persisted-provenance scan must be skipped for it just like a live MultiTurnAgentLoop"
-            );
+            .Be(scansAfterHydration, "later polls of the same live agent reuse that answer instead of rescanning");
     }
 
     [Fact]
@@ -325,12 +433,9 @@ public sealed class AgentHierarchyServiceTests
     }
 
     [Fact]
-    public async Task ScanPersistedSubAgentChildren_WarnsWhenTheThreadCapIsReached()
+    public async Task ScanPersistedSubAgentChildren_FindsOldChildrenBeyondTwoThousandUnrelatedThreads()
     {
-        // Seeds ONE MORE thread than the scan's cap, which is exactly what truncation is: the scan asks for
-        // cap + 1 and gets it back full, so it knows a thread it will not look at exists. Without the
-        // warning an operator has no signal that the sub-agent listing for a very long-lived store became
-        // incomplete — and the incomplete roster is then cached for the process lifetime.
+        // Newer unrelated rows must not hide an older running child.
         const int scanCap = 2000;
         var store = new InMemoryConversationStore();
         for (var i = 0; i <= scanCap; i++)
@@ -350,17 +455,11 @@ public sealed class AgentHierarchyServiceTests
             new SubAgentScanCoverageCache()
         );
 
-        _ = await service.BuildAsync(RootThread, viewerAgentId: null, CancellationToken.None);
+        await SeedProvenanceChildAsync(store, "old-child", tenantId: null);
+        var nodes = await service.BuildAsync(RootThread, viewerAgentId: null, CancellationToken.None);
 
-        logger
-            .Entries.Should()
-            .Contain(
-                e =>
-                    e.Level == LogLevel.Warning
-                    && e.Message.Contains(RootThread, StringComparison.Ordinal)
-                    && e.Message.Contains(scanCap.ToString(), StringComparison.Ordinal),
-                "hitting the scan cap must be observable, not a silent truncation"
-            );
+        nodes.Rows.Select(n => n.AgentId).Should().Contain("old-child");
+        logger.Entries.Should().NotContain(e => e.Level == LogLevel.Warning);
     }
 
     [Fact]
@@ -545,6 +644,183 @@ public sealed class AgentHierarchyServiceTests
                     "a root transcript read for the grandchild must succeed after restart, not fail closed "
                         + "with unknown_target"
                 );
+        }
+        finally
+        {
+            if (Directory.Exists(indexDirectory))
+            {
+                Directory.Delete(indexDirectory, recursive: true);
+            }
+        }
+    }
+
+    /// <summary>
+    /// #792: a provider switch onto a CLI agent recreates the parent and stops the sub-agent its old loop
+    /// was running, saving the reason <c>parent_recreated</c>. The roster must still show that child, and
+    /// why it stopped, once the live agent is a CLI one that owns no sub-agents of its own: with
+    /// collaboration off it used to drop out of the listing, and with it on the saved tab still said
+    /// <c>running</c> and read back as <c>interrupted</c>.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BuildAsync_AfterARecreateOntoACliAgent_ListsTheStoppedChild_AsParentRecreated(bool collaboration)
+    {
+        var indexDirectory = Path.Combine(
+            Path.GetTempPath(),
+            "AgentHierarchyServiceTests-" + Guid.NewGuid().ToString("N")
+        );
+        var store = new InMemoryConversationStore();
+        var childEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var subAgentOptions = new SubAgentOptions
+        {
+            Templates = new Dictionary<string, SubAgentTemplate>
+            {
+                ["worker"] = new SubAgentTemplate
+                {
+                    SystemPrompt = "You are a worker.",
+                    Description = "Does work.",
+                    AgentFactory = () => BlockingProvider(childEntered),
+                },
+            },
+            MaxConcurrentSubAgents = 5,
+            // The same wiring as Program.cs: the manager also asks for the ROOT's store, with no parent.
+            ProvenanceAwareConversationStoreFactory = (childThreadId, parentThreadId, describeChild) =>
+                parentThreadId is null
+                    ? new NonOwningConversationStore(store)
+                    : new NonOwningConversationStore(
+                        store,
+                        provenanceThreadId: childThreadId,
+                        provenance: () => SubAgentProvenance.Build(parentThreadId, describeChild(childThreadId))
+                    ),
+        };
+        MultiTurnAgentLoop? apiLoop = null;
+        await using var pool = new MultiTurnAgentPool(
+            context => new MultiTurnAgentPool.AgentCreationResult(
+                apiLoop is null
+                    ? apiLoop = new MultiTurnAgentLoop(
+                        BlockingProvider(),
+                        new FunctionRegistry(),
+                        threadId: RootThread,
+                        subAgentOptions: subAgentOptions,
+                        collaboration: collaboration
+                            ? AgentCollaborationSetup.CreateRoot(
+                                new AgentCollaborationOptions { MaxDelegationDepth = 2 },
+                                collaborationId: "collab-1",
+                                agentId: "root-agent"
+                            )
+                            : null
+                    )
+                    : new FakeMultiTurnAgent(context.ThreadId)
+            ),
+            new Agents.FakeProviderRegistry(defaultProviderId: "test", available: ["test", "claude"]).ToReal(),
+            store,
+            NullLogger<MultiTurnAgentPool>.Instance
+        );
+        var registry = new WorkflowRunRegistry(indexDirectory);
+        var cache = new SubAgentScanCoverageCache();
+        AgentHierarchyService Service() =>
+            new(pool, registry, store, NullLogger<AgentHierarchyService>.Instance, cache);
+
+        try
+        {
+            // The panel polls a reopened conversation before its first message loads an agent, so the
+            // childless answer is already cached by then. The CLI agent the switch hydrates must read
+            // the saved roster afresh rather than reuse that answer.
+            _ = await Service().BuildAsync(RootThread, viewerAgentId: null, CancellationToken.None);
+            var mode = SystemChatModes.GetById(SystemChatModes.DefaultModeId)!;
+            _ = pool.GetOrCreateAgent(RootThread, mode, requestedProviderId: "test", requestResponseDumpFileName: null);
+            using var spawned = JsonDocument.Parse(
+                await apiLoop!.SubAgentManager!.SpawnAsync(
+                    "worker",
+                    "long task",
+                    name: "alpha",
+                    runInBackground: true,
+                    role: "worker",
+                    description: "Works on the long task."
+                )
+            );
+            var childId = spawned.RootElement.GetProperty("agent_id").GetString()!;
+            await childEntered.Task.WaitAsync(Wait.DefaultTimeout);
+            var (before, _, _) = await Service().BuildAsync(RootThread, viewerAgentId: null, CancellationToken.None);
+            before.Should().ContainSingle(r => r.AgentId == childId).Which.Status.Should().Be("running", "guard");
+
+            var switched = await pool.SwitchProviderAsync(RootThread, "claude", mode);
+            switched.Kind.Should().Be(MultiTurnAgentPool.AgentSwitchKind.Recreated, "guard: the CLI arm recreates");
+
+            SubAgentSummary? child = null;
+            await Wait.UntilAsync(
+                async () =>
+                {
+                    var (rows, _, _) = await Service()
+                        .BuildAsync(RootThread, viewerAgentId: null, CancellationToken.None);
+                    child = rows.SingleOrDefault(r => r.AgentId == childId);
+                    return child?.Status == "stopped";
+                },
+                "the roster lists the stopped child after the recreate",
+                observed: () => $"child row: {child?.Status ?? "<missing>"} / {child?.FailureCode ?? "<no code>"}"
+            );
+            child!.FailureCode.Should().Be(SubAgentFailureCodes.ParentRecreated);
+        }
+        finally
+        {
+            if (Directory.Exists(indexDirectory))
+            {
+                Directory.Delete(indexDirectory, recursive: true);
+            }
+        }
+    }
+
+    /// <summary>
+    /// A saved tab that reads back interrupted takes the ending of the saved row with the same id only
+    /// when both are the same transcript. With collaboration off the root manager and a workflow
+    /// controller number their children separately, so a delegate's <c>agent-1</c> must not inherit
+    /// the root's completed <c>agent-1</c>.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task BuildAsync_AnInterruptedTab_TakesTheSavedEnding_OnlyFromTheSameTranscript(bool sameTranscript)
+    {
+        const string agentId = "agent-1";
+        var indexDirectory = Path.Combine(
+            Path.GetTempPath(),
+            "AgentHierarchyServiceTests-" + Guid.NewGuid().ToString("N")
+        );
+        try
+        {
+            var store = new InMemoryConversationStore();
+            await SeedProvenanceChildAsync(store, agentId, tenantId: null);
+            var registry = new WorkflowRunRegistry(indexDirectory);
+            var tabThread = sameTranscript ? SubAgentThreadIds.For(RootThread, agentId) : "delegate-transcript";
+            registry.PersistTabs(
+                RootThread,
+                [
+                    new SubAgentSummary
+                    {
+                        AgentId = agentId,
+                        Template = "delegate",
+                        Task = "the delegate's task",
+                        Status = AgentCollaborationStatuses.Running,
+                        ThreadId = tabThread,
+                    },
+                ]
+            );
+            await using var pool = CreateFakeAgentPool();
+            var service = new AgentHierarchyService(
+                pool,
+                registry,
+                store,
+                NullLogger<AgentHierarchyService>.Instance,
+                new SubAgentScanCoverageCache()
+            );
+
+            var (rows, _, _) = await service.BuildAsync(RootThread, viewerAgentId: null, CancellationToken.None);
+
+            var row = rows.Should().ContainSingle(r => r.AgentId == agentId).Subject;
+            row.ThreadId.Should().Be(tabThread);
+            row.Status.Should()
+                .Be(sameTranscript ? AgentCollaborationStatuses.Completed : SubAgentSummary.InterruptedStatus);
         }
         finally
         {
@@ -1104,10 +1380,11 @@ public sealed class AgentHierarchyServiceTests
     /// stylistic. The child this stamps provenance onto was spawned with <c>run_in_background</c> and is
     /// running its own turn against this same store, where
     /// <c>ContextObservationProjection.RecordAsync</c> merges <c>context.*</c> keys into this very row
-    /// through the store's atomic read-modify-write. A blind <c>SaveMetadataAsync</c> does not take the
-    /// store's metadata lock (see <see cref="InMemoryConversationStore"/>), so it can land INSIDE that
-    /// read-modify-write's window — after the projection has read the row, before it writes back — and
-    /// be written straight back out. The provenance keys vanish, and the cold-path scan that projects
+    /// through the store's atomic read-modify-write. A blind <c>SaveMetadataAsync</c> used to land INSIDE
+    /// that read-modify-write's window — after the projection had read the row, before it wrote back —
+    /// and be written straight back out. The save now waits for the store's metadata lock, but it still
+    /// writes a whole row built from an earlier read, so it would overwrite the keys merged since. Either
+    /// way the provenance keys vanish, and the cold-path scan that projects
     /// from them stops seeing the child at all. That is exactly how this test flaked on CI: not every
     /// run, and on whichever of the two children lost, so it surfaced as three different assertions
     /// failing with three different survivors.
@@ -1438,6 +1715,32 @@ public sealed class AgentHierarchyServiceTests
             }
         );
 
+    private static ThreadMetadata PersistedChild(
+        string threadId,
+        string parentThreadId,
+        string? tenantId,
+        long lastUpdated
+    ) =>
+        new()
+        {
+            ThreadId = threadId,
+            LastUpdated = lastUpdated,
+            TenantId = tenantId,
+            Properties = SubAgentProvenance.Build(
+                parentThreadId,
+                new SubAgentSnapshot(
+                    threadId,
+                    Name: threadId,
+                    TemplateName: "worker",
+                    Task: $"{threadId}'s task",
+                    Status: SubAgentStatus.Completed,
+                    ThreadId: threadId,
+                    LastActivityUtc: DateTimeOffset.UnixEpoch,
+                    TerminalAtUtc: DateTimeOffset.UnixEpoch
+                )
+            ),
+        };
+
     /// <summary>
     /// An agent whose reply stream never completes (it awaits an infinite delay), so a
     /// <see cref="MultiTurnAgentLoop"/> built on it stays registered as a LIVE loop for the whole test.
@@ -1458,6 +1761,28 @@ public sealed class AgentHierarchyServiceTests
             .Returns(
                 (IEnumerable<IMessage> _, GenerateReplyOptions? _, CancellationToken ct) =>
                     Task.FromResult(BlockingStream(ct))
+            );
+        return provider.Object;
+    }
+
+    /// <summary>As <see cref="BlockingProvider()"/>, and signals <paramref name="entered"/> once a turn starts.</summary>
+    private static IStreamingAgent BlockingProvider(TaskCompletionSource entered)
+    {
+        var provider = new Mock<IStreamingAgent>();
+        _ = provider
+            .Setup(a =>
+                a.GenerateReplyStreamingAsync(
+                    It.IsAny<IEnumerable<IMessage>>(),
+                    It.IsAny<GenerateReplyOptions>(),
+                    It.IsAny<CancellationToken>()
+                )
+            )
+            .Returns(
+                (IEnumerable<IMessage> _, GenerateReplyOptions? _, CancellationToken ct) =>
+                {
+                    _ = entered.TrySetResult();
+                    return Task.FromResult(BlockingStream(ct));
+                }
             );
         return provider.Object;
     }

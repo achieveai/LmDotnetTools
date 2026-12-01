@@ -19,7 +19,12 @@ public class AnthropicStreamParser
     private const string SyntheticServerToolIdPrefix = "srvtoolu_synth_";
 
     private readonly Dictionary<int, StreamingContentBlock> _contentBlocks = [];
-    private readonly JsonSerializerOptions _jsonOptions;
+
+    // Shared by every parser: the agent builds one per streamed request, and options built per parser made
+    // System.Text.Json rebuild the Anthropic type metadata (emitting new accessor methods) each time.
+    private static readonly JsonSerializerOptions s_jsonOptions =
+        AnthropicJsonSerializerOptionsFactory.CreateUniversal();
+
     private readonly ILogger _logger;
     private readonly List<IMessage> _messages = [];
     private string _messageId = string.Empty;
@@ -28,6 +33,7 @@ public class AnthropicStreamParser
     private AnthropicUsage? _usage;
     private int _cacheCreationTokens;
     private int _cacheWrite1hTokens;
+    private bool _cacheSplitReported;
     private int _cacheReadTokens;
     private int _initialInputTokens;
 
@@ -36,9 +42,14 @@ public class AnthropicStreamParser
     /// </summary>
     public AnthropicStreamParser(ILogger? logger = null)
     {
-        _jsonOptions = AnthropicJsonSerializerOptionsFactory.CreateUniversal();
         _logger = logger ?? NullLogger.Instance;
     }
+
+    /// <summary>
+    ///     True when the request carried 1-hour cache markers. A cache write with no TTL split then has an
+    ///     unknown 1-hour share, so the usage leaves it out instead of reporting 0.
+    /// </summary>
+    public bool OneHourCacheRequested { get; init; }
 
     /// <summary>
     ///     Processes a raw SSE event string and returns any resulting IMessage updates
@@ -137,7 +148,7 @@ public class AnthropicStreamParser
         // Get usage if available (message_start contains cache metrics)
         if (message["usage"] != null)
         {
-            _usage = JsonSerializer.Deserialize<AnthropicUsage>(message["usage"]!.ToJsonString(), _jsonOptions);
+            _usage = JsonSerializer.Deserialize<AnthropicUsage>(message["usage"]!.ToJsonString(), s_jsonOptions);
             CaptureInitialCacheMetrics();
         }
 
@@ -175,7 +186,7 @@ public class AnthropicStreamParser
                 _logger.LogDebug("Parsing citations from content_block_start: {CitationsJson}", citationsJson);
                 _contentBlocks[index].Citations = JsonSerializer.Deserialize<List<Citation>>(
                     citationsJson,
-                    _jsonOptions
+                    s_jsonOptions
                 );
                 _logger.LogDebug(
                     "Parsed {CitationCount} citations for block {Index}",
@@ -395,7 +406,7 @@ public class AnthropicStreamParser
                 {
                     try
                     {
-                        var citation = JsonSerializer.Deserialize<Citation>(citationNode.ToJsonString(), _jsonOptions);
+                        var citation = JsonSerializer.Deserialize<Citation>(citationNode.ToJsonString(), s_jsonOptions);
                         if (citation != null)
                         {
                             block.Citations ??= [];
@@ -533,7 +544,7 @@ public class AnthropicStreamParser
 
         if (usage != null)
         {
-            _usage = JsonSerializer.Deserialize<AnthropicUsage>(usage.ToJsonString(), _jsonOptions);
+            _usage = JsonSerializer.Deserialize<AnthropicUsage>(usage.ToJsonString(), s_jsonOptions);
 
             // Don't proceed if deserialization failed
             if (_usage == null)
@@ -545,8 +556,7 @@ public class AnthropicStreamParser
             // Update captured cache metrics if message_delta provides them.
             if (_usage.CacheCreationInputTokens > 0)
             {
-                _cacheCreationTokens = _usage.CacheCreationInputTokens;
-                _cacheWrite1hTokens = _usage.CacheWrite1hTokens;
+                CaptureDeltaCacheWrite(_usage);
             }
 
             if (_usage.CacheReadInputTokens > 0)
@@ -592,6 +602,19 @@ public class AnthropicStreamParser
     // Shared helper methods
 
     /// <summary>
+    ///     Takes the cache write a message_delta reports. Recorded streams repeat the message_start count here
+    ///     without its TTL split, so that split still holds. A different count without a split leaves the
+    ///     1-hour share unknown: a recorded web search stream grew from 517 written tokens to 11,769.
+    /// </summary>
+    private void CaptureDeltaCacheWrite(AnthropicUsage usage)
+    {
+        var sameWrite = usage.CacheCreationInputTokens == _cacheCreationTokens;
+        _cacheCreationTokens = usage.CacheCreationInputTokens;
+        _cacheWrite1hTokens = usage.CacheCreation?.Ephemeral1hInputTokens ?? (sameWrite ? _cacheWrite1hTokens : 0);
+        _cacheSplitReported = usage.CacheCreation is null ? sameWrite && _cacheSplitReported : usage.ReportsCacheSplit;
+    }
+
+    /// <summary>
     ///     Captures cache metrics from the initial message_start usage before they get
     ///     overwritten by message_delta (which only contains output tokens).
     /// </summary>
@@ -604,6 +627,7 @@ public class AnthropicStreamParser
 
         _cacheCreationTokens = _usage.CacheCreationInputTokens;
         _cacheWrite1hTokens = _usage.CacheWrite1hTokens;
+        _cacheSplitReported = _usage.ReportsCacheSplit;
         _cacheReadTokens = _usage.CacheReadInputTokens;
         _initialInputTokens = _usage.InputTokens;
     }
@@ -657,7 +681,9 @@ public class AnthropicStreamParser
         // write would silently turn a full cache hit — or a DeepSeek response, which never sends the
         // field — into a subset-style record that drops the whole cache read from the measured input.
         usage = usage.SetExtraProperty("cache_creation_input_tokens", _cacheCreationTokens);
-        if (_cacheCreationTokens > 0)
+        // Without a split, 0 is exact only for a 5-minute request. On a 1-hour request the share stays
+        // unknown, and the cost estimate then reads as a lower bound instead of complete.
+        if (_cacheCreationTokens > 0 && (_cacheSplitReported || !OneHourCacheRequested))
         {
             usage = usage.SetExtraProperty("ephemeral_1h_input_tokens", _cacheWrite1hTokens);
         }
@@ -688,12 +714,6 @@ public class AnthropicStreamParser
         // If we have a tool_use block, generate an update message
         if (block.Type == "tool_use" && !string.IsNullOrEmpty(block.Id))
         {
-            // Try to update the block's Input when JSON is complete
-            if (block.JsonAccumulator.IsComplete && block.Input == null)
-            {
-                block.Input = block.JsonAccumulator.GetParsedInput();
-            }
-
             // Create a tool call update with the current partial JSON
             var toolUpdate = new ToolsCallUpdateMessage
             {
@@ -718,18 +738,8 @@ public class AnthropicStreamParser
             return [toolUpdate];
         }
 
-        // For server_tool_use blocks, accumulate input but don't emit updates
-        // (the final ToolCallMessage with input will be emitted at content_block_stop)
-        if (block.Type == "server_tool_use")
-        {
-            if (block.JsonAccumulator.IsComplete && block.Input == null)
-            {
-                block.Input = block.JsonAccumulator.GetParsedInput();
-            }
-
-            return [];
-        }
-
+        // server_tool_use blocks only accumulate input; the final ToolCallMessage with the
+        // parsed input is emitted at content_block_stop.
         return [];
     }
 
@@ -1393,8 +1403,7 @@ public class AnthropicStreamParser
             // Update captured cache metrics if message_delta provides them.
             if (_usage.CacheCreationInputTokens > 0)
             {
-                _cacheCreationTokens = _usage.CacheCreationInputTokens;
-                _cacheWrite1hTokens = _usage.CacheWrite1hTokens;
+                CaptureDeltaCacheWrite(_usage);
             }
 
             if (_usage.CacheReadInputTokens > 0)
@@ -1449,27 +1458,33 @@ public class AnthropicStreamParser
     {
         private readonly StringBuilder _jsonBuffer = new();
         private JsonNode? _parsedInput;
+        private int _parsedLength;
 
-        public bool IsComplete => _parsedInput != null;
+        public bool IsComplete => GetParsedInput() != null;
 
         public void AddDelta(string partialJson)
         {
+            // Parsing here would re-parse the whole buffer on every delta and throw on each
+            // unfinished prefix (#928). The input is parsed on first read, at content_block_stop.
             _ = _jsonBuffer.Append(partialJson);
-
-            try
-            {
-                // Try to parse the accumulated JSON with each new delta
-                _parsedInput = JsonNode.Parse(_jsonBuffer.ToString());
-            }
-            catch (JsonException)
-            {
-                // Parsing will fail until we have complete, valid JSON
-                // That's expected and we continue accumulation
-            }
         }
 
         public JsonNode? GetParsedInput()
         {
+            if (_parsedLength != _jsonBuffer.Length)
+            {
+                _parsedLength = _jsonBuffer.Length;
+                try
+                {
+                    _parsedInput = JsonNode.Parse(_jsonBuffer.ToString());
+                }
+                catch (JsonException)
+                {
+                    // The stream ended before the input was complete, valid JSON
+                    _parsedInput = null;
+                }
+            }
+
             return _parsedInput;
         }
 

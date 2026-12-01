@@ -7,26 +7,74 @@ namespace AchieveAi.LmDotnetTools.LmMultiTurn.Persistence.Sqlite;
 /// Uses Microsoft.Data.Sqlite's built-in connection pooling with a semaphore
 /// to limit maximum concurrent connections.
 /// </summary>
+/// <remarks>
+/// Reads and writes draw on separate permits. SQLite lets one writer in at a time, and Microsoft.Data.Sqlite waits
+/// for a busy write lock by sleeping the calling thread, so a writer queued on the lock used to hold a pooled permit
+/// and a thread for up to its 30 s timeout. With every permit held that way, a one-millisecond read waited a minute.
+/// Writes now queue on <see cref="GetWriteConnectionAsync"/>'s single permit, asynchronously and holding nothing, and
+/// reads keep their own permits. Of the writes that use that permit, only the one holding it waits on the lock. It
+/// still waits for any writer that did not take the permit: another process, another factory on the same file, or a
+/// write made through <see cref="GetConnectionAsync"/>. The notify-wait, tenant and grant stores still write that way,
+/// so on a shared file their writers hold read permits while they wait on the lock. The write keeps the full 30 s
+/// wait: a shorter one would fail writes that a brief hold used to delay, and some callers drop a row whose save fails.
+/// </remarks>
 public sealed class SqliteConnectionFactory : ISqliteConnectionFactory
 {
     private readonly string _connectionString;
     private readonly SemaphoreSlim _semaphore;
+    private readonly SemaphoreSlim _writeSemaphore = new(1, 1);
     private readonly int _maxConnections;
     private bool _disposed;
-    private bool _pragmasSet;
-    private readonly SemaphoreSlim _pragmaLock = new(1, 1);
+    private bool _walModeSet;
+    private readonly SemaphoreSlim _walModeLock = new(1, 1);
+
+    /// <summary>
+    /// Taken around every open and every pool clear in the process, so none of them overlap. Microsoft.Data.Sqlite
+    /// marks an opening connection's pooled handle active a moment before it records the connection that owns it;
+    /// an open on an empty pool, or a clear, that looks in that moment reclaims the handle as leaked and hands it to
+    /// a second connection, and two threads then drive one native handle (seen as "SQLite Error 1: 'not an error'"
+    /// from <c>BeginTransaction</c> under four concurrent callers). Opens from a warm pool already queue on the
+    /// pool's own lock, so this costs next to nothing.
+    /// </summary>
+    internal static readonly object PoolGate = new();
 
     /// <summary>
     /// Initializes a new instance of the <see cref="SqliteConnectionFactory"/> class.
     /// </summary>
     /// <param name="databasePath">Path to the SQLite database file.</param>
-    /// <param name="maxConnections">Maximum number of concurrent connections (default: 5).</param>
+    /// <param name="maxConnections">
+    /// Maximum number of concurrent connections from <see cref="GetConnectionAsync"/> (default: 5).
+    /// <see cref="GetWriteConnectionAsync"/> has one more, of its own.
+    /// </param>
     public SqliteConnectionFactory(string databasePath, int maxConnections = 5)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(databasePath);
         ArgumentOutOfRangeException.ThrowIfLessThan(maxConnections, 1);
 
-        _connectionString = new SqliteConnectionStringBuilder
+        _connectionString = BuildConnectionString(databasePath);
+        _maxConnections = maxConnections;
+        _semaphore = new SemaphoreSlim(maxConnections, maxConnections);
+    }
+
+    /// <summary>
+    /// Releases the idle pooled handles of <paramref name="databasePath"/>: the pool every factory for that file
+    /// opens from. Prefer it to <see cref="SqliteConnection.ClearAllPools"/>, which clears every database's pool in
+    /// the process and can dispose another database's connection while it is being opened.
+    /// </summary>
+    /// <param name="databasePath">Path to the SQLite database file, as given to the constructor.</param>
+    public static void ClearPool(string databasePath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(databasePath);
+        using var connection = new SqliteConnection(BuildConnectionString(databasePath));
+        lock (PoolGate)
+        {
+            SqliteConnection.ClearPool(connection);
+        }
+    }
+
+    // The pool is keyed by this exact string, so ClearPool must build it the same way the constructor does.
+    private static string BuildConnectionString(string databasePath) =>
+        new SqliteConnectionStringBuilder
         {
             DataSource = databasePath,
             Mode = SqliteOpenMode.ReadWriteCreate,
@@ -42,16 +90,18 @@ public sealed class SqliteConnectionFactory : ISqliteConnectionFactory
             Pooling = true,
         }.ToString();
 
-        _maxConnections = maxConnections;
-        _semaphore = new SemaphoreSlim(maxConnections, maxConnections);
-    }
+    /// <inheritdoc />
+    public Task<SqliteConnection> GetConnectionAsync(CancellationToken ct = default) => OpenAsync(_semaphore, ct);
 
     /// <inheritdoc />
-    public async Task<SqliteConnection> GetConnectionAsync(CancellationToken ct = default)
+    public Task<SqliteConnection> GetWriteConnectionAsync(CancellationToken ct = default) =>
+        OpenAsync(_writeSemaphore, ct);
+
+    private async Task<SqliteConnection> OpenAsync(SemaphoreSlim permits, CancellationToken ct)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        await _semaphore.WaitAsync(ct).ConfigureAwait(false);
+        await permits.WaitAsync(ct).ConfigureAwait(false);
 
         PooledConnection? connection = null;
         try
@@ -60,11 +110,17 @@ public sealed class SqliteConnectionFactory : ISqliteConnectionFactory
             // to the wrapper would mean closing it — which returns its handle to the pool — and opening a
             // second one, so for a moment a handle this call is responsible for is available to another
             // thread.
-            connection = new PooledConnection(_connectionString, _semaphore);
-            await connection.OpenAsync(ct).ConfigureAwait(false);
+            connection = new PooledConnection(_connectionString, permits);
+            ct.ThrowIfCancellationRequested();
+            lock (PoolGate)
+            {
+                // Synchronous on purpose: SqliteConnection has no truly asynchronous open, and a lock cannot
+                // span an await.
+                connection.Open();
+            }
 
-            // Set pragmas once (they persist for the database file)
-            await EnsurePragmasSetAsync(connection, ct).ConfigureAwait(false);
+            await EnsureWalModeAsync(connection, ct).ConfigureAwait(false);
+            await ApplyConnectionPragmasAsync(connection, ct).ConfigureAwait(false);
 
             return connection;
         }
@@ -74,7 +130,7 @@ public sealed class SqliteConnectionFactory : ISqliteConnectionFactory
             // out one more than the factory is allowed to.
             if (connection is null)
             {
-                _ = _semaphore.Release();
+                _ = permits.Release();
             }
             else
             {
@@ -85,47 +141,42 @@ public sealed class SqliteConnectionFactory : ISqliteConnectionFactory
         }
     }
 
-    private async Task EnsurePragmasSetAsync(SqliteConnection connection, CancellationToken ct)
+    // WAL mode is stored in the database file, so it is set once per factory.
+    private async Task EnsureWalModeAsync(SqliteConnection connection, CancellationToken ct)
     {
-        if (_pragmasSet)
+        if (_walModeSet)
         {
             return;
         }
 
-        await _pragmaLock.WaitAsync(ct).ConfigureAwait(false);
+        await _walModeLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (_pragmasSet)
+            if (_walModeSet)
             {
                 return;
             }
 
-            // Use WAL mode for better concurrency
             using var walCommand = connection.CreateCommand();
             walCommand.CommandText = "PRAGMA journal_mode=WAL;";
             _ = await walCommand.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
 
-            // Set synchronous to NORMAL for balance of safety and speed
-            using var syncCommand = connection.CreateCommand();
-            syncCommand.CommandText = "PRAGMA synchronous=NORMAL;";
-            _ = await syncCommand.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-
-            // Enable foreign keys
-            using var fkCommand = connection.CreateCommand();
-            fkCommand.CommandText = "PRAGMA foreign_keys=ON;";
-            _ = await fkCommand.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-
-            // Set cache size (negative means KB, positive means pages)
-            using var cacheCommand = connection.CreateCommand();
-            cacheCommand.CommandText = "PRAGMA cache_size=-10000;";
-            _ = await cacheCommand.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-
-            _pragmasSet = true;
+            _walModeSet = true;
         }
         finally
         {
-            _ = _pragmaLock.Release();
+            _ = _walModeLock.Release();
         }
+    }
+
+    // These belong to the connection, not the file, so every open sets them; a pooled handle keeps them anyway, and
+    // none of them touches the database. Set once, they reached only the first handle: the rest ran synchronous=FULL,
+    // a disk sync on every commit (WAL needs one only at checkpoints), with a 2 MB cache (negative means KB).
+    private static async Task ApplyConnectionPragmasAsync(SqliteConnection connection, CancellationToken ct)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = "PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-10000;";
+        _ = await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -144,8 +195,11 @@ public sealed class SqliteConnectionFactory : ISqliteConnectionFactory
             await _semaphore.WaitAsync().ConfigureAwait(false);
         }
 
+        await _writeSemaphore.WaitAsync().ConfigureAwait(false);
+
         _semaphore.Dispose();
-        _pragmaLock.Dispose();
+        _writeSemaphore.Dispose();
+        _walModeLock.Dispose();
     }
 
     /// <summary>

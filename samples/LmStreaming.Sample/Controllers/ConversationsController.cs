@@ -18,10 +18,12 @@ using AchieveAi.LmDotnetTools.LmMultiTurn.Persistence;
 using AchieveAi.LmDotnetTools.LmMultiTurn.SubAgents;
 using AchieveAi.LmDotnetTools.LmMultiTurn.TodoBoard;
 using AchieveAi.LmDotnetTools.LmMultiTurn.UsageAccounting;
+using LmStreaming.Sample.Configuration;
 using LmStreaming.Sample.Identity;
 using LmStreaming.Sample.Models;
 using LmStreaming.Sample.Persistence;
 using LmStreaming.Sample.Services;
+using LmStreaming.Sample.WebSocket;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Filters;
 
@@ -224,10 +226,13 @@ public class ConversationsController(
     // that could apply env.
     CompactionOptions? compactionOptions = null,
     SandboxSessionRegistry? sandboxSessionRegistry = null,
-    // FOUR optional trailing parameters now. Pass them BY NAME from any hand-written call site: a
+    // Several optional trailing parameters now. Pass them BY NAME from any hand-written call site: a
     // positional argument here binds to whichever one comes first, and when the types happen to be
     // compatible that is a silent mis-binding rather than a compile error.
     SandboxEnvApplier? envApplier = null,
+    SandboxApps.SandboxAppCatalog? sandboxAppCatalog = null,
+    SandboxApps.ISandboxAppModeReadiness? sandboxAppModeReadiness = null,
+    PendingQuestionHub? pendingQuestions = null,
     LmStreaming.Sample.Configuration.WorkflowPublicationOptions? workflowPublication = null
 ) : ControllerBase
 {
@@ -238,11 +243,28 @@ public class ConversationsController(
     private const string ArmedWaitDiscardedWarning =
         "A pending Wait was armed on this conversation; it was discarded when the agent was recreated for the switch.";
 
+    /// <summary>
+    /// The <c>HttpContext.Items</c> key under which the agent factory notes, for the mode or provider switch it builds
+    /// for, that the mode's skill tiers did not fully take (<c>CapabilityTiers.Stage.SetupWarning</c>).
+    /// </summary>
+    internal const string TierSetupWarningItem = "LmStreaming.SkillTiers.SetupWarning";
+
     /// <summary>Reason code for a raw agent-owned read that must go through the transcript route.</summary>
     internal const string AgentOwnedThreadReadCode = "use_transcript_route";
 
     /// <summary>Reason code for an attempt to write into a thread an agent owns.</summary>
     internal const string AgentOwnedThreadWriteCode = "agent_owned_thread";
+
+    private async Task<bool> BuilderModeAvailableAsync(string workspaceId, CancellationToken ct) =>
+        sandboxAppCatalog is not null
+        && sandboxAppModeReadiness is not null
+        && sandboxAppCatalog.IsAvailableFor(
+            Request.Host.Host,
+            Request.IsHttps,
+            authorizer.IsEnforced,
+            Request.Host.Port
+        )
+        && await sandboxAppModeReadiness.IsReadyAsync(workspaceId, ct);
 
     /// <summary>
     /// The hierarchy/transcript reader shared with the in-agent <c>GetAgentTranscript</c> tool (#244).
@@ -319,28 +341,6 @@ public class ConversationsController(
             );
         }
 
-        // Same position, same reason: a malformed working directory must be refused before a thread id
-        // exists, not after an agent tries to start in it.
-        string? workingDirectoryRelPath;
-        try
-        {
-            workingDirectoryRelPath = ConversationWorkingDirectory.Normalize(
-                request.WorkingDirectoryRelPath,
-                nameof(request.WorkingDirectoryRelPath)
-            );
-        }
-        catch (ArgumentException ex)
-        {
-            return BadRequest(
-                new
-                {
-                    error = ex.Message,
-                    code = "working_directory_invalid",
-                    detail = "WorkingDirectoryRelPath must be a relative POSIX path inside the workspace.",
-                }
-            );
-        }
-
         var workspace = await workspaceStore.GetAsync(request.WorkspaceId, ct);
         if (workspace == null)
         {
@@ -352,6 +352,11 @@ public class ConversationsController(
         {
             return NotFound(new { error = $"Mode '{request.ModeId}' not found." });
         }
+        if (
+            mode.Id == SystemChatModes.MiniWebAppBuilderModeId
+            && !await BuilderModeAvailableAsync(request.WorkspaceId, ct)
+        )
+            return NotFound();
 
         if (!providerRegistry.IsAvailable(request.ProviderId))
         {
@@ -375,6 +380,100 @@ public class ConversationsController(
             );
         }
 
+        string? workingDirectory = null;
+        if (request.WorkingDirectoryRelPath is not null)
+        {
+            try
+            {
+                workingDirectory = ConversationWorkingDirectory.Validate(request.WorkingDirectoryRelPath);
+                ConversationWorkingDirectory.EnsureSupported(
+                    request.ProviderId,
+                    ModeCapabilities.Resolve(mode.EnabledCapabilityTools).NeedsSandbox
+                );
+                if (sandboxSessionRegistry is null)
+                {
+                    throw new ArgumentException("Sandbox registry is unavailable for explicit working directory.");
+                }
+            }
+            catch (ArgumentException ex)
+            {
+                return BadRequest(
+                    new
+                    {
+                        error = "working_directory_invalid",
+                        code = "working_directory_invalid",
+                        detail = ex.Message,
+                    }
+                );
+            }
+        }
+
+        // A dedicated sandbox is created with the conversation's working directory as its gateway working
+        // directory, so it needs one, and the support checked above for it.
+        if (request.DedicatedSandbox && workingDirectory is null)
+        {
+            return BadRequest(
+                new
+                {
+                    error = "working_directory_invalid",
+                    code = "working_directory_invalid",
+                    detail = "DedicatedSandbox needs a WorkingDirectoryRelPath: it is the only place the sandbox lets the agent write.",
+                }
+            );
+        }
+
+        // ...and that directory becomes its write jail, so it must lie inside the workspace's own one, as building
+        // the agent will check. Refused here, before anything is stored or acknowledged.
+        if (request.DedicatedSandbox)
+        {
+            try
+            {
+                workingDirectory = ConversationDedicatedSandbox.ResolveWorkingDir(
+                    workingDirectory!,
+                    workspace.WorkingDir
+                );
+            }
+            catch (InvalidOperationException ex)
+            {
+                return BadRequest(
+                    new
+                    {
+                        error = "working_directory_invalid",
+                        code = "working_directory_invalid",
+                        detail = ex.Message,
+                    }
+                );
+            }
+
+            // Building the agent refuses it too; refused here, before anything is stored or acknowledged.
+            if (
+                ConversationDedicatedSandbox.ModeRefusal(ModeCapabilities.Resolve(mode.EnabledCapabilityTools)) is
+                { } modeRefusal
+            )
+            {
+                return DedicatedModeUnsupported(modeRefusal, threadId: null);
+            }
+        }
+
+        // Fail loudly rather than store a bit nothing would enforce: only a sandbox-backed mode on a host
+        // with a sandbox registry gives the thread a sandbox whose egress the flag narrows.
+        if (
+            request.ReadOnlyEgress
+            && (sandboxSessionRegistry is null || !ModeCapabilities.Resolve(mode.EnabledCapabilityTools).NeedsSandbox)
+        )
+        {
+            return BadRequest(
+                new
+                {
+                    error = "read_only_egress_unsupported",
+                    code = "read_only_egress_unsupported",
+                    detail = sandboxSessionRegistry is null
+                        ? "ReadOnlyEgress needs a sandbox, and this host has no sandbox registry."
+                        : $"ReadOnlyEgress needs a sandbox-backed mode; mode '{mode.Id}' runs without a sandbox.",
+                }
+            );
+        }
+
         var now = DateTimeOffset.UtcNow;
 
         // The epoch-millisecond segment is load-bearing, not decoration: it is the ONLY record of
@@ -386,128 +485,101 @@ public class ConversationsController(
         // key Created exists to avoid.
         var threadId = $"thread-{now.ToUnixTimeMilliseconds()}-{Guid.NewGuid():N}";
 
-        try
-        {
-            await store.UpdateMetadataAsync(
-                threadId,
-                existing =>
+        await store.UpdateMetadataAsync(
+            threadId,
+            existing =>
+            {
+                var propertiesBuilder =
+                    existing?.Properties?.ToBuilder() ?? ImmutableDictionary.CreateBuilder<string, object>();
+
+                // Stored trimmed: every later reader (the pool, the release route) sees the id that was checked.
+                propertiesBuilder[MultiTurnAgentPool.ProviderPropertyKey] = request.ProviderId.Trim();
+                propertiesBuilder[MultiTurnAgentPool.WorkspacePropertyKey] = request.WorkspaceId;
+                propertiesBuilder[MultiTurnAgentPool.ModePropertyKey] = request.ModeId;
+                if (workingDirectory is not null)
                 {
-                    var propertiesBuilder =
-                        existing?.Properties?.ToBuilder() ?? ImmutableDictionary.CreateBuilder<string, object>();
-
-                    propertiesBuilder[MultiTurnAgentPool.ProviderPropertyKey] = request.ProviderId;
-                    propertiesBuilder[MultiTurnAgentPool.WorkspacePropertyKey] = request.WorkspaceId;
-                    propertiesBuilder[MultiTurnAgentPool.ModePropertyKey] = request.ModeId;
-
-                    if (!string.IsNullOrWhiteSpace(request.SystemPromptAppendix))
-                    {
-                        propertiesBuilder[SystemPromptAugmenter.AppendixPropertyKey] = request.SystemPromptAppendix;
-                    }
-
-                    if (!string.IsNullOrWhiteSpace(request.SubAgentModelId))
-                    {
-                        propertiesBuilder[ConversationSubAgentModel.PropertyKey] = request.SubAgentModelId;
-                    }
-
-                    if (request.Env is { Count: > 0 })
-                    {
-                        propertiesBuilder[ConversationSandboxEnv.PropertyKey] = new Dictionary<string, string>(
-                            request.Env,
-                            StringComparer.Ordinal
-                        );
-                    }
-
-                    // Write-once. The thread id was just minted so `existing` is normally absent, but the
-                    // callback is the only place that can see a prior value at all — and relocating an agent
-                    // that may already be running in a directory is exactly the kind of silent change this
-                    // field must not permit. A repeat of the SAME value is accepted (idempotent retry).
-                    if (workingDirectoryRelPath is not null)
-                    {
-                        var priorWorkingDirectory =
-                            existing?.Properties is { } priorProperties
-                            && priorProperties.TryGetValue(ConversationWorkingDirectory.PropertyKey, out var priorRaw)
-                                ? ThreadPropertyValue.AsString(priorRaw)
-                                : null;
-                        if (
-                            !string.IsNullOrEmpty(priorWorkingDirectory)
-                            && !string.Equals(priorWorkingDirectory, workingDirectoryRelPath, StringComparison.Ordinal)
-                        )
-                        {
-                            throw new WorkingDirectoryImmutableException();
-                        }
-
-                        propertiesBuilder[ConversationWorkingDirectory.PropertyKey] = workingDirectoryRelPath;
-                    }
-
-                    // Null means no caller override. Empty is intentionally persisted: it is the explicit
-                    // "omit effort" value and must remain distinguishable from an absent property.
-                    if (request.ReasoningEffort is not null)
-                    {
-                        propertiesBuilder[ConversationRootReasoningEffort.PropertyKey] = request.ReasoningEffort;
-                    }
-
-                    if (!string.IsNullOrWhiteSpace(request.AuthWebhookUrl))
-                    {
-                        propertiesBuilder["sample.authWebhookUrl"] = request.AuthWebhookUrl;
-                        propertiesBuilder["sample.authWebhookProviderId"] = request.ProviderId;
-                        propertiesBuilder["sample.authWebhookRegisteredAt"] = now.ToUnixTimeMilliseconds();
-                    }
-
-                    // Ownership is stamped HERE, at creation, not by a later repair (spec 8.3, and
-                    // this is what closes #162). The startup repair exists for rows written before
-                    // identity did; a row this build creates must never need it.
-                    return authorizer.StampOwnership(
-                        new ThreadMetadata
-                        {
-                            ThreadId = threadId,
-                            CurrentRunId = existing?.CurrentRunId,
-                            LatestRunId = existing?.LatestRunId,
-                            LastUpdated = now.ToUnixTimeMilliseconds(),
-                            SessionMappings = existing?.SessionMappings,
-                            Properties = propertiesBuilder.ToImmutable(),
-                            TenantId = existing?.TenantId,
-                            OwnerUserId = existing?.OwnerUserId,
-                            OwnerAppId = existing?.OwnerAppId,
-                            Visibility = existing?.Visibility,
-                        }
-                    );
-                },
-                ct
-            );
-        }
-        catch (WorkingDirectoryImmutableException)
-        {
-            // The conversation's working directory is write-once; a provision that would move an existing
-            // thread elsewhere is refused rather than applied.
-            return Conflict(
-                new
-                {
-                    error = "working_directory_immutable",
-                    code = "working_directory_immutable",
-                    detail = "WorkingDirectoryRelPath cannot be changed after the conversation is provisioned.",
+                    propertiesBuilder[ConversationWorkingDirectory.PropertyKey] = workingDirectory;
                 }
-            );
-        }
+
+                if (!string.IsNullOrWhiteSpace(request.SystemPromptAppendix))
+                {
+                    propertiesBuilder[SystemPromptAugmenter.AppendixPropertyKey] = request.SystemPromptAppendix;
+                }
+
+                if (!string.IsNullOrWhiteSpace(request.SubAgentModelId))
+                {
+                    propertiesBuilder[ConversationSubAgentModel.PropertyKey] = request.SubAgentModelId;
+                }
+
+                if (request.DisableClientTools)
+                {
+                    propertiesBuilder[ConversationClientTools.PropertyKey] = true;
+                }
+
+                if (request.ReadOnlyEgress)
+                {
+                    propertiesBuilder[ConversationReadOnlyEgress.PropertyKey] = true;
+                }
+
+                if (request.DedicatedSandbox)
+                {
+                    propertiesBuilder[ConversationDedicatedSandbox.PropertyKey] = true;
+                }
+
+                if (request.Env is { Count: > 0 })
+                {
+                    propertiesBuilder[ConversationSandboxEnv.PropertyKey] = new Dictionary<string, string>(
+                        request.Env,
+                        StringComparer.Ordinal
+                    );
+                }
+
+                // Null means no caller override. Empty is intentionally persisted: it is the explicit
+                // "omit effort" value and must remain distinguishable from an absent property.
+                if (request.ReasoningEffort is not null)
+                {
+                    propertiesBuilder[ConversationRootReasoningEffort.PropertyKey] = request.ReasoningEffort;
+                }
+
+                if (!string.IsNullOrWhiteSpace(request.AuthWebhookUrl))
+                {
+                    propertiesBuilder["sample.authWebhookUrl"] = request.AuthWebhookUrl;
+                    propertiesBuilder["sample.authWebhookProviderId"] = request.ProviderId;
+                    propertiesBuilder["sample.authWebhookRegisteredAt"] = now.ToUnixTimeMilliseconds();
+                }
+
+                // Ownership is stamped HERE, at creation, not by a later repair (spec 8.3, and
+                // this is what closes #162). The startup repair exists for rows written before
+                // identity did; a row this build creates must never need it.
+                return authorizer.StampOwnership(
+                    new ThreadMetadata
+                    {
+                        ThreadId = threadId,
+                        CurrentRunId = existing?.CurrentRunId,
+                        LatestRunId = existing?.LatestRunId,
+                        LastUpdated = now.ToUnixTimeMilliseconds(),
+                        SessionMappings = existing?.SessionMappings,
+                        Properties = propertiesBuilder.ToImmutable(),
+                        TenantId = existing?.TenantId,
+                        OwnerUserId = existing?.OwnerUserId,
+                        OwnerAppId = existing?.OwnerAppId,
+                        Visibility = existing?.Visibility,
+                    }
+                );
+            },
+            ct
+        );
 
         return Ok(
             new ProvisionConversationResponse
             {
                 ThreadId = threadId,
                 ReasoningEffortAccepted = request.ReasoningEffort is not null,
+                ReadOnlyEgressAccepted = request.ReadOnlyEgress,
+                ReadOnlyGitHubAccepted = request.ReadOnlyEgress,
+                DedicatedSandboxAccepted = request.DedicatedSandbox,
             }
         );
-    }
-
-    /// <summary>
-    /// Signals that a provision would have changed an already-persisted
-    /// <see cref="ConversationWorkingDirectory.PropertyKey"/>. Private to this controller because it never
-    /// escapes it: the only thing it carries is "translate this into a 409", and the check that raises it
-    /// runs inside the store's update callback, which has no other way to report a refusal.
-    /// </summary>
-    private sealed class WorkingDirectoryImmutableException : InvalidOperationException
-    {
-        public WorkingDirectoryImmutableException()
-            : base("The conversation's working directory has already been set to a different value.") { }
     }
 
     /// <summary>
@@ -538,16 +610,47 @@ public class ConversationsController(
     /// applied.
     /// </para>
     /// </remarks>
-    /// <param name="limit">Page size, 1..100. Defaults to the client's page size.</param>
+    /// <param name="limit">Page size, 1..1000. Defaults to the sidebar's page size.</param>
     /// <param name="offset">Rows to skip. Must not be negative.</param>
     /// <param name="sort"><c>lastUsed</c> (default) or <c>created</c>, case-insensitive.</param>
+    /// <param name="includeDeleted">
+    /// Also list deleted conversations kept for their forks, marked <c>deleted</c>. Off by default:
+    /// they cannot be opened, and a client that does not know the marker would offer them.
+    /// </param>
     /// <param name="ct">Cancellation token.</param>
     [HttpGet]
     public async Task<IActionResult> List(
         int limit = 30,
         int offset = 0,
         string? sort = null,
+        bool includeDeleted = false,
         CancellationToken ct = default
+    )
+    {
+        try
+        {
+            return await ListCoreAsync(limit, offset, sort, includeDeleted, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            logger.LogInformation(
+                "Conversation list canceled: request aborted {RequestAborted}, action token canceled {ActionTokenCanceled}, "
+                    + "response started {ResponseStarted}, request {RequestId}",
+                HttpContext?.RequestAborted.IsCancellationRequested ?? false,
+                ct.IsCancellationRequested,
+                HttpContext?.Response.HasStarted ?? false,
+                HttpContext?.TraceIdentifier
+            );
+            throw;
+        }
+    }
+
+    private async Task<IActionResult> ListCoreAsync(
+        int limit,
+        int offset,
+        string? sort,
+        bool includeDeleted,
+        CancellationToken ct
     )
     {
         if (limit is < MinListLimit or > MaxListLimit)
@@ -578,12 +681,27 @@ public class ConversationsController(
         {
             ExcludedThreadIdPrefixes = SubAgentSummary.AgentOwnedThreadIdPrefixes,
             SortOrder = sortOrder,
+            ExcludeDeleted = !includeDeleted,
         };
 
         var scope = await authorizer.CreateListScopeAsync(ct);
-        var threads = scope is null
-            ? await store.ListThreadsAsync(limit, offset, options, ct)
-            : await store.ListThreadsAsync(scope, limit, offset, options, ct);
+        var threads = await store.ListConversationRowsAsync(
+            new HashSet<string>(StringComparer.Ordinal)
+            {
+                "title",
+                "preview",
+                MultiTurnAgentPool.ProviderPropertyKey,
+                MultiTurnAgentPool.WorkspacePropertyKey,
+                MultiTurnAgentPool.ModePropertyKey,
+                ConversationLineage.PropertyKey,
+                ConversationClientTools.PropertyKey,
+            },
+            scope,
+            limit,
+            offset,
+            options,
+            ct
+        );
 
         // NOTE: there is deliberately no .Where(!IsAgentOwnedThreadId) here. That post-filter is
         // what `options` above replaces, and reinstating it would not be redundant - it would be
@@ -619,6 +737,7 @@ public class ConversationsController(
             // could not tell from real refused attempts - and it consults the grant batch the scope
             // already resolved rather than re-querying grants once per row.
             var canShare = await authorizer.MayShareForListingAsync(t, scope?.GrantedThreadIds, ct);
+            var lineage = ConversationLineage.Read(t);
 
             result.Add(
                 new ConversationSummary
@@ -649,6 +768,10 @@ public class ConversationsController(
                     // first-class stamped field (spec 8.3), and it is what the share control reflects.
                     Visibility = ConversationSummary.ToWireVisibility(t.Visibility),
                     CanShare = canShare,
+                    ForkedFrom = lineage?.ForkedFrom is { } origin ? ToForkOrigin(origin) : null,
+                    RootThreadId = lineage?.ForkedFrom is null ? null : lineage.RootThreadId,
+                    Deleted = lineage?.DeletedAt is not null,
+                    ClientToolsDisabled = ConversationClientTools.IsDisabled(t.Properties),
                 }
             );
         }
@@ -660,10 +783,10 @@ public class ConversationsController(
     private const int MinListLimit = 1;
 
     /// <summary>
-    /// Largest page the sidebar may ask for. A bound, not a preference: without one a caller can
-    /// make every listing read the whole store, and the file store has no offset index to soften it.
+    /// Bound summary response size while allowing the inbox to avoid repeated full metadata scans.
+    /// The file store reads the whole metadata corpus for every page, regardless of this limit.
     /// </summary>
-    private const int MaxListLimit = 100;
+    private const int MaxListLimit = 1000;
 
     /// <summary>
     /// Resolves the <c>sort</c> query parameter, rejecting anything it does not recognise.
@@ -759,7 +882,7 @@ public class ConversationsController(
 
                     // The experimental elapsed-time notice is for the model only: it is persisted so it
                     // stays in future context, but the browser never renders it, live or on reload.
-                    if (ElapsedTimeNotice.IsNotice(msg))
+                    if (ElapsedTimeNotice.IsNotice(msg) || msg is ReasoningMessage { EncryptedOrigin: not null })
                     {
                         return null;
                     }
@@ -828,14 +951,18 @@ public class ConversationsController(
     /// it to retrieve spend without a live stream. Returns 404 when no usage has been recorded yet.
     /// </summary>
     [HttpGet("{threadId}/usage")]
-    public async Task<IActionResult> GetUsage(string threadId, CancellationToken ct = default)
+    public async Task<IActionResult> GetUsage(
+        string threadId,
+        CancellationToken ct = default,
+        [FromServices] IPricingResolver? pricingResolver = null
+    )
     {
         if (await AuthorizeAsync(threadId, AccessAction.Read, ct) is { } denied)
         {
             return denied;
         }
 
-        var usage = await ConversationUsageProjection.LoadAsync(store, threadId, ct);
+        var usage = await ConversationUsageProjection.LoadAsync(store, threadId, ct, pricingResolver);
         return usage is null ? NotFound() : Ok(usage);
     }
 
@@ -864,7 +991,15 @@ public class ConversationsController(
             return UnknownThread(threadId);
         }
 
-        var descendants = await descendantScanner.ScanAsync(threadId, ct);
+        IReadOnlyList<SubAgentSummary> descendants;
+        try
+        {
+            descendants = await descendantScanner.ScanAsync(threadId, ct);
+        }
+        catch (IndexedConversationStore.HierarchyBusyException ex)
+        {
+            return HierarchyBusy(threadId, ex);
+        }
         var agentIdByThread = descendants.ToDictionary(d => d.ThreadId, d => d.AgentId, StringComparer.Ordinal);
         var parentByThread = descendants.ToDictionary(d => d.ThreadId, d => d.ParentThreadId, StringComparer.Ordinal);
         var roster = descendants
@@ -1046,13 +1181,37 @@ public class ConversationsController(
             return denied;
         }
 
-        if (recursive)
+        try
         {
-            return await BuildDescendantTreeAsync(threadId, ct);
-        }
+            if (recursive)
+            {
+                return await BuildDescendantTreeAsync(threadId, ct);
+            }
 
-        var (rows, isKnown, _) = await _hierarchy.BuildAsync(threadId, viewer, ct);
-        return isKnown ? Ok(rows.ToArray()) : UnknownThread(threadId);
+            var (rows, isKnown, _) = await _hierarchy.BuildAsync(threadId, viewer, ct);
+            return isKnown ? Ok(rows.ToArray()) : UnknownThread(threadId);
+        }
+        catch (IndexedConversationStore.HierarchyBusyException ex)
+        {
+            return HierarchyBusy(threadId, ex);
+        }
+    }
+
+    private ObjectResult HierarchyBusy(string rootThreadId, IndexedConversationStore.HierarchyBusyException ex)
+    {
+        logger.LogInformation(
+            "Hierarchy discovery busy for {RootThreadId}: {BusyReason}, pending {PendingCount}, attempts {Attempts}, "
+                + "snapshot epoch {SnapshotEpoch}, current epoch {CurrentEpoch}",
+            rootThreadId,
+            ex.Reason,
+            ex.PendingCount,
+            ex.Attempts,
+            ex.SnapshotEpoch,
+            ex.CurrentEpoch
+        );
+        // The caller is told to retry, and the line above already records why: not an Error request line.
+        HostLogging.MarkExpectedRetry(HttpContext);
+        return StatusCode(StatusCodes.Status503ServiceUnavailable, new { code = "hierarchy_busy" });
     }
 
     /// <summary>
@@ -1118,10 +1277,9 @@ public class ConversationsController(
     /// Builds the versioned recursive descendant graph (schema v1) for <paramref name="rootThreadId"/>:
     /// one bounded store scan, one in-memory parent→children index built from it, then a visited-set
     /// BFS from the root — all of which now lives in <see cref="ConversationDescendantScanner"/>, which
-    /// the transcript writer shares (issue #251). Deliberately persisted-only — no live
-    /// <c>SubAgentManager</c> union — because no current spawn path creates a depth-&gt;1 tree anyway
-    /// (nested live Agent delegation stays disabled); this reader exists to answer "what does the
-    /// persisted graph say", which is exactly what a restarted host or a finished run still has. The
+    /// the transcript writer shares (issue #251). The graph comes from the store, which is what a
+    /// restarted host or a finished run still has; <see cref="ReconcileWithLiveState"/> then corrects the
+    /// statuses that only live state can disprove. No live <c>SubAgentManager</c> union adds nodes. The
     /// root itself is never emitted as a node, only its descendants.
     /// </summary>
     /// <remarks>
@@ -1143,11 +1301,68 @@ public class ConversationsController(
             }
         }
 
-        return Ok(new SubAgentTreeResponse(SchemaVersion: 1, Nodes: ordered));
+        return Ok(new SubAgentTreeResponse(SchemaVersion: 1, Nodes: ReconcileWithLiveState(rootThreadId, ordered)));
+    }
+
+    /// <summary>
+    /// Reports a persisted node that no live in-memory state accounts for as retained
+    /// (<see cref="SubAgentSummary.AsRetained"/>), as the flat listing does in
+    /// <see cref="AgentHierarchyService.BuildAsync"/>. A child still in flight when its host was killed is
+    /// left on disk saying <c>running</c>, and without this the tree republished it forever: every reader
+    /// waiting for the tree to settle waited forever (2026-10-23: eight review slots held for hours after a
+    /// forced host restart).
+    /// </summary>
+    /// <remarks>
+    /// Liveness is decided by presence alone, never by how old a row looks. With no pooled root nothing in
+    /// the tree can be running here. A pooled loop holds the sub-agents it spawned in its
+    /// <see cref="SubAgentManager"/>, with or without collaboration, so a direct sub-agent child it does not
+    /// hold is retained, and so is everything under it: a child's own sub-agents ran in that child's loop,
+    /// which is gone. Anything else keeps its persisted status: a row under a held child, or a root whose
+    /// live state this endpoint cannot see into.
+    /// </remarks>
+    private IReadOnlyList<SubAgentSummary> ReconcileWithLiveState(
+        string rootThreadId,
+        IReadOnlyList<SubAgentSummary> nodes
+    )
+    {
+        if (!agentPool.TryGet(rootThreadId, out var agent) || agent is null)
+        {
+            return [.. nodes.Select(node => node.AsRetained())];
+        }
+
+        if (agent is not MultiTurnAgentLoop { SubAgentManager: { } manager })
+        {
+            return nodes;
+        }
+
+        var liveChildThreads = manager.ListAgents().Select(child => child.ThreadId).ToHashSet(StringComparer.Ordinal);
+        // The scan is breadth-first, so a parent's verdict is known before its children are reached.
+        var deadThreads = new HashSet<string>(StringComparer.Ordinal);
+        var reconciled = new List<SubAgentSummary>(nodes.Count);
+        foreach (var node in nodes)
+        {
+            var dead =
+                node.ParentThreadId == rootThreadId
+                    ? node.Kind == SubAgentSummary.SubAgentTabKind && !liveChildThreads.Contains(node.ThreadId)
+                    : node.ParentThreadId is { } parent && deadThreads.Contains(parent);
+            if (dead)
+            {
+                _ = deadThreads.Add(node.ThreadId);
+            }
+
+            reconciled.Add(dead ? node.AsRetained() : node);
+        }
+
+        return reconciled;
     }
 
     [HttpGet("capabilities")]
-    public IActionResult GetCapabilities(string? providerId = null, string? modeId = null)
+    public IActionResult GetCapabilities(
+        [FromServices] IPricingResolver? pricingResolver = null,
+        [FromServices] IConfiguration? configuration = null,
+        string? providerId = null,
+        string? modeId = null
+    )
     {
         var publicationSupported =
             workflowPublication?.Resolve(TryBuildCallerCredential(HttpContext?.Request?.Headers)?.AppId) is not null
@@ -1166,20 +1381,33 @@ public class ConversationsController(
                     ? LmStreaming.Sample.Configuration.WorkflowPublicationOptions.ModeId
                     : null,
                 RootReasoningEffort = true,
+                ResponsesCacheWritePricing =
+                    HasResponsesCacheWritePricing(pricingResolver, "gpt-6.2-sol")
+                    && HasResponsesCacheWritePricing(pricingResolver, "gpt-6.2-astra"),
+                ModelFallbackSourceProviders = configuration is null
+                    ? []
+                    : global::Program.GetModelFallbackSourcesWithAvailableTargets(configuration, providerRegistry),
                 // Reported, not asserted. The registry trips this to false the first time the gateway
                 // answers that it has no session-env route (a pre-0.1.11 image), which is exactly the
                 // deployment where a client that offered env editors would collect variables the
                 // gateway will never apply. Hardcoding true made SessionEnvSupported dead code and
                 // made the capability a claim about the build rather than about the running gateway.
                 SandboxEnv = sandboxSessionRegistry?.SessionEnvSupported ?? false,
-                // Asserted, unlike SandboxEnv: this one needs nothing from the gateway. The value is
-                // validated and persisted by THIS build's provision route and resolved by THIS build's
-                // agent factory, so the capability is a true statement about the running host.
-                ConversationWorkingDirectory = true,
                 ManualCompaction = ManualCompactionConfigured,
+                ConversationWorkingDirectory = sandboxSessionRegistry is not null,
+                DedicatedSandbox = sandboxSessionRegistry is not null,
             }
         );
     }
+
+    private static bool HasResponsesCacheWritePricing(IPricingResolver? pricingResolver, string model) =>
+        pricingResolver?.Resolve(model)
+            is {
+                CacheAccounting: CacheAccounting.SubsetOfInput,
+                ResponsesCacheWrite30mPerMillion: not null,
+                ResponsesCacheWrite12hPerMillion: not null,
+                UnobservedCacheWritesFromInputTokens: > 0,
+            };
 
     /// <summary>
     /// True when some route can run in Compact mode and the kill switch is off. A per-agent refusal still
@@ -1227,7 +1455,7 @@ public class ConversationsController(
             return denied;
         }
 
-        if (metadata == null)
+        if (metadata == null || ConversationLineage.IsDeleted(metadata))
         {
             return UnknownThread(threadId);
         }
@@ -1273,6 +1501,69 @@ public class ConversationsController(
     {
         logger.LogInformation("Manual compaction refused for thread {ThreadId}: {Reason}", threadId, reason);
         return Conflict(new ManualCompactionRefusalResponse { Reason = reason });
+    }
+
+    /// <summary>
+    /// Freezes a conversation we own: the loop finishes its in-flight turn (capturing tool results) then
+    /// stops advancing until unfrozen, making it quiescent so a held resource (e.g. a review slot) can be
+    /// reclaimed. Guarded exactly like <see cref="RequestCompaction"/> (agent-owned threads refused, write
+    /// access decided before the unknown-thread 404). Idempotent.
+    /// </summary>
+    [HttpPost("{threadId}/freeze")]
+    public Task<IActionResult> Freeze(string threadId, CancellationToken ct = default) =>
+        SetFrozenAsync(threadId, frozen: true, ct);
+
+    /// <summary>Resumes a conversation frozen by <see cref="Freeze"/>. Idempotent; a no-op if not frozen.</summary>
+    [HttpPost("{threadId}/unfreeze")]
+    public Task<IActionResult> Unfreeze(string threadId, CancellationToken ct = default) =>
+        SetFrozenAsync(threadId, frozen: false, ct);
+
+    private async Task<IActionResult> SetFrozenAsync(string threadId, bool frozen, CancellationToken ct)
+    {
+        var operation = frozen ? "Freeze" : "Unfreeze";
+
+        if (SubAgentSummary.IsAgentOwnedThreadId(threadId))
+        {
+            return StatusCode(
+                StatusCodes.Status403Forbidden,
+                new { error = "forbidden", code = AgentOwnedThreadWriteCode }
+            );
+        }
+
+        var metadata = await store.LoadMetadataAsync(threadId, ct);
+
+        if (Refuse(threadId, await authorizer.AuthorizeAsync(threadId, metadata, AccessAction.Write, ct)) is { } denied)
+        {
+            return denied;
+        }
+
+        if (metadata == null)
+        {
+            return UnknownThread(threadId);
+        }
+
+        var resolved = await ResolveCurrentAgentAsync(threadId, metadata, operation, ct);
+        if (resolved.Agent is not { } agent)
+        {
+            return resolved.Refusal!;
+        }
+
+        if (agent is not IFreezableAgent freezable)
+        {
+            return StatusCode(StatusCodes.Status409Conflict, new { error = "not_freezable", threadId });
+        }
+
+        if (frozen)
+        {
+            freezable.Freeze();
+        }
+        else
+        {
+            freezable.Unfreeze();
+        }
+
+        logger.LogInformation("Conversation {ThreadId} {Operation} via API", threadId, operation);
+        return StatusCode(StatusCodes.Status202Accepted, new { threadId, frozen = freezable.IsFrozen });
     }
 
     /// <summary>
@@ -1444,6 +1735,39 @@ public class ConversationsController(
         {
             return (null, PrincipalConflict(threadId, operation, ex));
         }
+        catch (DedicatedSandboxModeUnsupportedException ex)
+        {
+            return (null, DedicatedModeConflict(threadId, operation, ex));
+        }
+    }
+
+    /// <summary>
+    /// Answers the agent factory's refusal to build a dedicated thread in a mode that serves Mini Apps. Provision, mode
+    /// switch and a release that moves the directory refuse such a mode up front. No route refuses the rest: a fork
+    /// copies its source's mode, a stored mode can gain the tool after a thread took it, and a stop-only release
+    /// checks no mode. The factory refuses those builds. A conflict with the thread's state, not a bad request.
+    /// </summary>
+    private ObjectResult DedicatedModeConflict(
+        string threadId,
+        string operation,
+        DedicatedSandboxModeUnsupportedException ex
+    )
+    {
+        logger.LogWarning(
+            ex,
+            "{Operation} for thread {ThreadId} refused: its mode is not allowed in a dedicated sandbox",
+            operation,
+            threadId
+        );
+        return Conflict(
+            new
+            {
+                error = ConversationDedicatedSandbox.ModeUnsupportedCode,
+                code = ConversationDedicatedSandbox.ModeUnsupportedCode,
+                detail = ex.Message,
+                threadId,
+            }
+        );
     }
 
     /// <summary>
@@ -1505,7 +1829,8 @@ public class ConversationsController(
         }
 
         // Reachable only with enforcement OFF (an allowed decision over null metadata): still unknown.
-        if (metadata == null)
+        // A deleted original its forks still read is unknown too.
+        if (metadata == null || ConversationLineage.IsDeleted(metadata))
         {
             return UnknownThread(threadId);
         }
@@ -1952,8 +2277,8 @@ public class ConversationsController(
             )
             {
                 logger.LogWarning(
-                    "Admission for input {InputId} on thread {ThreadId} was not retracted because it is no "
-                        + "longer this request's to retract",
+                    "Admission for input {InputId} on thread {ThreadId} was not retracted: it is no longer "
+                        + "this request's to retract, or the store could not get exclusive access to it in time",
                     admission.InputId,
                     admission.ThreadId
                 );
@@ -2030,7 +2355,8 @@ public class ConversationsController(
         }
 
         // Reachable only with enforcement OFF (an allowed decision over null metadata): still unknown.
-        if (metadata == null)
+        // A deleted original its forks still read is unknown too.
+        if (metadata == null || ConversationLineage.IsDeleted(metadata))
         {
             return UnknownThread(threadId);
         }
@@ -2054,11 +2380,31 @@ public class ConversationsController(
             {
                 ThreadId = result.ThreadId,
                 RunId = result.RunId,
-                Status = result.Status.ToString(),
+                Status = ReconcileRunStatusWithLiveState(threadId, result.Status).ToString(),
                 Response = result.Response,
             }
         );
     }
+
+    /// <summary>
+    /// Reports a run the store still calls in progress as <see cref="ConversationRunStatus.Interrupted"/>
+    /// when no live agent holds its conversation. The run died with the process that ran it: a restarted
+    /// host never resumes it, and only re-pooling the conversation rewrites the row
+    /// (<c>MultiTurnAgentBase.ReconcileRunLedgerAsync</c>). Without this a caller waiting for the run to
+    /// finish waited forever (2026-10-23: 22 reviews held their slots for 15 hours after a forced host
+    /// restart).
+    /// </summary>
+    /// <remarks>
+    /// Liveness is decided by presence in the pool alone, never by how old the row looks. An agent-owned
+    /// thread runs inside its parent's loop rather than the pool, so the pool cannot speak for it and its
+    /// persisted status stands.
+    /// </remarks>
+    private ConversationRunStatus ReconcileRunStatusWithLiveState(string threadId, ConversationRunStatus status) =>
+        status == ConversationRunStatus.InProgress
+        && !SubAgentSummary.IsAgentOwnedThreadId(threadId)
+        && (!agentPool.TryGet(threadId, out var agent) || agent is null)
+            ? ConversationRunStatus.Interrupted
+            : status;
 
     /// <summary>
     /// Renames/re-previews a conversation. Closed to machine callers on an agent-owned thread: a
@@ -2129,9 +2475,547 @@ public class ConversationsController(
     }
 
     /// <summary>
+    /// Retires the dedicated sandbox of an idle conversation (<see cref="ConversationDedicatedSandbox"/>) and, when
+    /// <see cref="ReleaseSandboxRequest.WorkingDirectoryRelPath"/> is given, moves the directory its next sandbox
+    /// works in. Retiring sends the gateway nothing: the sandbox stays on it, recorded on the conversation as retired,
+    /// until the conversation is deleted, so no DELETE wipes the workspace's command output for the other sandboxes on
+    /// it (SBX#372). The workspace files and the conversation, history included, stay, and its next turn gets a fresh
+    /// sandbox. A conversation that still runs in the workspace's shared sandbox becomes a dedicated one when a
+    /// directory is given, so a conversation from before dedicated sandboxes can be continued jailed; the shared
+    /// sandbox itself is never touched.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 400 for a shared-sandbox conversation without a directory, a host without a sandbox registry, or a directory
+    /// that is malformed, outside the workspace's own working directory, or unsupported by the conversation's
+    /// provider and mode. 409 while it has work in hand, or when a new turn took it during the release. Every refusal
+    /// comes before anything changes, except two that come after the sandbox was retired, with nothing stored. The
+    /// move's mode is checked again in the same step that stores it, so when a switch into a mode a dedicated sandbox
+    /// cannot have (Mini App or browser debugging) was stored during the release, the release answers 400; the switch
+    /// itself has already answered 200. A move that could not be stored (the store failed, the thread was deleted, or
+    /// its mode kept changing) answers 503; the thread then holds no sandbox, so a retry retires nothing and stores
+    /// the move. A failure to record the retirement stores no move either, and fails the request.
+    /// </para>
+    /// <para>
+    /// Not every switch is caught: one whose mode is stored only after the move (it builds its agent first), or one
+    /// into a mode without a sandbox, can still leave a dedicated thread in a mode it cannot build in.
+    /// </para>
+    /// <para>
+    /// The release is taken while no agent of the conversation is loaded, under the pool's lock, so it retires only
+    /// sandboxes no live agent holds, and the move is stored only after the retirement is recorded; until then the
+    /// conversation's next sandbox is held back, so it is always created from the stored directory. This awaits any
+    /// release of the conversation already running, so 200 means the retirement is recorded.
+    /// </para>
+    /// </remarks>
+    [HttpPost("{threadId}/sandbox/release")]
+    public async Task<IActionResult> ReleaseSandbox(
+        string threadId,
+        [FromBody] ReleaseSandboxRequest? request,
+        CancellationToken ct = default
+    )
+    {
+        if (RefuseMachineCaller(threadId, AgentOwnedThreadWriteCode) is { } refusal)
+        {
+            return refusal;
+        }
+
+        if (await AuthorizeAsync(threadId, AccessAction.Write, ct) is { } denied)
+        {
+            return denied;
+        }
+
+        var metadata = await store.LoadMetadataAsync(threadId, ct);
+        if (metadata is null)
+        {
+            return UnknownThread(threadId);
+        }
+
+        if (sandboxSessionRegistry is null)
+        {
+            return BadRequest(
+                new
+                {
+                    error = "dedicated_sandbox_required",
+                    code = "dedicated_sandbox_required",
+                    detail = "This host has no sandbox registry, so no conversation on it has a sandbox to release.",
+                }
+            );
+        }
+
+        var dedicated = await ConversationDedicatedSandbox.ReadAsync(store, threadId, ct);
+        if (!dedicated && request?.WorkingDirectoryRelPath is null)
+        {
+            return BadRequest(
+                new
+                {
+                    error = "dedicated_sandbox_required",
+                    code = "dedicated_sandbox_required",
+                    detail = "Only a conversation with a dedicated sandbox owns one it can release; "
+                        + "give WorkingDirectoryRelPath to give an existing conversation one.",
+                }
+            );
+        }
+
+        string? movedTo = null;
+        if (request?.WorkingDirectoryRelPath is { } requested)
+        {
+            try
+            {
+                movedTo = await ValidateDedicatedWorkingDirectoryAsync(metadata, requested, ct);
+            }
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+            {
+                return BadRequest(
+                    new
+                    {
+                        error = "working_directory_invalid",
+                        code = "working_directory_invalid",
+                        detail = ex.Message,
+                    }
+                );
+            }
+
+            // Moving a thread into (or within) a dedicated sandbox keeps its mode, which must be one it may have.
+            // The commit checks again, on its own reload, once the sandbox is gone.
+            if (await DedicatedModeRefusalAsync(metadata, ct) is { } modeRefusal)
+            {
+                return DedicatedModeUnsupported(modeRefusal, threadId);
+            }
+        }
+
+        // The pooled agent holds the sandbox's session id in its tools, so it goes first, and only when the idle
+        // sweep would unload it too: a rebuilt agent loses work only this process holds. Busy covers a run in
+        // progress as well as accepted input no run has taken yet, decided under the pool's lock.
+        if (agentPool.TryGetHandoffState(threadId, out var handoff))
+        {
+            switch (await agentPool.TryUnloadAgentAsync(threadId, handoff, ct))
+            {
+                case MultiTurnAgentPool.AgentReleaseOutcome.Busy:
+                    return ReleaseWhileRunning(threadId, "the conversation has work in hand");
+                case MultiTurnAgentPool.AgentReleaseOutcome.HoldsWork:
+                    return ReleaseWhileRunning(threadId, HoldsWorkReason);
+                case MultiTurnAgentPool.AgentReleaseOutcome.Released:
+                case MultiTurnAgentPool.AgentReleaseOutcome.NotPooled:
+                case MultiTurnAgentPool.AgentReleaseOutcome.Replaced:
+                default:
+                    // Gone, or already replaced: TryRunWhileNotPooled below refuses a replacement.
+                    break;
+            }
+        }
+
+        Func<Task>? commitMove = movedTo is null ? null : () => CommitDedicatedMoveAsync(threadId, movedTo);
+        Task? release = null;
+        if (
+            !agentPool.TryRunWhileNotPooled(
+                threadId,
+                () =>
+                    release = movedTo is null
+                        ? sandboxSessionRegistry.RetireOwnedSessionsAsync(threadId, CancellationToken.None)
+                        : sandboxSessionRegistry.RetireOwnedSessionsAsync(
+                            threadId,
+                            movedTo,
+                            commitMove!,
+                            CancellationToken.None
+                        )
+            )
+        )
+        {
+            // A turn rebuilt the agent while the old one was disposed. It already holds a sandbox, so neither that
+            // sandbox nor the directory it was built for may change under it.
+            return ReleaseWhileRunning(threadId, "a new turn took the conversation");
+        }
+
+        try
+        {
+            await release!.WaitAsync(ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // The release goes on without the caller, and nobody else reads how it ends.
+            logger.LogInformation(
+                "The caller stopped waiting for the sandbox release of thread {ThreadId}; it goes on",
+                threadId
+            );
+            _ = release!.ContinueWith(
+                ended => LogAbandonedReleaseFault(ended.Exception!.InnerException!, threadId, movedTo),
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default
+            );
+            throw;
+        }
+        catch (DedicatedSandboxModeUnsupportedException ex)
+        {
+            // A mode switch landed after the check above: the move is not stored, and the thread keeps the mode.
+            logger.LogWarning(
+                ex,
+                "Retired the sandbox of thread {ThreadId}, but its mode changed to one a dedicated sandbox cannot "
+                    + "have; directory move {MovedTo} not stored",
+                threadId,
+                movedTo
+            );
+            return DedicatedModeUnsupported(ex.Message, threadId);
+        }
+        catch (MoveNotStoredException ex)
+        {
+            // The sandbox was retired, then the move was not stored: the store failed, the thread was deleted, or its
+            // mode kept changing. The thread keeps its old directory and holds no sandbox, so a retry retires nothing
+            // and stores the move again.
+            logger.LogError(
+                ex.InnerException,
+                "Retired the dedicated sandbox of thread {ThreadId}, but storing its move to {MovedTo} failed",
+                threadId,
+                movedTo
+            );
+            return StatusCode(
+                StatusCodes.Status503ServiceUnavailable,
+                new
+                {
+                    error = "sandbox_release_failed",
+                    code = "sandbox_release_failed",
+                    detail = "The sandbox was retired, but the new working directory was not stored. Retry the release.",
+                    threadId,
+                }
+            );
+        }
+
+        var workingDirectory =
+            await ConversationWorkingDirectory.ReadAsync(store, threadId)
+            ?? throw new InvalidOperationException(
+                $"Thread '{threadId}' has a dedicated sandbox but no working directory."
+            );
+        logger.LogInformation(
+            "Released the dedicated sandbox of thread {ThreadId}; its next sandbox works in {WorkingDirectory}",
+            threadId,
+            workingDirectory
+        );
+        return Ok(new ReleaseSandboxResponse { WorkingDirectoryRelPath = workingDirectory });
+    }
+
+    /// <summary>
+    /// Stores a release's move: the new working directory, and the dedicated flag. The stored mode is checked in the
+    /// same step, so a mode switch that landed after the route checked it is never committed into a dedicated sandbox
+    /// the agent factory would refuse.
+    /// </summary>
+    /// <remarks>
+    /// The mode is resolved outside the store's write lock, then the write goes ahead only if the stored mode id is
+    /// still the one that was checked; when it changed, the check runs again, up to <see cref="MoveCommitAttempts"/>
+    /// times. The release holds the thread's next sandbox back until this returns, so it never spins for good.
+    /// </remarks>
+    /// <exception cref="DedicatedSandboxModeUnsupportedException">The stored mode is one a dedicated sandbox cannot
+    /// have. Nothing was stored.</exception>
+    /// <exception cref="MoveNotStoredException">The conversation or mode store failed, the thread was deleted, or the
+    /// mode kept changing. Nothing was stored.</exception>
+    private async Task CommitDedicatedMoveAsync(string threadId, string movedTo)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            bool stored;
+            string? checkedModeId;
+            try
+            {
+                (stored, checkedModeId) = await TryStoreMoveAsync(threadId, movedTo);
+            }
+            catch (Exception ex) when (ex is not DedicatedSandboxModeUnsupportedException)
+            {
+                // Told apart from a gateway failure: the sandbox is already gone here.
+                throw new MoveNotStoredException(ex);
+            }
+
+            if (stored)
+            {
+                return;
+            }
+
+            logger.LogInformation(
+                "The mode of thread {ThreadId} changed from {CheckedModeId} while its move was stored (attempt "
+                    + "{Attempt})",
+                threadId,
+                checkedModeId,
+                attempt
+            );
+            if (attempt >= MoveCommitAttempts)
+            {
+                throw new MoveNotStoredException(
+                    new InvalidOperationException(
+                        $"The mode of thread '{threadId}' kept changing while its move was stored."
+                    )
+                );
+            }
+        }
+    }
+
+    /// <summary>Logs, once, how a release whose caller stopped waiting failed.</summary>
+    private void LogAbandonedReleaseFault(Exception fault, string threadId, string? movedTo) =>
+        logger.LogError(
+            fault is MoveNotStoredException { InnerException: { } cause } ? cause : fault,
+            "The sandbox release of thread {ThreadId}, whose caller stopped waiting, failed; directory move "
+                + "{MovedTo} not stored",
+            threadId,
+            movedTo
+        );
+
+    /// <summary>
+    /// One try of <see cref="CommitDedicatedMoveAsync"/>: reloads the thread, checks its mode, then stores the move
+    /// only if the stored mode id is still the one checked.
+    /// </summary>
+    /// <returns>Whether the move was stored, and the mode id that was checked.</returns>
+    private async Task<(bool Stored, string? CheckedModeId)> TryStoreMoveAsync(string threadId, string movedTo)
+    {
+        var current =
+            await store.LoadMetadataAsync(threadId, CancellationToken.None)
+            ?? throw new InvalidOperationException($"Thread '{threadId}' was deleted during the release.");
+        var checkedModeId = PropertyString(current, MultiTurnAgentPool.ModePropertyKey);
+        if (await DedicatedModeRefusalAsync(current, CancellationToken.None) is { } refusal)
+        {
+            throw new DedicatedSandboxModeUnsupportedException(refusal);
+        }
+
+        var stored = false;
+        await store.UpdateMetadataAsync(
+            threadId,
+            existing =>
+            {
+                (var next, stored) = WithMoveIfModeUnchanged(existing, threadId, checkedModeId, movedTo);
+                return next;
+            },
+            CancellationToken.None
+        );
+        return (stored, checkedModeId);
+    }
+
+    /// <summary>
+    /// The commit's compare-and-set: <paramref name="existing"/> with the move, when its mode id is still
+    /// <paramref name="checkedModeId"/>; otherwise <paramref name="existing"/> unchanged.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The thread was deleted since it was checked: storing the move
+    /// would write it back.</exception>
+    private static (ThreadMetadata Metadata, bool Moved) WithMoveIfModeUnchanged(
+        ThreadMetadata? existing,
+        string threadId,
+        string? checkedModeId,
+        string movedTo
+    )
+    {
+        if (existing is null)
+        {
+            throw new InvalidOperationException($"Thread '{threadId}' was deleted during the release.");
+        }
+
+        var modeId = PropertyString(existing, MultiTurnAgentPool.ModePropertyKey);
+        if (!string.Equals(modeId, checkedModeId, StringComparison.Ordinal))
+        {
+            return (existing, false);
+        }
+
+        var properties = (existing.Properties ?? ImmutableDictionary<string, object>.Empty)
+            .SetItem(ConversationWorkingDirectory.PropertyKey, movedTo)
+            .SetItem(ConversationDedicatedSandbox.PropertyKey, true);
+        return (existing with { Properties = properties }, true);
+    }
+
+    /// <summary>How many times <see cref="CommitDedicatedMoveAsync"/> checks a mode that changed under it.</summary>
+    private const int MoveCommitAttempts = 3;
+
+    /// <summary>
+    /// How long a conversation delete waits to read its sandbox records, which waits for a release of the
+    /// conversation already running. Past it the delete answers 503 and keeps the conversation.
+    /// </summary>
+    private static readonly TimeSpan S_ownedSandboxReadTimeout = TimeSpan.FromSeconds(30);
+
+    /// <summary>The release route's 409 reason when the agent is idle but holds work a rebuild would lose.</summary>
+    internal const string HoldsWorkReason =
+        "the conversation holds work only this host keeps: a parked or unanswered call, an armed wait, a sub-agent "
+        + "or a background task";
+
+    private ConflictObjectResult ReleaseWhileRunning(string threadId, string reason) =>
+        WhileRunningConflict(threadId, "release the sandbox", "sandbox_release_while_running", reason);
+
+    /// <summary>409 for a route that refused to <paramref name="action"/> because of work on the conversation.</summary>
+    private ConflictObjectResult WhileRunningConflict(string threadId, string action, string code, string reason)
+    {
+        logger.LogInformation("Request to {Action} for thread {ThreadId} refused: {Reason}", action, threadId, reason);
+        return Conflict(
+            new
+            {
+                error = $"Cannot {action}: {reason}.",
+                code,
+                threadId,
+            }
+        );
+    }
+
+    /// <summary>
+    /// Starts deleting the conversation's dedicated sandboxes, the only route that deletes them on a conversation's
+    /// behalf: the one this host tracks (an idle unload leaves it, so it may be tracked though no agent is loaded)
+    /// and every one the conversation records, retired by a move or left by a restart. The containers only, never the
+    /// workspace files. Each is deleted under the credential of the app that created it, the caller's or this
+    /// host's; one neither has is logged and left. A failed delete stays tracked, so a workspace release (a backup
+    /// restore or a purge) retries it: the deleted conversation's own release route answers unknown thread.
+    /// </summary>
+    /// <returns>
+    /// <see langword="null"/> once the delete has committed and the conversation may go. Otherwise the answer, and the
+    /// conversation must be kept: 409 when an agent of the conversation is pooled again, such as one a send rebuilt
+    /// while the old one was disposed (it holds the sandbox); 503 when the conversation's sandbox records could not
+    /// be read in time (they go with the conversation, so keeping it lets a retry delete every one).
+    /// </returns>
+    /// <remarks>
+    /// A delete that times out or whose caller goes away is abandoned before it can delete anything, so the kept
+    /// conversation keeps its sandboxes. One that committed first goes on.
+    /// </remarks>
+    private async Task<IActionResult?> TryStartDeletingOwnedSandboxAsync(string threadId, CancellationToken ct)
+    {
+        if (sandboxSessionRegistry is not { } registry)
+        {
+            return null;
+        }
+
+        var callerCredential = TryBuildCallerCredential(HttpContext?.Request?.Headers);
+        SandboxSessionRegistry.OwnedSessionsDeletion? deletion = null;
+        if (
+            !agentPool.TryRunWhileNotPooled(
+                threadId,
+                () => deletion = registry.StartDeletingOwnedSessions(threadId, callerCredential)
+            )
+        )
+        {
+            return WhileRunningConflict(
+                threadId,
+                "delete the conversation",
+                "conversation_delete_while_running",
+                "a new turn took the conversation"
+            );
+        }
+
+        // Set by the action above, which ran.
+        var started = deletion!;
+        try
+        {
+            await started.Read.WaitAsync(S_ownedSandboxReadTimeout, timeProvider, ct);
+        }
+        catch (Exception ex) when (started.TryAbandon())
+        {
+            if (ct.IsCancellationRequested)
+            {
+                logger.LogWarning(
+                    "The caller stopped waiting for the delete of conversation {ThreadId}; it was abandoned before "
+                        + "deleting anything and the conversation is kept",
+                    threadId
+                );
+                throw;
+            }
+
+            logger.LogError(
+                ex,
+                "Could not read the dedicated sandboxes of conversation {ThreadId}; the conversation is kept so a "
+                    + "retry deletes them",
+                threadId
+            );
+            return StatusCode(
+                StatusCodes.Status503ServiceUnavailable,
+                new
+                {
+                    error = "conversation_sandboxes_unreadable",
+                    code = "conversation_sandboxes_unreadable",
+                    detail = "The conversation's sandboxes could not be read, so it was not deleted. Retry the delete.",
+                    threadId,
+                }
+            );
+        }
+        catch (Exception ex)
+        {
+            // Committed just before the wait ended: its sandboxes are going, so the conversation goes too.
+            logger.LogWarning(
+                ex,
+                "The delete of conversation {ThreadId} committed as its wait ended; deleting the conversation",
+                threadId
+            );
+        }
+
+        _ = started.Completion.ContinueWith(
+            task =>
+                logger.LogWarning(
+                    task.Exception,
+                    "Could not delete the dedicated sandbox of deleted conversation {ThreadId}",
+                    threadId
+                ),
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted,
+            TaskScheduler.Default
+        );
+        return null;
+    }
+
+    /// <summary>
+    /// Checks a directory a conversation's dedicated sandbox would work in, exactly as building its agent will:
+    /// its syntax, the support of the conversation's provider and mode, and containment in its workspace's own
+    /// working directory. Returns the normalized directory.
+    /// </summary>
+    /// <exception cref="ArgumentException">Malformed, or unsupported by the provider or mode.</exception>
+    /// <exception cref="InvalidOperationException">Outside the workspace's working directory.</exception>
+    private async Task<string> ValidateDedicatedWorkingDirectoryAsync(
+        ThreadMetadata metadata,
+        string requested,
+        CancellationToken ct
+    )
+    {
+        var directory = ConversationWorkingDirectory.Validate(requested);
+
+        // The provider and mode the agent would be built with, resolved as the pool resolves them.
+        var providerId = PropertyString(metadata, MultiTurnAgentPool.ProviderPropertyKey);
+        if (string.IsNullOrWhiteSpace(providerId))
+        {
+            providerId = providerRegistry.DefaultProviderId;
+        }
+
+        var mode = await ThreadModeAsync(metadata, ct);
+        ConversationWorkingDirectory.EnsureSupported(
+            providerId,
+            mode is not null && ModeCapabilities.Resolve(mode.EnabledCapabilityTools).NeedsSandbox
+        );
+
+        var workspaceId = PropertyString(metadata, MultiTurnAgentPool.WorkspacePropertyKey);
+        var workspace = await workspaceStore.GetAsync(
+            string.IsNullOrWhiteSpace(workspaceId) ? SandboxSessionRegistry.DefaultWorkspaceId : workspaceId,
+            ct
+        );
+        return ConversationDedicatedSandbox.ResolveWorkingDir(directory, workspace?.WorkingDir);
+    }
+
+    /// <summary>
+    /// Why a dedicated sandbox cannot run in the mode <paramref name="metadata"/> stores, or null when it can. Each
+    /// caller passes its own snapshot, so the check reads the mode that snapshot holds.
+    /// </summary>
+    private async Task<string?> DedicatedModeRefusalAsync(ThreadMetadata metadata, CancellationToken ct) =>
+        await ThreadModeAsync(metadata, ct) is { } mode
+            ? ConversationDedicatedSandbox.ModeRefusal(ModeCapabilities.Resolve(mode.EnabledCapabilityTools))
+            : null;
+
+    /// <summary>The mode the thread's agent would be built with, resolved as the pool resolves it.</summary>
+    private async Task<ChatMode?> ThreadModeAsync(ThreadMetadata metadata, CancellationToken ct) =>
+        await modeStore.GetModeAsync(
+            PropertyString(metadata, MultiTurnAgentPool.ModePropertyKey) ?? SystemChatModes.DefaultModeId,
+            ct
+        ) ?? await modeStore.GetModeAsync(SystemChatModes.DefaultModeId, ct);
+
+    /// <summary>400 <see cref="ConversationDedicatedSandbox.ModeUnsupportedCode"/>: a dedicated conversation in a
+    /// mode it cannot have.</summary>
+    private BadRequestObjectResult DedicatedModeUnsupported(string detail, string? threadId) =>
+        BadRequest(
+            new
+            {
+                error = ConversationDedicatedSandbox.ModeUnsupportedCode,
+                code = ConversationDedicatedSandbox.ModeUnsupportedCode,
+                detail,
+                threadId,
+            }
+        );
+
+    /// <summary>
     /// Deletes a conversation and evicts its agent. Closed to machine callers on an agent-owned thread:
     /// destroying a sibling's transcript — and its live agent with it — is the most damaging thing this
-    /// controller can be asked to do by id alone.
+    /// controller can be asked to do by id alone. 409 when an agent of the conversation is pooled again, such as one
+    /// a send rebuilt while the old one was disposed: nothing else is deleted then.
     /// </summary>
     [HttpDelete("{threadId}")]
     public async Task<IActionResult> Delete(string threadId, CancellationToken ct = default)
@@ -2147,7 +3031,18 @@ public class ConversationsController(
         }
 
         await agentPool.RemoveAgentAsync(threadId);
-        await store.DeleteThreadAsync(threadId, ct);
+
+        if (await TryStartDeletingOwnedSandboxAsync(threadId, ct) is { } kept)
+        {
+            return kept;
+        }
+
+        // Not store.DeleteThreadAsync: a fork reads its original's messages in place, so an original
+        // with forks is only marked deleted and kept until its last fork goes.
+        // A configured registry has committed the delete at this point, including when it found no sandboxes.
+        // Once committed, finish the conversation delete even if the caller leaves.
+        var deleteToken = sandboxSessionRegistry is null ? ct : CancellationToken.None;
+        _ = await ConversationForks.DeleteAsync(store, threadId, deleteToken);
 
         // Owner-keyed invalidation (see SubAgentScanCoverageCache's remarks) already covers every
         // mode/provider/restart reset automatically, but a deleted thread id CAN be reused by a caller
@@ -2157,7 +3052,307 @@ public class ConversationsController(
         // deleted conversation's stale recovered rows. Forget it explicitly so a reused id always rescans.
         scanCoverageCache.Forget(threadId);
 
+        // Its questions can no longer be answered, and the evicted agent will never settle them.
+        pendingQuestions?.ForgetConversation(threadId);
+
         return NoContent();
+    }
+
+    /// <summary>
+    /// The settings a fork carries over from its source: what the conversation runs with. Everything
+    /// else - usage, context and todo projections, the collaboration identity, provider session ids -
+    /// describes the source's own runs and starts empty on the fork. The headless flag
+    /// (<see cref="ConversationClientTools.PropertyKey"/>) is deliberately not carried: a fork is a new
+    /// conversation someone continues by hand, so it gets the client tools back.
+    /// <para>
+    /// The sandbox switches are carried too: the working directory, the dedicated flag and read-only egress. A
+    /// fork of a dedicated thread is dedicated as well, so it gets a sandbox of its own, jailed to the same
+    /// directory, and never shares its source's sandbox (the sandbox key includes the owning thread). Sandboxes are
+    /// never shared; the workspace and its files are.
+    /// </para>
+    /// </summary>
+    private static readonly string[] ForkCarriedPropertyKeys =
+    [
+        MultiTurnAgentPool.ProviderPropertyKey,
+        MultiTurnAgentPool.WorkspacePropertyKey,
+        MultiTurnAgentPool.ModePropertyKey,
+        SystemPromptAugmenter.AppendixPropertyKey,
+        ConversationSubAgentModel.PropertyKey,
+        ConversationSandboxEnv.PropertyKey,
+        ConversationRootReasoningEffort.PropertyKey,
+        ConversationWorkingDirectory.PropertyKey,
+        ConversationDedicatedSandbox.PropertyKey,
+        ConversationReadOnlyEgress.PropertyKey,
+    ];
+
+    /// <summary>
+    /// Forks a conversation: creates a new, independent conversation whose history is this one's up to
+    /// the anchor. Nothing is copied - the fork reads the shared messages in place, under their own ids,
+    /// and its own messages continue from the fork point.
+    /// </summary>
+    /// <remarks>
+    /// Needs Write on the source, not just Read: the fork keeps the source's messages alive past its
+    /// deletion, so a viewer must not be able to pin a conversation it cannot change. CLI-backed
+    /// providers are refused (<c>cli_provider_unsupported</c>): the CLI holds the conversation in its
+    /// own session, which a fork of the stored messages would not carry.
+    /// </remarks>
+    [HttpPost("{threadId}/fork")]
+    public async Task<IActionResult> Fork(
+        string threadId,
+        [FromBody] ForkConversationRequest request,
+        CancellationToken ct = default
+    )
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
+        if (SubAgentSummary.IsAgentOwnedThreadId(threadId))
+        {
+            return StatusCode(
+                StatusCodes.Status403Forbidden,
+                new { error = "forbidden", code = AgentOwnedThreadWriteCode }
+            );
+        }
+
+        if (await AuthorizeAsync(threadId, AccessAction.Write, ct) is { } denied)
+        {
+            return denied;
+        }
+
+        var source = await store.LoadMetadataAsync(threadId, ct);
+        if (source is null || ConversationLineage.IsDeleted(source))
+        {
+            return UnknownThread(threadId);
+        }
+
+        // The provider it would run on, resolved as the agent pool does: a conversation with none
+        // stored runs on the default.
+        var providerId = PropertyString(source, MultiTurnAgentPool.ProviderPropertyKey);
+        if (string.IsNullOrWhiteSpace(providerId))
+        {
+            providerId = providerRegistry.DefaultProviderId;
+        }
+
+        if (ProviderRegistry.IsCliBacked(providerId))
+        {
+            return Conflict(
+                new
+                {
+                    error = "Conversations on a CLI provider cannot be forked.",
+                    code = "cli_provider_unsupported",
+                    providerId,
+                }
+            );
+        }
+
+        // A turn running under an id not known yet could own any row of the tail, so it refuses the
+        // fork outright; a known one refuses only a fork whose shared history reaches its rows.
+        var runState = agentPool.GetRunStateInfo(threadId);
+        if (runState.IsInProgress && runState.CurrentRunId is null)
+        {
+            return Conflict(
+                new { error = "The conversation cannot be forked there right now.", code = ForkRefusals.TurnInProgress }
+            );
+        }
+
+        var resolution = await ConversationForks.ResolveAsync(
+            store,
+            threadId,
+            new ForkAnchor(request.AfterRunId, request.AfterMessageId, request.BeforeMessageId),
+            runState.IsInProgress ? runState.CurrentRunId : null,
+            ct
+        );
+
+        if (resolution.Refusal is { } code)
+        {
+            logger.LogInformation("Fork of {ThreadId} refused: {Code}", threadId, code);
+            return code is ForkRefusals.TurnInProgress or ForkRefusals.PendingDelayedResult
+                ? Conflict(new { error = "The conversation cannot be forked there right now.", code })
+                : BadRequest(new { error = "The fork anchor is not valid for this conversation.", code });
+        }
+
+        var now = timeProvider.GetUtcNow();
+        var forkThreadId = $"thread-{now.ToUnixTimeMilliseconds()}-{Guid.NewGuid():N}";
+        var title = string.IsNullOrWhiteSpace(request.Title)
+            ? $"{PropertyString(source, "title") ?? "New Conversation"} (fork)"
+            : request.Title.Trim();
+
+        var properties = ImmutableDictionary.CreateBuilder<string, object>();
+        foreach (var key in ForkCarriedPropertyKeys)
+        {
+            if (source.Properties?.TryGetValue(key, out var value) == true && value is not null)
+            {
+                properties[key] = value;
+            }
+        }
+
+        properties["title"] = title;
+
+        var lineage = await ConversationForks.CreateAsync(
+            store,
+            forkThreadId,
+            resolution,
+            authorizer.StampOwnership(
+                new ThreadMetadata
+                {
+                    ThreadId = forkThreadId,
+                    LastUpdated = now.ToUnixTimeMilliseconds(),
+                    Properties = properties.ToImmutable(),
+                }
+            ),
+            ct
+        );
+        if (lineage is null)
+        {
+            // Deleted between the checks above and the write: nothing was created.
+            return UnknownThread(threadId);
+        }
+
+        logger.LogInformation(
+            "Forked {ThreadId} at seq {Seq} into {ForkThreadId}",
+            threadId,
+            resolution.Point!.Seq,
+            forkThreadId
+        );
+
+        return StatusCode(
+            StatusCodes.Status201Created,
+            new ForkConversationResponse
+            {
+                ThreadId = forkThreadId,
+                Title = title,
+                ForkedFrom = ToForkOrigin(lineage.ForkedFrom!),
+                RootThreadId = lineage.RootThreadId!,
+                PrefillText = resolution.EditedMessage is { } edited ? PrefillTextOf(edited) : null,
+            }
+        );
+    }
+
+    /// <summary>
+    /// The branch switcher for a conversation: each message on its history after which two or more
+    /// conversations of its fork family continue, with the ones this viewer may open.
+    /// </summary>
+    [HttpGet("{threadId}/branches")]
+    public async Task<IActionResult> GetBranches(string threadId, CancellationToken ct = default)
+    {
+        if (RefuseMachineCaller(threadId, AgentOwnedThreadReadCode) is { } refusal)
+        {
+            return refusal;
+        }
+
+        if (await AuthorizeAsync(threadId, AccessAction.Read, ct) is { } denied)
+        {
+            return denied;
+        }
+
+        var current = await store.LoadMetadataAsync(threadId, ct);
+        if (current is null)
+        {
+            return UnknownThread(threadId);
+        }
+
+        // The family is found by scanning, as the sidebar does: lineage lives on each fork, so the
+        // original has no list of its forks to read.
+        var root = ConversationLineage.Read(current)?.RootThreadId ?? threadId;
+        var family = (await ListAllThreadsAsync(ct))
+            .Where(t => t.ThreadId == root || ConversationLineage.Read(t)?.RootThreadId == root)
+            .ToDictionary(t => t.ThreadId, StringComparer.Ordinal);
+        family[threadId] = current;
+
+        if (family.Count < 2)
+        {
+            return Ok(new ConversationBranchesResponse { Points = [] });
+        }
+
+        // Scope.Admits is the predicate the scoped listing applies, so checking the family already in
+        // hand answers "may this viewer see it" without listing the catalog a second time.
+        var scope = await authorizer.CreateListScopeAsync(ct);
+        var watermark = await store.GetMessageWatermarkAsync(threadId, ct);
+
+        var nodes = new List<BranchNode>(family.Count);
+        foreach (var member in family.Values)
+        {
+            var lineage = ConversationLineage.Read(member);
+            nodes.Add(
+                new BranchNode(
+                    member.ThreadId,
+                    lineage?.ForkedFrom,
+                    member.ThreadId == threadId ? watermark : 0,
+                    lineage?.DeletedAt is null && (scope is null || scope.Admits(member))
+                )
+            );
+        }
+
+        var points = ForkBranches.Compute(
+            threadId,
+            nodes,
+            Comparer<string>.Create(
+                (a, b) =>
+                    ConversationListOptions
+                        .CreationTimestampOf(family[a])
+                        .CompareTo(ConversationListOptions.CreationTimestampOf(family[b]))
+            )
+        );
+
+        return Ok(
+            new ConversationBranchesResponse
+            {
+                Points =
+                [
+                    .. points.Select(p => new ConversationBranchPoint
+                    {
+                        AfterMessageId = p.AfterMessageId,
+                        AfterSeq = p.AfterSeq,
+                        Options =
+                        [
+                            .. p.Options.Select(o => new ConversationBranchOption
+                            {
+                                ThreadId = o.ThreadId,
+                                Title = PropertyString(family[o.ThreadId], "title") ?? "New Conversation",
+                                Current = o.Current,
+                            }),
+                        ],
+                    }),
+                ],
+            }
+        );
+    }
+
+    /// <summary>
+    /// Every root conversation the store lists, in ONE call: the file store re-reads and sorts its
+    /// whole catalog for each call, so paging through it cost one full scan per page.
+    /// </summary>
+    private async Task<IReadOnlyList<ThreadMetadata>> ListAllThreadsAsync(CancellationToken ct) =>
+        await store.ListThreadsAsync(
+            int.MaxValue,
+            0,
+            new ConversationListOptions { ExcludedThreadIdPrefixes = SubAgentSummary.AgentOwnedThreadIdPrefixes },
+            ct
+        );
+
+    private static ForkOrigin ToForkOrigin(ForkPoint point) =>
+        new()
+        {
+            ThreadId = point.ThreadId,
+            MessageId = point.MessageId,
+            Seq = point.Seq,
+        };
+
+    private static string? PropertyString(ThreadMetadata metadata, string key) =>
+        metadata.Properties?.TryGetValue(key, out var value) == true ? value?.ToString() : null;
+
+    /// <summary>The text of the user message an edit-in-fork re-asks, or null when it has none.</summary>
+    private static string? PrefillTextOf(PersistedMessage message)
+    {
+        try
+        {
+            return MessagePersistenceConverter.FromPersistedMessage(message) is ICanGetText text
+                ? text.GetText()
+                : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 
     [HttpPost("{threadId}/mode")]
@@ -2183,6 +3378,45 @@ public class ConversationsController(
         if (mode == null)
         {
             return NotFound(new { error = $"Mode '{request.ModeId}' not found." });
+        }
+        if (mode.Id == SystemChatModes.MiniWebAppBuilderModeId)
+        {
+            var metadata = await store.LoadMetadataAsync(threadId, ct);
+            var workspaceId =
+                metadata?.Properties?.TryGetValue(MultiTurnAgentPool.WorkspacePropertyKey, out var workspaceValue)
+                == true
+                    ? workspaceValue switch
+                    {
+                        string id => id,
+                        JsonElement { ValueKind: JsonValueKind.String } value => value.GetString(),
+                        _ => null,
+                    }
+                    : null;
+            if (workspaceId is null || !await BuilderModeAvailableAsync(workspaceId, ct))
+                return NotFound();
+        }
+
+        // A dedicated conversation cannot enter a mode its agent factory would refuse. An unreadable flag fails
+        // closed, as the factory does.
+        if (
+            ConversationDedicatedSandbox.ModeRefusal(ModeCapabilities.Resolve(mode.EnabledCapabilityTools)) is
+            { } modeRefusal
+        )
+        {
+            bool dedicated;
+            try
+            {
+                dedicated = await ConversationDedicatedSandbox.ReadAsync(store, threadId, ct);
+            }
+            catch (InvalidOperationException)
+            {
+                dedicated = true;
+            }
+
+            if (dedicated)
+            {
+                return DedicatedModeUnsupported(modeRefusal, threadId);
+            }
         }
 
         var runState = agentPool.GetRunStateInfo(threadId);
@@ -2278,6 +3512,18 @@ public class ConversationsController(
         {
             return PrincipalConflict(threadId, "Mode switch", ex);
         }
+        catch (DedicatedSandboxModeUnsupportedException ex)
+        {
+            // The thread was shared at the check above, then a sandbox release made it dedicated before the agent
+            // was built (the build waits for that move). The factory refused, so nothing was switched or stored.
+            logger.LogWarning(
+                ex,
+                "Mode switch to {ModeId} for thread {ThreadId} refused: the thread became dedicated during the switch",
+                request.ModeId,
+                threadId
+            );
+            return DedicatedModeUnsupported(ex.Message, threadId);
+        }
         catch (SandboxSessionUnavailableException ex)
         {
             logger.LogWarning(
@@ -2320,18 +3566,24 @@ public class ConversationsController(
             );
         }
 
+        // The warning describes a TEARDOWN, so it belongs to the recreate branch alone. An in-place
+        // switch keeps the loop and its trigger runtime, so the wait is still armed and telling the
+        // caller it was discarded would be plainly false.
+        var waitWarning =
+            hadArmedWait && switchKind == MultiTurnAgentPool.AgentSwitchKind.Recreated
+                ? ArmedWaitDiscardedWarning
+                : null;
+        // Set by the agent factory while it built this switch: the mode's skill tiers did not fully take.
+        var tierWarning = HttpContext?.Items[TierSetupWarningItem] as string;
         return Ok(
             new SwitchModeResponse
             {
                 ModeId = mode.Id,
                 ModeName = mode.Name,
-                // The warning describes a TEARDOWN, so it belongs to the recreate branch alone. An
-                // in-place switch keeps the loop and its trigger runtime, so the wait is still armed and
-                // telling the caller it was discarded would be plainly false.
                 Warning =
-                    hadArmedWait && switchKind == MultiTurnAgentPool.AgentSwitchKind.Recreated
-                        ? ArmedWaitDiscardedWarning
-                        : null,
+                    waitWarning is null ? tierWarning
+                    : tierWarning is null ? waitWarning
+                    : $"{waitWarning} {tierWarning}",
             }
         );
     }
@@ -2359,6 +3611,23 @@ public class ConversationsController(
         if (await AuthorizeAsync(threadId, AccessAction.Write, ct) is { } denied)
         {
             return denied;
+        }
+
+        // A fork's history starts in the conversation it came from, and a CLI provider never replays
+        // stored messages - it would run the fork without the history it shows. See Fork.
+        if (
+            ProviderRegistry.IsCliBacked(request.ProviderId)
+            && ConversationLineage.Read(await store.LoadMetadataAsync(threadId, ct))?.ForkedFrom is not null
+        )
+        {
+            return Conflict(
+                new
+                {
+                    error = "A forked conversation cannot move to a CLI provider.",
+                    code = "cli_provider_unsupported",
+                    providerId = request.ProviderId,
+                }
+            );
         }
 
         var runState = agentPool.GetRunStateInfo(threadId);
@@ -2482,6 +3751,10 @@ public class ConversationsController(
         {
             return PrincipalConflict(threadId, "Provider switch", ex);
         }
+        catch (DedicatedSandboxModeUnsupportedException ex)
+        {
+            return DedicatedModeConflict(threadId, "Provider switch", ex);
+        }
         catch (ProviderUnavailableException ex)
         {
             logger.LogWarning(
@@ -2523,16 +3796,22 @@ public class ConversationsController(
             );
         }
 
+        // See SwitchMode: the warning describes a teardown, so it belongs to the recreate branch
+        // alone. In place the trigger runtime is kept and the wait is still armed.
+        var waitWarning =
+            hadArmedWait && switchKind == MultiTurnAgentPool.AgentSwitchKind.Recreated
+                ? ArmedWaitDiscardedWarning
+                : null;
+        // A provider switch rebuilds through the same factory, which stages the mode's skill tiers again.
+        var tierWarning = HttpContext?.Items[TierSetupWarningItem] as string;
         return Ok(
             new SwitchProviderResponse
             {
                 ProviderId = request.ProviderId,
-                // See SwitchMode: the warning describes a teardown, so it belongs to the recreate branch
-                // alone. In place the trigger runtime is kept and the wait is still armed.
                 Warning =
-                    hadArmedWait && switchKind == MultiTurnAgentPool.AgentSwitchKind.Recreated
-                        ? ArmedWaitDiscardedWarning
-                        : null,
+                    waitWarning is null ? tierWarning
+                    : tierWarning is null ? waitWarning
+                    : $"{waitWarning} {tierWarning}",
             }
         );
     }
@@ -2555,15 +3834,23 @@ public class ConversationsController(
     /// <param name="threadId">The conversation being addressed.</param>
     /// <param name="action">The action being attempted.</param>
     /// <param name="ct">Cancellation token.</param>
+    /// <remarks>
+    /// A deleted original that forks still read is refused as unknown whether or not authorization is
+    /// enforced: it is kept only for those forks, so to every route it is gone. That check runs after
+    /// the authorizer, so an enforced refusal still costs the same work for every id.
+    /// </remarks>
     private async Task<IActionResult?> AuthorizeAsync(string threadId, AccessAction action, CancellationToken ct)
     {
-        if (!authorizer.IsEnforced)
+        var metadata = await store.LoadMetadataAsync(threadId, ct);
+        if (
+            authorizer.IsEnforced
+            && Refuse(threadId, await authorizer.AuthorizeAsync(threadId, metadata, action, ct)) is { } denied
+        )
         {
-            return null;
+            return denied;
         }
 
-        var metadata = await store.LoadMetadataAsync(threadId, ct);
-        return Refuse(threadId, await authorizer.AuthorizeAsync(threadId, metadata, action, ct));
+        return ConversationLineage.IsDeleted(metadata) ? UnknownThread(threadId) : null;
     }
 
     /// <summary>
@@ -2709,13 +3996,14 @@ public class ConversationsController(
     /// MUST be called only AFTER <see cref="AuthorizeAsync"/> has allowed the action. It is not a
     /// guard and decides nothing about access; it acts on the pool for a caller who is already
     /// entitled to write. Called before the decision it would be worse than the bug it fixes: any
-    /// tenant member could evict a stranger's live agent - and its sandbox - by id alone, learning
+    /// tenant member could evict a stranger's live agent by id alone, learning
     /// nothing from their own 404 while the owner pays for it.
     /// </para>
     /// <para>
     /// The sandbox answer, recorded in <c>docs/deployment/AUTH_ENFORCE.md</c>: a grantee DOES inherit
-    /// the owner's sandbox, and this remark previously claimed the opposite. Releasing clears the pool
-    /// entry only, which never destroys the gateway session behind it; the recreate resolves the same
+    /// the owner's sandbox, and this remark previously claimed the opposite. For a thread on the
+    /// workspace's SHARED sandbox, releasing clears the pool entry only, which never destroys the
+    /// gateway session behind it; the recreate resolves the same
     /// workspace id back out of persisted metadata, and the session cache is keyed
     /// <c>(workspaceId, appId)</c>, and an interactive UI caller presents no credential of their own,
     /// so the registry resolves <c>credential ?? _defaultCredential</c> and keys on the CONFIGURED
@@ -2723,7 +4011,10 @@ public class ConversationsController(
     /// the same entry and get the same live session - same id, same host path. So this
     /// costs ZERO sandbox provisions (it is a cache hit) plus the pooled agent's in-memory-only state,
     /// and sharing a conversation today shares its filesystem. Whether that should be so is an open
-    /// product decision tracked in #417; this releases the agent, never the sandbox.
+    /// product decision tracked in #417; for a shared-sandbox thread this releases the agent, never the
+    /// sandbox. A thread with a DEDICATED sandbox differs only in that the sandbox is the conversation's
+    /// alone: it too stays when the agent goes, and the grantee's next turn reuses it, jailed to the same
+    /// working directory.
     /// </para>
     /// <para>
     /// The reads below are ONE look at one entry, and the release re-validates that same entry under
@@ -2840,6 +4131,7 @@ public class ConversationsController(
 
             case MultiTurnAgentPool.AgentReleaseOutcome.NotPooled:
             case MultiTurnAgentPool.AgentReleaseOutcome.Replaced:
+            case MultiTurnAgentPool.AgentReleaseOutcome.HoldsWork: // only TryUnloadAgentAsync answers it
             default:
                 // Either way the entry this method reasoned about is gone, and the next caller through
                 // gets its own look at whatever is there now.

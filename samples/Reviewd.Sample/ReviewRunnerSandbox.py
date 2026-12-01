@@ -1,0 +1,1121 @@
+"""Executed only through Gateway; uses the installed review-setup helpers."""
+import atexit
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from urllib.parse import quote
+
+phase, encoded = sys.argv[1:]
+args = json.loads(encoded)
+root = Path.cwd()
+
+# The gateway cannot cancel a running operation, so its timeout is only a backstop. This watchdog stops a step,
+# and only once it has been idle for STEP_IDLE seconds and STEP_MIN seconds have passed since it started,
+# whichever comes last (Kay9: activity decides, never time alone). Activity is CPU or I/O by the step or any of
+# its children, or a fresh mark the client writes while an agent on the conversation is active.
+# The watchdog writes a heartbeat on every sample. One STEP_STALE seconds old means the watchdog itself is stuck, and
+# then the client asks step-stop to kill the step, never before STEP_MIN either (Kay9: only while no agent on the
+# conversation is active).
+# Both measure time on the monotonic clock, so a wall-clock step neither ends a live step nor makes its watchdog look
+# stuck.
+STEP_IDLE, STEP_MIN, STEP_SAMPLE, STEP_STOPPED, STEP_STALE = 600, 3600, 30, 124, 900
+
+
+def step_should_stop(started, last_active, now):
+    return now - last_active >= STEP_IDLE and now - started >= STEP_MIN
+
+
+def step_processes(parent):
+    # Every descendant by parent link: the kit starts its git children in their own sessions.
+    links = {}
+    for entry in os.listdir('/proc'):
+        try:
+            links[int(entry)] = int(open(f'/proc/{entry}/stat').read().rsplit(')', 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+    found, frontier = [], [parent]
+    while frontier:
+        current = frontier.pop()
+        children = [pid for pid, ppid in links.items() if ppid == current]
+        found += children
+        frontier += children
+    return found
+
+
+def step_activity(step):
+    # CPU ticks and I/O bytes so far of the step's main thread (not this watchdog's thread) and its descendants.
+    total = 0
+    for path in [f'/proc/{step}/task/{step}'] + [f'/proc/{pid}' for pid in step_processes(step)]:
+        try:
+            fields = open(path + '/stat').read().rsplit(')', 1)[1].split()
+            total += int(fields[11]) + int(fields[12])
+            total += sum(int(line.split()[1]) for line in open(path + '/io') if line.startswith(('rchar:', 'wchar:')))
+        except (OSError, ValueError, IndexError):
+            continue
+    return total
+
+
+def process_start(pid):
+    # Clock ticks from boot to the process's start: with the PID it names one process, never a later one reusing it.
+    return int(open(f'/proc/{pid}/stat').read().rsplit(')', 1)[1].split()[19])
+
+
+def stop_step(marks, operation, now):
+    # Kills the step only if its watchdog stopped beating STEP_STALE seconds ago, the step started at least STEP_MIN
+    # seconds ago, and no agent marked it active within STEP_IDLE; and only the process the heartbeat recorded, with its
+    # descendants. now is monotonic, like the beat, the start and the agent mark.
+    beat = marks / f'{operation}.watchdog'
+    try:
+        recorded = json.loads(beat.read_text())
+        age, ran = now - recorded['beat'], now - recorded['since']
+    except (OSError, ValueError, KeyError, TypeError):
+        return {'stopped': False, 'reason': 'no watchdog heartbeat'}
+    if age < STEP_STALE:
+        return {'stopped': False, 'reason': 'watchdog alive'}
+    if ran < STEP_MIN:
+        return {'stopped': False, 'reason': 'step started less than an hour ago'}
+    try:
+        if now - json.loads((marks / f'{operation}.agents').read_text())['at'] < STEP_IDLE:
+            return {'stopped': False, 'reason': 'agent active'}
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, KeyError, TypeError):
+        # Unknown counts as active, like an agent read the client could not make.
+        return {'stopped': False, 'reason': 'agent mark unreadable'}
+    try:
+        step = int(recorded['pid'])
+        if process_start(step) != recorded['start']:
+            raise ValueError('PID reused')
+    except (OSError, ValueError, IndexError, KeyError, TypeError):
+        return {'stopped': False, 'reason': 'step already ended'}
+    # Find the descendants first: once the step dies they are no longer its children.
+    tree = step_processes(step) + [step]
+    for pid in tree:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    beat.unlink(missing_ok=True)
+    return {'stopped': True, 'killed': len(tree), 'heartbeatMinutes': round(age / 60)}
+
+
+def watch_step(mark, beat):
+    started = last_active = time.monotonic()
+    seen = marked = record = None
+
+    def beat_now():
+        # Replaced whole, so step-stop never reads half a heartbeat.
+        fresh = beat.with_name(beat.name + '.new')
+        fresh.write_text(json.dumps({**record, 'beat': time.monotonic()}))
+        os.replace(fresh, beat)
+
+    if beat:
+        try:
+            beat.parent.mkdir(exist_ok=True)
+            record = {'pid': os.getpid(), 'start': process_start(os.getpid()), 'since': started}
+            beat_now()
+        except (OSError, ValueError, IndexError):
+            beat = None
+    while True:
+        time.sleep(STEP_SAMPLE)
+        now = time.monotonic()
+        counters = step_activity(os.getpid())
+        if counters != seen:
+            seen, last_active = counters, now
+        # A new agent mark counts when it is seen, not by its wall-clock time.
+        try:
+            stamp = mark.stat().st_mtime_ns
+            if stamp != marked:
+                marked, last_active = stamp, now
+        except OSError:
+            pass
+        if step_should_stop(started, last_active, now):
+            print(f'Step stopped: no activity for {(now - last_active) / 60:.0f} minutes, '
+                  f'{(now - started) / 60:.0f} minutes after it started.', file=sys.stderr, flush=True)
+            for pid in step_processes(os.getpid()):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            os._exit(STEP_STOPPED)
+        if beat:
+            try:
+                beat_now()
+            except OSError:
+                pass
+
+
+# Agent marks live beside the kit's state, in the workspace repository's git directory.
+common = subprocess.run(['git', 'rev-parse', '--git-common-dir'], cwd=root, capture_output=True, text=True)
+marks = (root / common.stdout.strip()).resolve() / 'reviewd-steps'
+if phase in ('step-activity', 'step-stop'):
+    if not re.fullmatch(r'[0-9a-f]{32}', str(args.get('operation'))) or common.returncode:
+        raise SystemExit(f'{phase} needs a step operation id and the workspace repository.')
+    if phase == 'step-stop':
+        print(json.dumps(stop_step(marks, args['operation'], time.monotonic())))
+        raise SystemExit(0)
+    marks.mkdir(exist_ok=True)
+    # The watchdog sees a new mark by its change; step-stop reads its monotonic time.
+    (marks / f"{args['operation']}.agents").write_text(json.dumps({'at': time.monotonic()}))
+    print(json.dumps({'marked': args['operation']}))
+    raise SystemExit(0)
+if phase == 'review-repo-head':
+    # The commit the workspace's review repository has checked out: a variant run records its manifest's commit only
+    # when it is this one. Read-only, so it runs in a shadow run's read-only session like every other step. Also the
+    # commit's KnowledgeBase/ tree, which the receipt records so arms judged with different knowledge can be told
+    # apart (null when the commit has none). Replacement refs are ignored, so the tree is the pinned commit's own, and
+    # a read that fails refuses rather than recording no knowledge.
+    head = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=root, capture_output=True, text=True)
+    if head.returncode:
+        raise SystemExit('git rev-parse HEAD failed in the workspace repository: ' + head.stderr.strip())
+    tree = subprocess.run(['git', '--no-replace-objects', 'ls-tree', '-z', head.stdout.strip(), '--', 'KnowledgeBase'],
+                          cwd=root, capture_output=True, text=True)
+    if tree.returncode:
+        raise SystemExit('git ls-tree failed reading KnowledgeBase in the workspace repository: ' + tree.stderr.strip())
+    # '<mode> <type> <object>\t<path>\0' for the one entry, or nothing when the commit has no KnowledgeBase.
+    entry = tree.stdout.split('\0')[0].split('\t')[0].split(' ')
+    knowledge = entry[2] if len(entry) == 3 and entry[1] == 'tree' else None
+    print(json.dumps({'head': head.stdout.strip(), 'knowledgeBaseTree': knowledge}))
+    raise SystemExit(0)
+mark = marks / f"{args.get('stepOperation')}.agents"
+# Only a step the client can name, in the workspace repository, records a heartbeat a later step-stop can find.
+named = re.fullmatch(r'[0-9a-f]{32}', str(args.get('stepOperation'))) and not common.returncode
+beat = marks / f"{args['stepOperation']}.watchdog" if named else None
+atexit.register(lambda: [path.unlink(missing_ok=True) for path in (mark, beat) if path])
+threading.Thread(target=watch_step, args=(mark, beat), daemon=True).start()
+
+scripts = root / '.claude/skills/review-setup/scripts'
+sys.path.insert(0, str(scripts))
+from review_common import ReviewError, ReviewState, SourcePool, repo_slug, safe_path, run_git_read
+from review_pool_admin import select_module_by_name
+
+repo, pr, slot = args['repo'], int(args['pr']), int(args['slot'])
+state = ReviewState(root, read_only=True)
+module = select_module_by_name(root, repo)
+repo = module['path'].split('/')[-1]
+pool = SourcePool(state, module)
+outer = safe_path(root, pool.slot_relative_path(slot))
+source = safe_path(outer, module['path'])
+directory = f'PRs/{repo_slug(repo)}-{pr}'
+github = module['provider'] == 'github'
+if github:
+    import review_github
+    client = review_github.GitHubClient(module['owner'], module['repository'])
+else:
+    import review_ado
+    transport = review_ado.select_transport('https://dev.azure.com/' + args['org'], transport='gateway')
+
+
+def eligibility():
+    # Provider-neutral live state; 'payload' keeps the raw provider response for the phases that need it.
+    if github:
+        payload = review_github.fetch_pr(client, pr)
+        base = (payload.get('base') or {}).get('repo') or {}
+        if (base.get('name', '').casefold() != repo.casefold()
+                or (base.get('owner') or {}).get('login', '').casefold() != args['org'].casefold()):
+            raise ReviewError('PR identity does not match the requested repository.')
+        return {**review_github.live_state(payload), 'payload': payload}
+    number, payload = review_ado.fetch_pr(transport, pr)
+    repository = payload.get('repository') or {}
+    project = repository.get('project') or {}
+    if (number != pr or repository.get('name', '').casefold() != repo.casefold()
+            or project.get('name', '').casefold() != args['project'].casefold()):
+        raise ReviewError('PR identity does not match the requested repository.')
+    return {'prId': str(pr), 'status': payload.get('status'), 'isDraft': payload.get('isDraft'),
+            'createdAt': payload.get('creationDate'),
+            'headSha': (payload.get('lastMergeSourceCommit') or {}).get('commitId'),
+            'mergeSha': (payload.get('lastMergeCommit') or {}).get('commitId'), 'payload': payload}
+
+
+def live_merge(current, args):
+    # The merge this step works on. A finished review (the runner sets reviewFinished once the review turn is over)
+    # stays pinned to the head and merge it reviewed: a target branch that moved, or a new push, does not stop its
+    # confirmation, verify or archive. A closed PR can still receive a conversation summary for that revision.
+    finished = args.get('reviewFinished')
+    open_for_review = current['status'] == 'active' and current['isDraft'] is False
+    closed = current['status'] in ('completed', 'abandoned')
+    closed_after_review = finished and closed
+    if not (open_for_review or closed_after_review):
+        if closed:
+            raise ReviewError('PR_CLOSED: PR is not active in the requested repository.')
+        raise ReviewError('PR is not active/non-draft in the requested repository.')
+    if finished:
+        merge = args.get('merge')
+        if not isinstance(merge, str) or len(merge) != 40:
+            raise ReviewError('A finished review has no prepared merge to stay on.')
+        return merge
+    merge = current['mergeSha']
+    if current['headSha'] != args['head'] or not isinstance(merge, str) or len(merge) != 40:
+        raise ReviewError('PR source changed or merge is unavailable; no submission allowed.')
+    if args.get('merge') and merge != args['merge']:
+        raise ReviewError('Prepared PR merge changed; inspect before continuing.')
+    return merge
+
+
+def live():
+    current = eligibility()
+    return current['payload'], live_merge(current, args)
+
+
+def ado_pr_api(payload):
+    return (quote(payload['repository']['project']['id'], safe='') + '/_apis/git/repositories/'
+            + quote(payload['repository']['id'], safe='') + '/pullRequests/' + str(pr))
+
+
+# GitHub comment types a reviewer may post: the PR-scoped list holding them and the per-item read-back.
+GITHUB_COMMENTS = {'issue_comment': (f'issues/{pr}/comments', 'issues/comments/{}'),
+                   'review': (f'pulls/{pr}/reviews', f'pulls/{pr}/reviews/{{}}'),
+                   'review_comment': (f'pulls/{pr}/comments', 'pulls/comments/{}')}
+
+
+def github_belongs(kind, item):
+    # Comment read-backs are repository-scoped, so tie each one back to this PR.
+    if kind == 'issue_comment':
+        return str(item.get('issue_url', '')).endswith(f'/issues/{pr}')
+    return str(item.get('pull_request_url', '')).endswith(f'/pulls/{pr}')
+
+
+def github_reply_wrapper(comment):
+    # GitHub files each reply to a review thread, and each inline comment posted on its own, under an empty
+    # COMMENTED review. A publisher may list that wrapper too (AgentWorkBench #83 listed it as kind inline), but
+    # it carries no text: the reply or inline comment itself is verified as its review_comment entry. An empty
+    # summary review is still refused, because a summary must carry text.
+    return (comment.get('commentType') == 'review' and comment.get('kind') in ('reply', 'inline')
+            and comment.get('content') == '')
+
+
+def same_text(posted, recorded):
+    return isinstance(posted, str) and posted.replace('\r\n', '\n') == recorded.replace('\r\n', '\n')
+
+
+def summary_head_matches(content, posted_at, closed_at, head):
+    # Provider timestamps decide whether this summary was posted after closure. Equal timestamps can be
+    # ambiguous at second resolution. Earlier summaries still follow the open-PR publication contract.
+    if not isinstance(posted_at, str) or not isinstance(closed_at, str):
+        return True
+    try:
+        # ADO can supply seven fractional digits. Use a width Python 3.10 accepts.
+        def parse(value):
+            iso = re.sub(r'\.(\d+)', lambda match: '.' + match[1][:6].ljust(6, '0'), value)
+            return datetime.datetime.fromisoformat(iso.replace('Z', '+00:00'))
+
+        late = parse(posted_at) > parse(closed_at)
+    except (TypeError, ValueError):
+        return True
+    return not late or re.search(
+        rf'\bReviewed commit\s+`?{re.escape(head)}(?![0-9a-f])', content, re.IGNORECASE) is not None
+
+
+def github_verify(comments, read, baseline, closed_at=None, head=None, merged=False):
+    # A GitHub summary is a top-level PR comment or a review body. Each round posts its own, so there is no
+    # reply-in-thread summary to recognise. Returns the verified entries; raises when any cannot be verified.
+    verified, seen, summarized, wrappers, holders = [], set(), False, [], set()
+    for comment in comments:
+        if github_reply_wrapper(comment):
+            wrappers.append(comment.get('commentId'))
+            continue
+        kind, comment_id, content = comment.get('commentType'), comment.get('commentId'), comment.get('content')
+        if (kind not in GITHUB_COMMENTS or type(comment_id) is not int or comment_id <= 0
+                or (kind, comment_id) in seen or [kind, comment_id] in baseline
+                or not isinstance(content, str) or not content.strip()):
+            raise ReviewError('Publication IDs invalid, duplicated, or already present before this review.')
+        seen.add((kind, comment_id))
+        posted = read(GITHUB_COMMENTS[kind][1].format(comment_id))
+        if (not isinstance(posted, dict) or posted.get('id') != comment_id or not github_belongs(kind, posted)
+                or not same_text(posted.get('body'), content)):
+            raise ReviewError('Publication could not be independently verified.')
+        if kind == 'review_comment':
+            # A top-level inline finding is anchored to its original commit. GitHub can move its
+            # display position as the PR changes. A reply inherits its existing thread's anchor.
+            if merged and not posted.get('in_reply_to_id') and posted.get('original_commit_id') != head:
+                raise ReviewError('An inline finding on a merged PR must be anchored to the reviewed head.')
+            holders.add(posted.get('pull_request_review_id'))
+        if comment.get('kind') == 'summary' and kind in ('issue_comment', 'review'):
+            if closed_at is not None and not summary_head_matches(
+                    content, posted.get('created_at') or posted.get('submitted_at'), closed_at, head):
+                raise ReviewError('A summary posted after PR closure must name the full reviewed head.')
+            summarized = True
+        verified.append({'commentType': kind, 'commentId': comment_id, 'kind': comment.get('kind'),
+                         'contentSha256': hashlib.sha256(content.encode()).hexdigest()})
+    if not summarized:
+        raise ReviewError('Publication receipt must include a posted summary.')
+    # A skipped wrapper stands in for the comment it holds, so that comment must be in the receipt and verified.
+    # GitHub reports the wrapper's id as that comment's pull_request_review_id (seen on #905 replies and the #908
+    # inline comment). Without this a lost inline comment passed verify on its empty wrapper alone (#910).
+    if any(type(wrapper) is not int or wrapper not in holders for wrapper in wrappers):
+        raise ReviewError('An empty review wrapper has no verified review comment of its own in the receipt.')
+    return verified
+
+
+def ado_verify(comments, read_thread, baseline, summary_threads, closed_at, head):
+    verified, seen, summarized = [], set(), False
+    for comment in comments:
+        thread_id, comment_id = comment.get('threadId'), comment.get('commentId')
+        if (type(thread_id) is not int or thread_id <= 0 or type(comment_id) is not int or comment_id <= 0
+                or (thread_id, comment_id) in seen or [thread_id, comment_id] in baseline):
+            raise ReviewError('Publication IDs invalid, duplicated, or already present before this review.')
+        seen.add((thread_id, comment_id))
+        thread = read_thread(thread_id)
+        posted = next((c for c in thread.get('comments', []) if c.get('id') == comment_id), None)
+        if (thread.get('id') != thread_id or thread.get('isDeleted') or posted is None
+                or posted.get('isDeleted') or posted.get('content') != comment.get('content')
+                or not isinstance(comment.get('content'), str) or not comment['content'].strip()):
+            raise ReviewError('Publication could not be independently verified.')
+        kind = comment.get('kind')
+        if kind == 'summary':
+            if not summary_head_matches(posted['content'], posted.get('publishedDate'), closed_at, head):
+                raise ReviewError('A summary posted after PR closure must name the full reviewed head.')
+            summarized = True
+        elif kind == 'reply' and not summarized and summary_reply(thread, posted, summary_threads):
+            # A reply in an earlier summary thread can count as this round's summary. An additional reply
+            # can be a correction, so lacking the full head only disqualifies it as the summary candidate.
+            summarized = summary_head_matches(posted['content'], posted.get('publishedDate'), closed_at, head)
+        verified.append({'threadId': thread_id, 'commentId': comment_id, 'kind': kind,
+                         'contentSha256': hashlib.sha256(posted['content'].encode()).hexdigest()})
+    if not summarized:
+        raise ReviewError('Publication receipt must include a posted summary.')
+    return verified
+
+
+def verify_would_post(text, pr_id, head, merge):
+    # A shadow review's record of what it would have posted. Nothing is on the PR to read back, so this checks only
+    # that the record names the prepared revision and that each comment is well formed, with exactly one summary.
+    # A record over ARCHIVE_FILE_LIMIT would pass here and then be set aside by commit, so it is refused here.
+    if len(text.encode()) > ARCHIVE_FILE_LIMIT:
+        raise ReviewError('would_post.json is over 1 MiB, so the review archive would not keep it.')
+    record = json.loads(text)
+    if (not isinstance(record, dict) or str(record.get('prId')) != str(pr_id) or record.get('headSha') != head
+            or record.get('mergeSha') != merge):
+        raise ReviewError('would_post.json does not identify the prepared PR revision.')
+    comments = record.get('comments')
+    if not isinstance(comments, list) or not comments:
+        raise ReviewError('would_post.json must list the comments the review would post.')
+
+    def optional_id(value):
+        return value is None or (type(value) is int and value > 0)
+
+    checked = []
+    for comment in comments:
+        if (not isinstance(comment, dict) or comment.get('kind') not in ('summary', 'inline', 'reply')
+                or not isinstance(comment.get('content'), str) or not comment['content'].strip()):
+            raise ReviewError('would_post.json has a comment without a known kind or text.')
+        kind, file_path = comment['kind'], comment.get('filePath')
+        if kind == 'inline' and (not isinstance(file_path, str) or not file_path.strip()
+                                 or not optional_id(comment.get('line'))):
+            raise ReviewError('would_post.json has an inline comment without a file or a valid line.')
+        if kind == 'reply' and not optional_id(comment.get('threadId')):
+            raise ReviewError('would_post.json has a reply with an invalid thread id.')
+        checked.append({'kind': kind, 'filePath': file_path if kind == 'inline' else None,
+                        'line': comment.get('line') if kind == 'inline' else None,
+                        'threadId': comment.get('threadId') if kind == 'reply' else None,
+                        'contentSha256': hashlib.sha256(comment['content'].encode()).hexdigest()})
+    if sum(comment['kind'] == 'summary' for comment in checked) != 1:
+        raise ReviewError('would_post.json must hold exactly one summary.')
+    return {'file': 'would_post.json', 'comments': checked}
+
+
+def summary_reply(thread, posted, summary_threads):
+    # A re-review of an already-summarized PR posts its summary as a reply in the earlier summary thread. Only
+    # a thread an earlier verified round of this PR recorded as its summary counts, so a reply in any other
+    # general thread the reviewer opened (a PR-level finding, say) is not taken for a summary. It must still be
+    # a general (not inline) thread opened by the same author.
+    opener = min(thread.get('comments', []), key=lambda c: c.get('id', 0), default={})
+    author = (opener.get('author') or {}).get('id')
+    return (thread.get('id') in summary_threads and not thread.get('threadContext')
+            and opener.get('id') != posted.get('id')
+            and author is not None and author == (posted.get('author') or {}).get('id'))
+
+
+def slot_not_idle(reason):
+    # Admission was refused before anything native was written, so the caller may release its own
+    # claim and try another slot. Exit 3 plus this status line is the contract the runner checks.
+    print(json.dumps({'status': 'slot-not-idle', 'reason': reason}))
+    sys.exit(3)
+
+
+def admit_baseline(verify):
+    # An idle slot off the idle baseline (a commit to the store's main strands every idle slot behind it) is not
+    # usable as is, and admission never repairs it. It is refused like a held slot, so an automatic run releases
+    # its claim and tries the next slot instead of failing with the claim held until its lease lapses.
+    try:
+        verify()
+    except ReviewError as failure:
+        slot_not_idle(f'Native slot is not at the idle baseline: {failure}')
+
+
+def adoptable(previous, args):
+    # An interrupted preparation can leave an orphaned 'owned' marker whose claimToken belongs to a dead attempt
+    # (e.g. the batch process was killed between claiming the slot and finishing the fetch). prepare then refuses
+    # the slot ('unreleased reviewd owner') and cleanup refused it too ('Native claim changed'), so the slot stayed
+    # blocked forever -- violating the slot-never-blocks invariant. A failed-attempt reset may reclaim it.
+    orphan_owned = (previous is not None and previous.get('state') == 'owned'
+                    and previous.get('claimToken') != args['claimToken'])
+    # A 'released' marker means the slot is natively free already, so only the SQLite owner is stale: a preparation
+    # failed before claiming (an older claim), or a cleanup released the marker and then died before releasing the
+    # SQLite owner (this very claim; seen live after a batch restart, and every later reap refused it). A
+    # failed-attempt reset or a reaper discard may adopt it.
+    released = previous is not None and previous.get('state') == 'released'
+    return bool((args.get('failedPreparation') and (previous is None or orphan_owned))
+                or ((args.get('failedPreparation') or args.get('discard')) and released))
+
+
+# How many earlier claims a slot's marker remembers. A cleanup is never delayed past this many admissions of one slot.
+EARLIER_CLAIMS_KEPT = 64
+
+
+def owned_marker(previous, claim, pr):
+    # Every new owner's marker lists the slot's earlier claims, so a cleanup that read its claim before a reset and a
+    # new admission can tell that claim is gone (see superseded).
+    earlier = list((previous or {}).get('earlierClaims') or [])
+    if previous and previous.get('claimToken') and previous.get('claimToken') != claim:
+        earlier.append(previous['claimToken'])
+    return {'claimToken': claim, 'pr': pr, 'state': 'owned', 'earlierClaims': earlier[-EARLIER_CLAIMS_KEPT:]}
+
+
+def superseded(previous, args):
+    # Two reapers can both read one lapsed claim. Once one resets the slot and a lane admits the next owner, the other's
+    # forced cleanup would overwrite that owner's marker and discard its prepared slot; SQLite rejects the stale claim
+    # only after that. Admission writes the marker under the slot lock this check runs under, so the check is exact.
+    return (previous is not None and previous.get('claimToken') != args['claimToken']
+            and args['claimToken'] in (previous.get('earlierClaims') or []))
+
+
+def forced_overrides(previous, args, pr, prepared_pr):
+    # A forced discard (the reaper, once a lease has been lapsed 30 minutes and no host agent is active) resets the
+    # slot whatever the native records say: they disagree with ours only through bookkeeping bugs, and Kay9 wants
+    # the slot back rather than a jam. Names each disagreement it overrides, for the batch log.
+    found = []
+    if previous is None:
+        found.append('owner marker missing')
+    elif previous.get('claimToken') != args['claimToken'] or previous.get('pr') != pr:
+        found.append(f"owner marker held by claim {previous.get('claimToken')} for PR {previous.get('pr')}")
+    elif previous.get('state') != 'owned':
+        found.append(f"owner marker already {previous.get('state')}")
+    if prepared_pr is not None and prepared_pr != pr:
+        found.append(f'slot prepared for PR {prepared_pr}')
+    return found
+
+
+def inspect_prepared():
+    manifest = json.loads(state.prepared_slot_path(pool.repo_key, slot).read_text())
+    _, merge = live()
+    if (manifest.get('schema') != 1 or manifest.get('repo') != repo
+            or manifest.get('slot') != slot or manifest.get('pr') != pr
+            or manifest.get('merge_sha') != merge):
+        raise ReviewError('Prepared manifest does not match this PR/slot/revision.')
+    head = run_git_read(source, ['rev-parse', 'HEAD']).stdout.strip()
+    if head != merge:
+        raise ReviewError('Source checkout moved from prepared merge.')
+    return merge
+
+
+def clear_stale_index_locks():
+    # A canceled agent command can kill Git mid-refresh (a `git status` did) and leave index.lock behind. Git then
+    # refuses every later commit or reset in this slot, so the slot never frees. Call only while this attempt owns
+    # the slot. Remove only the slot's own per-worktree locks, and only while no process works inside the slot.
+    import time
+    inside = os.path.realpath(outer) + os.sep
+    for entry in Path('/proc').iterdir():
+        try:
+            if entry.name.isdigit() and (os.readlink(entry / 'cwd') + os.sep).startswith(inside):
+                return
+        except OSError:
+            continue
+    for checkout in (outer, source):
+        if not (checkout / '.git').exists():
+            continue
+        lock = Path(run_git_read(checkout, ['rev-parse', '--path-format=absolute', '--git-path', 'index.lock']).stdout.strip())
+        try:
+            age = time.time() - lock.stat().st_mtime
+        except FileNotFoundError:
+            continue
+        if age >= 60:
+            lock.unlink()
+            print(f'Removed stale {lock} ({int(age)}s old; no process in the slot).', file=sys.stderr)
+
+
+def expected_review_branch():
+    # The branch that retains this head's review. None means the usual review/<repo>-<pr>, or the branch the slot
+    # is already on. Use review/<repo>-<pr>-<head8> instead when review/<repo>-<pr> is taken:
+    # - an earlier review of this PR, in any slot, left it in the shared review repository. A detached slot refuses
+    #   to switch to or overwrite it.
+    # - the store remote has it on history this slot does not share, so the push would be refused. The retired
+    #   CodeReviewDaemon left these on older store history (MCQdbDEV #11267).
+    # The earlier record is left as it is: nothing is merged into it or force-pushed over it.
+    from review_common import read_parent_remote_ref
+    branch = f'review/{repo_slug(repo)}-{pr}'
+    if not run_git_read(outer, ['symbolic-ref', '-q', 'HEAD'], check=False).returncode:
+        return None
+    if run_git_read(outer, ['rev-parse', '-q', '--verify', 'refs/heads/' + branch], check=False).returncode:
+        tip = read_parent_remote_ref(outer, 'refs/heads/' + branch)
+        if tip is None or not run_git_read(outer, ['merge-base', '--is-ancestor', tip, 'HEAD'], check=False).returncode:
+            return None
+    return f"{branch}-{args['head'][:8]}"
+
+
+# The archive records what the review did and found, which the reviewer writes as text (Kay9). A binary file, or a
+# text file over ARCHIVE_FILE_LIMIT, is data it pulled in: GitHub refuses any file over 100 MB, so one 174 MB dump
+# failed the push and parked the whole archive (Polymer #5807049). A link or special file fails review_commit outright
+# (ideas-exp #5804611). No file is kept over the limit: the prepared context is written in small pieces
+# (context_files), and a receipt over it is kept as several receipts (receipt_files; the largest seen is 74 KB).
+ARCHIVE_FILE_LIMIT = 1024 * 1024
+# Each prepared-context file stays small enough for a model to read whole. One context of 347 MB (viva-skills
+# #5797647) was kept as a single file and blocked its archive push.
+CONTEXT_PIECE_LIMIT = 64 * 1024
+# A text too big for one piece is cut into parts this long. Escaped as JSON a character takes at most 12 bytes, so a
+# part always fits a piece.
+CONTEXT_TEXT_PART = 4000
+
+
+def render_json(value, indent=''):
+    # Pretty JSON that keeps short lists and objects on one line: easy to read, and no line per number.
+    flat = json.dumps(value, sort_keys=True)
+    if len(flat) <= 120 or not isinstance(value, (dict, list)) or not value:
+        return flat
+    inner = indent + ' '
+    rows = ([f'{inner}{json.dumps(key)}: {render_json(item, inner)}' for key, item in sorted(value.items())]
+            if isinstance(value, dict) else [inner + render_json(item, inner) for item in value])
+    opening, closing = ('{', '}') if isinstance(value, dict) else ('[', ']')
+    return opening + '\n' + ',\n'.join(rows) + '\n' + indent + closing
+
+
+def split_part(stem, name, value, files):
+    # Moves a list, object or text into <stem>.<name>-<n>.json pieces within CONTEXT_PIECE_LIMIT and returns what
+    # stays in its place. An item too big for one piece is split the same way, so nothing is left out.
+    text = isinstance(value, str)
+    if text:
+        value = [value[start:start + CONTEXT_TEXT_PART] for start in range(0, len(value), CONTEXT_TEXT_PART)]
+    items = list(value.items()) if isinstance(value, dict) else list(enumerate(value))
+    chunks, current, used = [], [], 0
+    for key, item in items:
+        row = (f'  {json.dumps(key)}: ' if isinstance(value, dict) else '  ') + render_json(item, '  ')
+        if len(row) > CONTEXT_PIECE_LIMIT - 1024:
+            item = split_part(stem, f'{name}.{key}', item, files)
+            row = (f'  {json.dumps(key)}: ' if isinstance(value, dict) else '  ') + render_json(item, '  ')
+        if current and used + len(row) + 2 > CONTEXT_PIECE_LIMIT - 1024:
+            chunks.append(current)
+            current, used = [], 0
+        current.append((key, item))
+        used += len(row) + 2
+    chunks.append(current)
+    # Two keys can read the same once made safe for a file name; the later one takes a suffix.
+    label = re.sub(r'[^A-Za-z0-9_.]', '_', name)[:80]
+    while f'{stem}.{label}-1.json' in files:
+        label += '_'
+    names = [f'{stem}.{label}-{number}.json' for number in range(1, len(chunks) + 1)]
+    for number, (piece, chunk) in enumerate(zip(names, chunks), 1):
+        body = dict(chunk) if isinstance(value, dict) else [item for _, item in chunk]
+        header = {'part_of': f'{stem}.json', 'piece': f'{number} of {len(chunks)}'}
+        files[piece] = render_json({**header, name: body}) + '\n'
+    if text:
+        return {'split_into': names, 'count': len(items),
+                'note': "Text too large for one file; join the pieces' parts in order."}
+    return {'split_into': names, 'count': len(items), 'note': 'Too large for one file; read the pieces.'}
+
+
+def context_files(report, stem):
+    # The prepared report as <stem>.json, with its largest parts moved into pieces until every file is within
+    # CONTEXT_PIECE_LIMIT. Returns {file name: text}.
+    report, files = dict(report), {}
+    # + 1: the file ends with a newline.
+    while len(render_json(report)) + 1 > CONTEXT_PIECE_LIMIT:
+        parts = [key for key, value in report.items()
+                 if (isinstance(value, (dict, list)) and value
+                     or isinstance(value, str) and len(value) > CONTEXT_TEXT_PART)
+                 and not (isinstance(value, dict) and 'split_into' in value)]
+        if not parts:
+            break
+        largest = max(parts, key=lambda key: len(render_json(report[key])))
+        report[largest] = split_part(stem, largest, report[largest], files)
+    files[f'{stem}.json'] = render_json(report) + '\n'
+    if any(len(text.encode()) > ARCHIVE_FILE_LIMIT for text in files.values()):
+        raise ReviewError('Prepared context could not be written in files under 1 MiB.')
+    return files
+
+
+def write_prepared_context(folder, report):
+    # Line history and earlier PRs go apart, for the review's history specialist only; the commit leaves them out.
+    report = dict(report)
+    if 'history' not in report:
+        # An older kit keeps line history inline, and the archive would keep it with the context.
+        raise ReviewError('The review-setup kit is older than this runner: its report has no history part. '
+                          'Install the kit that ships with this runner.')
+    pieces = context_files(report.pop('history'), 'setup-history')
+    report['history'] = {'file': 'setup-history.json',
+                         'note': 'Who last changed the lines this PR changes, and in which earlier PRs. '
+                                 'For the history specialist only; not archived.'}
+    pieces.update(context_files(report, 'setup-context'))
+    # setup-context.json goes last: inspect-prepared finds it only once every file it names is written. Plain \n line
+    # ends keep each file the size it was measured at.
+    for name in sorted(pieces, key=lambda name: name == 'setup-context.json'):
+        with (folder / name).open('x', encoding='utf-8', newline='\n') as stream:
+            stream.write(pieces[name])
+    return folder / 'setup-context.json'
+
+
+def receipt_files(receipt, stem='publication_receipts', linked=True):
+    # A receipt over ARCHIVE_FILE_LIMIT as receipts within CONTEXT_PIECE_LIMIT, each naming the PR revision and
+    # holding some of the comments. Returns {file name: text}. The judge reads every publication_receipts*.json on
+    # its own; verify reads publication_receipts.json back (read_receipt), which needs the others listed under
+    # continued_in (linked). An earlier round's recovered receipt is never verified, so its pieces stand alone and a
+    # long list of long names cannot push the first one over the limit.
+    head = {key: value for key, value in receipt.items() if key != 'comments'}
+    budget = CONTEXT_PIECE_LIMIT - 1024 - len(render_json(head))
+    chunks, used = [[]], 0
+    for comment in receipt['comments']:
+        # Each comment is a row of the comments list: two spaces of indent before it and a comma and newline after.
+        size = len(render_json(comment, '  ')) + 4
+        if chunks[-1] and used + size > budget:
+            chunks.append([])
+            used = 0
+        chunks[-1].append(comment)
+        used += size
+    names = [f'{stem}.json'] + [f'{stem}-{n}.json' for n in range(2, len(chunks) + 1)]
+    files = {name: {**head, 'comments': chunk} for name, chunk in zip(names, chunks)}
+    if linked:
+        files[names[0]]['continued_in'] = names[1:]
+    return {name: render_json(value) + '\n' for name, value in files.items()}
+
+
+def read_receipt(read):
+    # The receipt that read(name) returns the text of, with the comments of any receipts it continues in after its own.
+    receipt = json.loads(read('publication_receipts.json'))
+    for name in receipt.pop('continued_in', None) or []:
+        if not re.fullmatch(r'publication_receipts-\d+\.json', str(name)):
+            raise ReviewError('Publication receipt continues in an unexpected file.')
+        more = json.loads(read(name))
+        if ({key: value for key, value in more.items() if key != 'comments'}
+                != {key: value for key, value in receipt.items() if key != 'comments'}):
+            raise ReviewError('Publication receipt continues in a receipt for another revision.')
+        receipt['comments'] = receipt['comments'] + more['comments']
+    return receipt
+
+
+def stamp_receipt(read, pr_id, head, merge):
+    # The receipt read_receipt(read) returns, with this run's prepared revision in place of the one the review copied
+    # into each file. The review writes the receipt but the runner owns its revision: a long-lived conversation copied
+    # an earlier round's mergeSha into it (AWB#188, #1006), and verify refused the posted review on every retry. Nothing
+    # is written, so the archive keeps the review's text. The comments are what tie a receipt to this round: verify
+    # reads each back from the PR and refuses one in this round's baseline, so an earlier round's receipt still fails.
+    revision = {'prId': str(pr_id), 'headSha': head, 'mergeSha': merge}
+    return read_receipt(lambda name: json.dumps({**json.loads(read(name)), **revision}))
+
+
+def recorded_summary_correction(comments, path, head):
+    # The publisher saves the intended edit before PATCH. Readback decides whether it landed even if
+    # the original receipt was never updated. A rejected edit cannot verify as the previous approval.
+    if not path.exists():
+        return None
+    change = json.loads(path.read_text())
+    if not isinstance(change, dict) or str(change.get('prId')) != str(pr) or change.get('headSha') != head:
+        raise ReviewError('Publication summary correction does not identify the prepared PR revision.')
+    old, intended = change.get('oldContent'), change.get('content')
+    if (not isinstance(old, str) or not isinstance(intended, str)
+            or not intended.strip() or same_text(old, intended)):
+        raise ReviewError('Publication summary correction must record its old and intended content.')
+    keys = ('commentType', 'commentId') if github else ('threadId', 'commentId')
+    matches = [c for c in comments if c.get('kind') == 'summary'
+               and all(key in change and c.get(key) == change[key] for key in keys)]
+    if len(matches) != 1 or not any(same_text(matches[0].get('content'), body) for body in (old, intended)):
+        raise ReviewError('Publication summary correction does not match this review summary.')
+    return matches[0], {**matches[0], 'content': intended}
+
+
+def publication_comments(folder, head, merge, *, materialize=False):
+    parts = {}
+
+    def read(name):
+        text = safe_path(folder, name).read_text()
+        if materialize:
+            parts[name] = json.loads(text)
+        return text
+
+    comments = stamp_receipt(read, pr, head, merge).get('comments')
+    if not isinstance(comments, list) or not comments:
+        raise ReviewError('Publication receipt must include a posted summary.')
+    correction = recorded_summary_correction(comments, safe_path(folder, 'publication-summary-correction.json'), head)
+    if correction is None:
+        return comments
+    old, intended = correction
+    if materialize and old != intended:
+        # The runner verified the intended edit before committing. Preserve it in the canonical
+        # receipt even if the publisher was interrupted. Leave every other receipt field intact.
+        for name, part in parts.items():
+            if old in part['comments']:
+                part['comments'][part['comments'].index(old)] = intended
+                replace_file(folder, name, json.dumps(part) + '\n')
+                break
+    return [intended if comment is old else comment for comment in comments]
+
+
+def merged_follow_up(folder, head):
+    # Do not let missing or malformed model-written evidence prevent the verified review from releasing.
+    try:
+        with safe_path(folder, 'merged-follow-up.json').open() as stream:
+            result = json.loads(stream.read(4096))
+    except FileNotFoundError:
+        return {'status': 'unrecorded'}
+    except (OSError, ValueError, ReviewError):
+        return {'status': 'invalid'}
+    if not isinstance(result, dict) or result.get('marker') != f'Reviewd source: PR #{pr}, reviewed head {head}':
+        return {'status': 'invalid'}
+    status = result.get('status')
+    if status in ('not-needed', 'pending', 'denied', 'deferred', 'failed'):
+        return {'status': status}
+    identifier = result.get('issueId')
+    if status in ('created', 'reused') and type(identifier) is int and identifier > 0:
+        return {'status': status, 'issueId': identifier}
+    return {'status': 'invalid'}
+
+
+def replace_file(folder, name, text):
+    # Replaces folder/name whole with text. The staging file is created new in the folder, never opened by a name that
+    # may already hold a file or a link, so nothing outside the folder is written through. Its short fixed prefix fits
+    # beside any name that fits (a recovered receipt's can be 245 bytes); keep_receipts_under_limit sweeps it up.
+    handle, staging = tempfile.mkstemp(dir=folder, prefix=STAGING_PREFIX, suffix='.part')
+    try:
+        with os.fdopen(handle, 'w', encoding='utf-8', newline='\n') as stream:
+            stream.write(text)
+        os.replace(staging, Path(folder) / name)
+    finally:
+        Path(staging).unlink(missing_ok=True)
+
+
+STAGING_PREFIX = '.rcpt-'
+
+
+def keep_receipts_under_limit(folder):
+    # A receipt over the limit is kept as several, before set_aside_unarchivable would move it out: when the push
+    # fails, the attempt resumes by verifying it again. Each file is replaced whole, the first one last. An earlier
+    # round's receipts the review recovered (publication_receipts-<head>-recovered.json) are split the same way, so
+    # the judge still counts those comments as ours; one that is not a receipt is left to be set aside. A commit
+    # stopped hard can leave a staging file, which is no part of the review, so it goes first. Returns
+    # [(receipt name, files kept as)].
+    for leftover in folder.glob(f'{STAGING_PREFIX}*.part'):
+        # CPython mkstemp adds eight lowercase letters, digits or underscores to the prefix.
+        if not re.fullmatch(rf'{re.escape(STAGING_PREFIX)}[a-z0-9_]{{8}}[.]part', leftover.name):
+            continue
+        if not leftover.is_dir() or leftover.is_symlink():
+            leftover.unlink()
+    kept = []
+    for receipt in [folder / 'publication_receipts.json'] + sorted(folder.glob('publication_receipts-*-recovered.json')):
+        if not receipt.is_file() or receipt.is_symlink() or receipt.stat().st_size <= ARCHIVE_FILE_LIMIT:
+            continue
+        try:
+            parts = receipt_files(json.loads(receipt.read_text()), receipt.stem,
+                                  linked=receipt.name == 'publication_receipts.json')
+        except (ValueError, TypeError, KeyError, AttributeError):
+            if receipt.name == 'publication_receipts.json':
+                raise
+            continue
+        for name in sorted(parts, key=lambda name: name == receipt.name):
+            replace_file(folder, name, parts[name])
+        kept.append((receipt.name, len(parts)))
+    return kept
+
+
+def fitting_name(name, ending, key):
+    # One file name holds at most 255 bytes, and a deep path flattened into one, or a long name with an ending added,
+    # can need more: the move or the note then failed every commit. Keeps name + ending while it leaves room for a
+    # collision suffix; otherwise a short hash of key (the relative path), the end of name, and ending.
+    if len(os.fsencode(name + ending)) <= 240:
+        return name + ending
+    return f'{hashlib.sha256(os.fsencode(key)).hexdigest()[:16]}-{name[-50:]}{ending}'
+
+
+def set_aside(path, folder, quarantine):
+    # Moves one path out of the review folder, never over an earlier one, and returns where it went.
+    relative = path.relative_to(folder).as_posix()
+    flat, suffix = fitting_name(relative.replace('/', '__'), '', relative), 0
+    target = quarantine / flat
+    while target.exists() or target.is_symlink():
+        suffix += 1
+        target = quarantine / f'{flat}.{suffix}'
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(path), str(target))
+    return target
+
+
+def set_aside_unarchivable(folder, quarantine):
+    # Moves each file the archive does not keep out of the folder, and leaves <name>.omitted.json naming what it was
+    # (see fitting_name for a name too long to take that ending).
+    notes = []
+    for current, dirs, files in os.walk(folder):
+        for name in [d for d in dirs if (Path(current) / d).is_symlink()] + files:
+            path = Path(current) / name
+            if path.is_symlink():
+                note = {'kind': 'symlink', 'target': os.readlink(path)}
+            elif not path.is_file():
+                note = {'kind': 'special'}
+            else:
+                with path.open('rb') as stream:
+                    binary = b'\0' in stream.read(8000)
+                size = path.stat().st_size
+                if not binary and size <= ARCHIVE_FILE_LIMIT:
+                    continue
+                digest = hashlib.sha256()
+                with path.open('rb') as stream:
+                    for block in iter(lambda: stream.read(1 << 20), b''):
+                        digest.update(block)
+                note = {'kind': 'binary' if binary else 'large', 'bytes': size, 'sha256': digest.hexdigest()}
+            relative = path.relative_to(folder).as_posix()
+            note = {'omitted': relative, **note,
+                    'reason': 'The review archive keeps what the review wrote; not binary, over 1 MiB, or links.'}
+            # The note goes first, so a commit stopped between the two steps never drops a file without a note.
+            (path.parent / fitting_name(name, '.omitted.json', relative)).write_text(json.dumps(note, indent=2) + '\n')
+            set_aside(path, folder, quarantine)
+            notes.append(note)
+        dirs[:] = [d for d in dirs if (Path(current) / d).is_dir() and not (Path(current) / d).is_symlink()]
+    return notes
+
+
+if phase == 'eligibility':
+    current = eligibility()
+    print(json.dumps({key: current[key] for key in ('prId', 'status', 'isDraft', 'createdAt', 'headSha', 'mergeSha')}))
+elif phase == 'inspect':
+    _, merge = live()
+    print(json.dumps({'headSha': args['head'], 'mergeSha': merge}))
+elif phase == 'inspect-prepared':
+    merge = inspect_prepared()
+    # A context prepared before it was written in pieces may have been set aside by an earlier commit try; its note
+    # shows it was there.
+    if not any(safe_path(outer, f'{directory}/{name}').is_file()
+               for name in ('setup-context.json', 'setup-context.json.omitted.json')):
+        raise ReviewError('Retained prepared context is unavailable.')
+    print(json.dumps({'headSha': args['head'], 'mergeSha': merge}))
+elif phase == 'prepare':
+    live()
+    from review_common import atomic_json, lock_session
+    from review_git_prepare import _verify_postconditions
+    writable = ReviewState(root)
+    pool = SourcePool(writable, module)
+    marker = writable.directory / 'reviewd-owners' / f'{pool.repo_key}-{slot}.json'
+    # Native prepare can clean destructively. Admit only an already idle slot; never repair a predecessor.
+    with lock_session(120), writable.lock(shared=True, phase='reviewd-admit'), writable.slot_lock(pool.repo_key, slot, phase='reviewd-admit'):
+        previous = json.loads(marker.read_text()) if marker.exists() else None
+        if previous and previous.get('state') != 'released':
+            slot_not_idle('Native slot has an unreleased reviewd owner.')
+        if state.prepared_slot_path(pool.repo_key, slot).exists() or writable.load_pool_run(pool.repo_key, slot, dry_run=True) is not None:
+            slot_not_idle('Native slot retains an owner; explicit owner cleanup is required.')
+        if outer.exists():
+            admit_baseline(lambda: _verify_postconditions(writable, pool, outer, source,
+                                                          run_git_read(root, ['rev-parse', 'HEAD']).stdout.strip(),
+                                                          pool._verified_baseline()))
+        atomic_json(marker, owned_marker(previous, args['claimToken'], pr))
+        clear_stale_index_locks()
+    # The CLI does not expose prepare's lock_timeout. Use its existing route with a bounded
+    # native-lock wait so overlapping source fetches contend locally, not at a batch gate.
+    driver = """import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import review_setup
+from review_git_prepare import prepare
+from review_github import select_provider
+review_setup.prepare = lambda **kwargs: prepare(**kwargs, lock_timeout=120)
+provider = select_provider(Path.cwd(), sys.argv[4], org=sys.argv[2] or None, transport='gateway')
+raise SystemExit(review_setup.route(provider=provider, pr=int(sys.argv[3]), repo=sys.argv[4], slot=int(sys.argv[5]), root=Path.cwd()))
+"""
+    setup = subprocess.run([sys.executable, '-c', driver, str(scripts),
+                            '' if github else 'https://dev.azure.com/' + args['org'], str(pr), repo, str(slot)],
+                           capture_output=True, text=True)
+    if setup.returncode != 0:
+        # Setup's stderr names the failed step and its report names any context warnings; keep both.
+        try:
+            warnings = json.loads(setup.stdout).get('warnings') or []
+        except (ValueError, AttributeError):
+            warnings = []
+        raise ReviewError(f'Setup stopped with exit {setup.returncode}; preserve the slot and inspect it.\n'
+                          + setup.stderr[-4000:] + ''.join(f'\nWarning: {w}' for w in warnings[:20]))
+    report = json.loads(setup.stdout)
+    snapshot = report.get('snapshot') or {}
+    if report.get('complete') is not True or snapshot.get('head_sha') != args['head']:
+        raise ReviewError('Prepared context is incomplete or belongs to a different revision.')
+    merge = inspect_prepared()
+    folder = safe_path(outer, directory)
+    folder.mkdir(parents=True, exist_ok=True)
+    context = write_prepared_context(folder, report)
+    payload, _ = live()
+    if github:
+        baseline = [[kind, item['id']] for kind, (listing, _) in GITHUB_COMMENTS.items()
+                    for item in client.get_pages(listing)]
+    else:
+        threads = transport.request('GET', ado_pr_api(payload) + '/threads?api-version=7.1')
+        values = threads.get('value') if isinstance(threads, dict) else None
+        if not isinstance(values, list) or threads.get('count') != len(values):
+            raise ReviewError('Incomplete baseline discussions.')
+        baseline = [[thread['id'], comment['id']] for thread in values for comment in thread.get('comments', [])]
+    print(json.dumps({'mergeSha': merge, 'contextPath': str(context.relative_to(root)),
+                      'reviewDirectory': str(folder.relative_to(root)), 'baselineComments': baseline}))
+elif phase == 'cleanup':
+    from review_common import (atomic_json, lock_session, inspect_checkout_preservation,
+                               preserve_checkout_generation, verify_preservation_archive,
+                               preservation_generation, file_hash)
+    from review_git_prepare import _verify_postconditions
+    from review_reset import _discard_prepared_slot, reset_pool_run_locked
+    from review_common import slot_writer_scope, git_status, git_ignored_paths
+    writable = ReviewState(root)
+    pool = SourcePool(writable, module)
+    marker = writable.directory / 'reviewd-owners' / f'{pool.repo_key}-{slot}.json'
+    with lock_session(120), writable.lock(shared=True, phase='reviewd-cleanup'), writable.slot_lock(pool.repo_key, slot, phase='reviewd-cleanup'):
+        previous = json.loads(marker.read_text()) if marker.exists() else None
+        if superseded(previous, args):
+            raise ReviewError('Native slot was reset and admitted again since this claim; no cleanup allowed.')
+        if previous is None and args.get('adopt'):
+            prepared_path = state.prepared_slot_path(pool.repo_key, slot)
+            if prepared_path.exists():
+                prepared = json.loads(prepared_path.read_text())
+                if prepared.get('pr') != pr:
+                    raise ReviewError('Legacy native owner does not match the explicit adoption.')
+            else:
+                _verify_postconditions(writable, pool, outer, source,
+                                       run_git_read(root, ['rev-parse', 'HEAD']).stdout.strip(), pool._verified_baseline())
+            previous = {'claimToken': args['claimToken'], 'pr': pr, 'state': 'owned'}
+            atomic_json(marker, previous)
+        # Under slot_lock (serialised against any live prepare), a marker with no prepared slot and no pool
+        # run is a provable orphan. The prepared_slot/pool_run guard below still refuses to steal a genuinely
+        # prepared predecessor, and lock serialisation guarantees we never race a live in-progress prepare.
+        force = bool(args.get('force') and args.get('discard'))
+        overrides = []
+        if force:
+            forced_path = state.prepared_slot_path(pool.repo_key, slot)
+            prepared_pr = json.loads(forced_path.read_text()).get('pr') if forced_path.exists() else None
+            overrides = forced_overrides(previous, args, pr, prepared_pr)
+            previous = owned_marker(previous, args['claimToken'], pr)
+            atomic_json(marker, previous)
+        elif adoptable(previous, args):
+            if state.prepared_slot_path(pool.repo_key, slot).exists() or writable.load_pool_run(pool.repo_key, slot, dry_run=True) is not None:
+                raise ReviewError('Unclaimed native predecessor remains; no failed-attempt reset allowed.')
+            # A discard resets the slot to baseline below, so only a non-discarding adoption must
+            # already be clean.
+            if not args.get('discard'):
+                _verify_postconditions(writable, pool, outer, source,
+                                       run_git_read(root, ['rev-parse', 'HEAD']).stdout.strip(), pool._verified_baseline())
+            previous = owned_marker(previous, args['claimToken'], pr)
+            atomic_json(marker, previous)
+        if not previous or previous.get('claimToken') != args['claimToken'] or previous.get('pr') != pr or previous.get('state') != 'owned':
+            raise ReviewError('Native claim changed; no cleanup allowed.')
+        clear_stale_index_locks()
+        prepared_path = state.prepared_slot_path(pool.repo_key, slot)
+        if not force and prepared_path.exists() and json.loads(prepared_path.read_text()).get('pr') != pr:
+            raise ReviewError('Native prepared owner changed; no reset allowed.')
+        discard = bool(args.get('discard'))
+        if not discard and (git_status(source, read_only=True) or git_ignored_paths(source, read_only=True)):
+            raise ReviewError('Source checkout has local data; no automatic destructive cleanup allowed.')
+        # Preserve all outside-source attempt artifacts with native hash/fsync verification before reset.
+        # A discard reset (a dead conversation its owner has frozen, being thrown away to reclaim the slot)
+        # keeps nothing: skip preservation and the clean-source guard, exactly like the post-checkout reset.
+        preserved = None
+        if not discard:
+            inspection = inspect_checkout_preservation(outer, protected=source)
+            preserved = preserve_checkout_generation(writable, inspection,
+                                                    operation_id='reviewd-' + args['claimToken'], repository=outer)
+            binding = {'schema_version': 1, 'workspace_identity': writable.identity, 'outer': inspection}
+            verify_preservation_archive(Path(preserved['path']), expected_manifest_sha256=preserved['manifest_sha256'],
+                                        expected_generation=preservation_generation(binding), expected_binding=binding)
+        # A discard runs only once the owning conversation is frozen and quiet, so it reaps a slot-writer journal the
+        # kit classes as stale: unreadable, or never launched or from another PID namespace and over 30 minutes old
+        # (a killed cleanup). A writer still alive in this namespace always blocks.
+        if discard:
+            from review_common import _slot_writer_assert_quiescent
+            reaped = _slot_writer_assert_quiescent(writable, pool.repo_key, slot, reap_stale=True, dry_run=True)
+            if reaped:
+                overrides.append(f'slot-writer journal ({reaped})')
+        # Invoke native already-locked entry points; the exact token fence stays held through reset.
+        with slot_writer_scope(writable, pool.repo_key, slot, phase='pooled-reset', reap_stale=discard):
+            legacy = writable.load_pool_run(pool.repo_key, slot, dry_run=True)
+            if legacy is not None and legacy.get('pr') != pr and legacy.get('pr_number') != pr:
+                if not force:
+                    raise ReviewError('Legacy native owner differs; no automatic reset allowed.')
+                overrides.append(f"legacy pool run for PR {legacy.get('pr') or legacy.get('pr_number')}")
+            if prepared_path.exists():
+                result = _discard_prepared_slot(writable, pool, slot, confirm='YES')
+            elif legacy is not None:
+                result = reset_pool_run_locked(writable, repo, slot, mode='discard', confirm='YES', run_maintenance=False)
+            elif discard or args.get('failedPreparation'):
+                # No manifest to replay: hard-reset this slot's outer and source worktrees to the idle
+                # baseline, exactly as a prepared-slot discard does, so a parked or half-prepared slot
+                # can always be thrown away.
+                from review_git_prepare import _prepare_outer, _prepare_nested
+                pool._ensure_store()
+                _prepare_outer(writable, outer, run_git_read(root, ['rev-parse', 'HEAD']).stdout.strip())
+                _prepare_nested(writable, pool, source, pool._verified_baseline())
+                result = {'status': 'reset-to-baseline'}
+            elif args.get('adopt'):
+                result = {'status': 'already-idle'}
+            else:
+                raise ReviewError('Native owner disappeared; inspect before release.')
+            _verify_postconditions(writable, pool, outer, source,
+                                   run_git_read(root, ['rev-parse', 'HEAD']).stdout.strip(), pool._verified_baseline())
+            previous['state'] = 'released'
+            atomic_json(marker, previous)
+            print(json.dumps({'claimToken': args['claimToken'], 'cleanBaselineVerified': True,
+                              'evidencePreserved': preserved is not None, 'preservation': preserved, 'reset': result,
+                              'forced': overrides}))
+elif phase == 'verify' and args.get('shadow'):
+    # A shadow review posts nothing (its conversation had read-only egress), so there is nothing on the PR to verify.
+    # Its record is would_post.json: check it names the prepared revision and holds well-formed would-post comments.
+    inspect_prepared()
+    print(json.dumps(verify_would_post(safe_path(outer, f'{directory}/would_post.json').read_bytes().decode(), pr,
+                                       args['head'], args['merge'])))
+elif phase == 'verify':
+    inspect_prepared()
+    folder = safe_path(outer, directory)
+    comments = publication_comments(folder, args['head'], args['merge'])
+    payload, _ = live()
+    if github:
+        closed_at = payload.get('closed_at') if payload.get('state') == 'closed' else None
+        merged = payload.get('merged') is True
+        verified = github_verify(comments, client.request, args['baselineComments'], closed_at, args['head'], merged)
+    else:
+        api = ado_pr_api(payload)
+        summary_threads = set(args.get('summaryThreads') or [])
+        closed_at = payload.get('closedDate') if payload.get('status') in ('completed', 'abandoned') else None
+        merged = payload.get('status') == 'completed'
+        verified = ado_verify(comments, lambda tid: transport.request('GET', api + f'/threads/{tid}?api-version=7.1'),
+                              args['baselineComments'], summary_threads, closed_at, args['head'])
+    result = {'comments': verified}
+    if merged:
+        result['mergedFollowUp'] = merged_follow_up(folder, args['head'])
+    print(json.dumps(result))
+elif phase == 'commit':
+    inspect_prepared()
+    clear_stale_index_locks()
+    from review_commit import commit_review
+    # A reviewer that runs git inside its evidence leaves a .git there, and review_commit refuses any .git path
+    # part, so the finished review could never commit. Move the whole nested repository out, not just its .git:
+    # its working tree may be a clone of the source, and commit_review adds everything left in the folder.
+    folder = safe_path(outer, directory)
+    if not args.get('shadow') and safe_path(folder, 'publication-summary-correction.json').exists():
+        publication_comments(folder, args['head'], args['merge'], materialize=True)
+    quarantine = Path('/tmp/review-quarantine') / f"{repo_slug(repo)}-{pr}-{args['head'][:8]}"
+    for current, dirs, files in os.walk(folder):
+        if '.git' not in dirs + files:
+            continue
+        nested = Path(current) if Path(current) != folder else Path(current) / '.git'
+        target = set_aside(nested, folder, quarantine)
+        print(f'Quarantined {directory}/{nested.relative_to(folder).as_posix()} to {target}', file=sys.stderr)
+        dirs[:] = [] if nested == Path(current) else [d for d in dirs if d != '.git']
+    for path in sorted(folder.glob('setup-history*.json')):
+        target = set_aside(path, folder, quarantine)
+        print(f'Left out {directory}/{path.name}, prepared history the archive does not keep; moved to {target}',
+              file=sys.stderr)
+    for name, count in keep_receipts_under_limit(folder):
+        print(f'Kept {directory}/{name} as {count} receipts under the archive limit', file=sys.stderr)
+    for note in set_aside_unarchivable(folder, quarantine):
+        print(f"Set aside {directory}/{note['omitted']} ({note['kind']}); kept a note", file=sys.stderr)
+    # A shadow review commits to the local review branch only: its store is an experiment clone whose origin may be the
+    # live store, and a push would land beside (or on) the live review's branch.
+    print(json.dumps(commit_review(root, repo, pr, slot, source_sha=args['head'],
+                                   expected_branch=expected_review_branch(), push=not args.get('shadow'))))
+else:
+    raise ReviewError('Unknown review-runner sandbox phase.')

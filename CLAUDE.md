@@ -3,6 +3,13 @@
 ## Overview
 LmDotnetTools is a comprehensive .NET SDK for working with large language models (LLMs) from multiple providers including OpenAI, Anthropic, and OpenRouter. It provides a unified interface with streaming support, middleware pipeline, and type-safe models.
 
+## Review operations policy
+- Requested PR review runs may post appropriate inline comments, replies and summaries. The former NOVA collect-only restriction is superseded (2026-10-09).
+- On a review-process restart, reset every PR review slot in its configured Gateway workspace/pool. Retain no old slot assignment or interrupted attempt for resumption. Retire active writers, reset through supported cleanup mechanisms, clear stale ownership, verify fresh slots, then refill.
+- Exception (operator-approved 2026-11-10): automatic restarts by the Windows runners' watchdog and alarm (`samples/Reviewd.Sample/ops/github`, `ops/ado`) reuse slots and do not run the all-slot reset; the batch's slot reaper frees lapsed leases. The all-slot reset still applies to operator-initiated restarts.
+- This reset scope does not include repository roots, shared knowledge, credentials, unrelated workspace data or already-posted PR comments. Protect application/source branches. Review feedback authorization does not authorize source pushes, merges or PR completion.
+- Policy does not bypass authentication, capability checks, writer-quiescence checks or native cleanup guards. Do not claim that recording this policy automatically changes the running service or implements all-slot restart cleanup.
+
 ## Build Commands
 ```bash
 # Build the solution
@@ -21,6 +28,7 @@ dotnet test tests/LmCore.Tests/LmCore.Tests.csproj
 - `samples/` - Example applications
 - `docs/` - Additional documentation
 - `McpServers/` - MCP server implementations
+- `external/SandboxedOstoolsMcpServer/` - submodule: the sandbox gateway (private repo, Rust), pinned to a gateway master commit for cross-repo work; advance it with `git submodule update --remote` and commit the new pin. Pin only: nothing here builds from it, so a plain clone builds without it. Fetch it with `git submodule update --init`. It may run ahead of `IMAGE_TAG` in `.github/workflows/sandbox-contract.yml`, the released contract CI verifies.
 
 ## Coding Conventions
 - Use CSharpier for code formatting — config in `.csharpierrc`, version pinned in `.config/dotnet-tools.json`. It is the formatting authority: the pre-commit hook checks staged `.cs` files and CI runs `dotnet csharpier check .` over the whole tree. Run `dotnet csharpier format .` to fix. (Roslyn's own formatter, IDE0055, is off because its wrapping disagrees with CSharpier's.)

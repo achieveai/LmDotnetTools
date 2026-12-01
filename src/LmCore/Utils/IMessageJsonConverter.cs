@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using AchieveAi.LmDotnetTools.LmCore.Messages;
@@ -36,7 +37,32 @@ public class IMessageJsonConverter : JsonConverter<IMessage>
         }
     }
 
+    // The caller's options without this converter, built once per caller options instance. Copying them
+    // per Read/Write sent System.Text.Json back to its metadata cache lookup for every message (~5% of a
+    // profiled host's CPU). Options are immutable once used, so the copy stays valid for their lifetime.
+    private static readonly ConditionalWeakTable<JsonSerializerOptions, JsonSerializerOptions> InnerOptions = [];
+
     public static bool CanHaveMetadata => true;
+
+    private static JsonSerializerOptions GetInnerOptions(JsonSerializerOptions options)
+    {
+        return InnerOptions.GetValue(
+            options,
+            static outer =>
+            {
+                // Create new options without this converter to avoid infinite recursion
+                var inner = new JsonSerializerOptions(outer);
+                var convertersToKeep = inner.Converters.Where(c => c is not IMessageJsonConverter).ToList();
+                inner.Converters.Clear();
+                foreach (var conv in convertersToKeep)
+                {
+                    inner.Converters.Add(conv);
+                }
+
+                return inner;
+            }
+        );
+    }
 
     private static string GetDiscriminator(JsonDerivedTypeAttribute attr)
     {
@@ -103,17 +129,7 @@ public class IMessageJsonConverter : JsonConverter<IMessage>
         // Get the json string of the object
         var json = rootElement.GetRawText();
 
-        // Create new options without this converter to avoid infinite recursion
-        var innerOptions = new JsonSerializerOptions(options);
-
-        // Remove this converter to avoid infinite recursion
-        var convertersToKeep = innerOptions.Converters.Where(c => c is not IMessageJsonConverter).ToList();
-
-        innerOptions.Converters.Clear();
-        foreach (var conv in convertersToKeep)
-        {
-            innerOptions.Converters.Add(conv);
-        }
+        var innerOptions = GetInnerOptions(options);
 
         // Use a type-specific converter if available, otherwise use default deserialization
         try
@@ -139,17 +155,7 @@ public class IMessageJsonConverter : JsonConverter<IMessage>
 
         var valueType = value.GetType();
 
-        // Create new options without this converter to avoid infinite recursion
-        var innerOptions = new JsonSerializerOptions(options);
-
-        // Remove this converter to avoid infinite recursion
-        var convertersToKeep = innerOptions.Converters.Where(c => c is not IMessageJsonConverter).ToList();
-
-        innerOptions.Converters.Clear();
-        foreach (var conv in convertersToKeep)
-        {
-            innerOptions.Converters.Add(conv);
-        }
+        var innerOptions = GetInnerOptions(options);
 
         // Serialize with innerOptions
         var json = JsonSerializer.Serialize(value, valueType, innerOptions);
@@ -166,6 +172,12 @@ public class IMessageJsonConverter : JsonConverter<IMessage>
         if (value is CompactionCheckpointMessage checkpoint)
         {
             discriminator = CompactionCheckpointMessage.DiscriminatorFor(checkpoint.SchemaVersion);
+        }
+        // The same rule for a replayable reasoning blob: a build that predates it skips the row instead of
+        // reading it as ordinary encrypted reasoning and sending it to another provider.
+        else if (value is ReasoningMessage { EncryptedOrigin: not null })
+        {
+            discriminator = ReasoningMessage.ReplayTypeDiscriminator;
         }
         else if (_typeToDiscriminator.TryGetValue(valueType, out var registeredDiscriminator))
         {
@@ -296,6 +308,11 @@ public class IMessageJsonConverter : JsonConverter<IMessage>
         if (type == typeof(CompactionStatusMessage))
         {
             return CompactionStatusMessage.TypeDiscriminator;
+        }
+
+        if (type == typeof(ProviderRetryMessage))
+        {
+            return ProviderRetryMessage.TypeDiscriminator;
         }
 
         if (type == typeof(AgentMessage))
@@ -464,6 +481,7 @@ public class IMessageJsonConverter : JsonConverter<IMessage>
             "tools_call_aggregate" => typeof(ToolsCallAggregateMessage),
             "usage" => typeof(UsageMessage),
             "reasoning" => typeof(ReasoningMessage),
+            ReasoningMessage.ReplayTypeDiscriminator => typeof(ReasoningMessage),
             "reasoning_update" => typeof(ReasoningUpdateMessage),
             "server_tool_use" => typeof(ToolCallMessage),
             "server_tool_result" => typeof(ToolCallResultMessage),
@@ -475,10 +493,12 @@ public class IMessageJsonConverter : JsonConverter<IMessage>
             "conversation_todo" => typeof(ConversationTodoMessage),
             ContextPressureMessage.TypeDiscriminator => typeof(ContextPressureMessage),
             CompactionStatusMessage.TypeDiscriminator => typeof(CompactionStatusMessage),
+            ProviderRetryMessage.TypeDiscriminator => typeof(ProviderRetryMessage),
             // Every checkpoint discriminator this build can read in full. Adding a version here is
             // what makes THIS build read it; omitting an older one would orphan rows already on disk.
             CompactionCheckpointMessage.TypeDiscriminator => typeof(CompactionCheckpointMessage),
             CompactionCheckpointMessage.TypeDiscriminatorV2 => typeof(CompactionCheckpointMessage),
+            CompactionCheckpointMessage.TypeDiscriminatorV3 => typeof(CompactionCheckpointMessage),
             _ => null,
         };
     }

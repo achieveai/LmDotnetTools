@@ -65,6 +65,41 @@ public record Workspace
     /// </summary>
     public IReadOnlyDictionary<string, string> Env { get; init; } =
         new Dictionary<string, string>(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Client image ref every sandbox of this workspace is created from, or <see langword="null"/> for the
+    /// gateway default. The gateway's image allow-list decides whether it is accepted. Set on create only:
+    /// a live session cannot change its image.
+    /// </summary>
+    public string? Image { get; init; }
+
+    /// <summary>
+    /// Workspace-relative working directory for every sandbox of this workspace, or <see langword="null"/> for
+    /// none. When set it is the only place agents can write: the gateway makes the rest of the workspace
+    /// read-only for them (ADR 0044). Set on create only.
+    /// </summary>
+    public string? WorkingDir { get; init; }
+
+    /// <summary>
+    /// Capability tiers this workspace adds to a tiered mode: its <c>loaded</c> and <c>pinned</c> selectors join the
+    /// mode's root lists. <see langword="null"/> (every workspace predating this field) adds nothing and is not
+    /// written. It never switches tiers on: a mode without <see cref="ChatMode.Tiers"/> stays untiered.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public WorkspaceTiers? Tiers { get; init; }
+
+    /// <summary>
+    /// Reads the key this field was persisted under before the gateway renamed "home" to "working directory",
+    /// so a workspace saved by an older build keeps its setting. Never written back.
+    /// </summary>
+    [JsonInclude]
+    [JsonPropertyName("home")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    private string? LegacyHome
+    {
+        get => null;
+        init => WorkingDir ??= value;
+    }
 }
 
 /// <summary>
@@ -99,6 +134,12 @@ public record WorkspaceCreate
     /// as an empty map. See <see cref="Workspace.Env"/>.
     /// </summary>
     public IReadOnlyDictionary<string, string>? Env { get; init; }
+
+    /// <summary>Optional client image ref. Blank is treated as none. See <see cref="Workspace.Image"/>.</summary>
+    public string? Image { get; init; }
+
+    /// <summary>Optional workspace-relative working directory. Blank is treated as none. See <see cref="Workspace.WorkingDir"/>.</summary>
+    public string? WorkingDir { get; init; }
 }
 
 /// <summary>
@@ -146,6 +187,26 @@ public record WorkspaceUpdate
     [JsonConverter(typeof(OptionalJsonConverterFactory))]
     public Optional<IReadOnlyDictionary<string, string>> Env { get; init; } =
         Optional<IReadOnlyDictionary<string, string>>.Unset;
+
+    /// <summary>
+    /// Replacement workspace tiers. Three-state via <see cref="Optional{T}"/>: omitted leaves them unchanged,
+    /// explicit <c>null</c> clears them, and a value replaces them. See <see cref="Workspace.Tiers"/>.
+    /// </summary>
+    [JsonConverter(typeof(OptionalJsonConverterFactory))]
+    public Optional<WorkspaceTiers?> Tiers { get; init; } = Optional<WorkspaceTiers?>.Unset;
+}
+
+/// <summary>
+/// A workspace's capability tiers (<see cref="Workspace.Tiers"/>): selectors in the <see cref="ModeTiers"/> form,
+/// for the root agent only. Sub-agent lists and caps come from the mode.
+/// </summary>
+public sealed record WorkspaceTiers
+{
+    /// <summary>Items the root agent starts with listed, after the mode's. Null = none.</summary>
+    public IReadOnlyList<string>? Loaded { get; init; }
+
+    /// <summary>Items the root agent always has listed, after the mode's. Null = none.</summary>
+    public IReadOnlyList<string>? Pinned { get; init; }
 }
 
 public sealed record WorkspaceView(
@@ -160,7 +221,10 @@ public sealed record WorkspaceView(
     IReadOnlyList<string> UnsupportedMarketplaces,
     IReadOnlyList<PluginRef>? PluginSelection,
     int PluginsRevision,
-    IReadOnlyDictionary<string, string> Env
+    IReadOnlyDictionary<string, string> Env,
+    string? Image,
+    string? WorkingDir,
+    WorkspaceTiers? Tiers
 );
 
 public sealed record WorkspaceGatewayView(string CanonicalBaseUrl, string AppId, bool Available, string? Error);
@@ -185,7 +249,10 @@ public static class WorkspaceViewMapping
             compatibility.UnsupportedMarketplaces,
             workspace.PluginSelection,
             workspace.PluginsRevision,
-            workspace.Env
+            workspace.Env,
+            workspace.Image,
+            workspace.WorkingDir,
+            workspace.Tiers
         );
     }
 }

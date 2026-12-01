@@ -1,4 +1,3 @@
-using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using AchieveAi.LmDotnetTools.Sandbox.Wire;
@@ -13,38 +12,128 @@ public sealed partial class SandboxClient
     /// path; the gateway (which may be remote) owns workspace directory creation.
     /// </summary>
     /// <exception cref="SandboxException">
-    /// The gateway rejected the credential (<see cref="SandboxErrorKind.Authorization"/>) or returned
-    /// an unexpected response (<see cref="SandboxErrorKind.Protocol"/>).
-    /// </exception>
-    /// <exception cref="SandboxHomeAcknowledgementException">
-    /// Creation succeeded, but the requested home was not acknowledged. The exception retains the
-    /// newly created session id so the caller can explicitly delete it using the creating credential.
+    /// The gateway rejected the credential (<see cref="SandboxErrorKind.Authorization"/>), the environment
+    /// map (<see cref="SandboxErrorKind.InvalidEnv"/>), or the image
+    /// (<see cref="SandboxErrorKind.ImageRejected"/>); the workspace is busy or has only partial backups
+    /// (<see cref="SandboxErrorKind.Conflict"/>) or was purged (<see cref="SandboxErrorKind.WorkspacePurged"/>);
+    /// an image pull or workspace restore failed (<see cref="SandboxErrorKind.Unavailable"/>); or the gateway
+    /// returned an unexpected response (<see cref="SandboxErrorKind.Protocol"/>), including a create that
+    /// did not acknowledge the requested <see cref="SandboxCreateRequest.WorkingDir"/> exactly (that sandbox is
+    /// deleted before the exception is thrown).
+    /// <see cref="SandboxException.ErrorCode"/> names the exact reason; a <c>422 image_unsupported</c>
+    /// also carries <see cref="SandboxException.ImageReport"/>.
     /// </exception>
     public async Task<SandboxInfo> CreateAsync(SandboxCreateRequest request, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(request);
 
         var dto = ToWireDto(request, _options.AppId);
+        var archivePreparation = request.ArchivePreparation;
+        if (archivePreparation is not null)
+        {
+            ValidateArchiveSelection(archivePreparation.Archives, request.Marketplaces, dto.PluginSelection);
+        }
+
         using var response = await SendRestAsync(HttpMethod.Post, "api/v1/sandboxes", dto, sessionId: null, ct)
             .ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
-            // A 400 is the only sandbox-create failure whose body is safe to read (never the
-            // credential-rejection response) and worth reading (it is the sole source of
-            // invalid_env's offending keys) — see MapRestBadRequestAsync.
-            throw response.StatusCode == HttpStatusCode.BadRequest
-                ? await MapRestBadRequestAsync(response, "sandbox creation", ct).ConfigureAwait(false)
-                : MapErrorResponse(response, "sandbox creation");
+            // The create-time codes (invalid_env with its keys, the image-policy and workspace-backup
+            // rejections) all come from the error body, which MapErrorResponseAsync reads for every status
+            // except the credential rejections.
+            throw await MapErrorResponseAsync(response, "sandbox creation", ct).ConfigureAwait(false);
         }
 
-        var payload = await ReadSandboxResponseOrThrowAsync(response, "sandbox creation", ct).ConfigureAwait(false);
-        var info = ToSandboxInfo(payload, "sandbox creation", (int)response.StatusCode);
-        if (request.Home is not null && !string.Equals(request.Home, info.HomeRelativePath, StringComparison.Ordinal))
+        // The reply is read as JSON first: one in an unknown charset, or that is not JSON, fails here, before any id is
+        // read, so there is no id to delete. Then only session_id must be readable before the cleanup scope. Every
+        // other field, and every content check (source and archive echoes, inventory, image report, skills, ...), is
+        // read inside it, so a create whose reply is rejected is deleted, not leaked.
+        var statusCode = (int)response.StatusCode;
+        var reply = await ReadSandboxReplyJsonAsync(response, "sandbox creation", ct).ConfigureAwait(false);
+        var sessionId = ReadSandboxSessionId(reply, "sandbox creation", statusCode);
+        SandboxInfo info;
+        try
         {
-            throw new SandboxHomeAcknowledgementException(info.SessionId, request.Home, info.HomeRelativePath);
+            var payload = ToSandboxReply(reply, "sandbox creation", statusCode)!;
+            var archives = ReadResolvedArchiveReceipts(
+                payload.ResolvedArchiveReceipts,
+                payload.SourceVersion,
+                "creating a sandbox",
+                statusCode
+            );
+            if (
+                archivePreparation is null
+                    ? archives.Count != 0
+                    : (
+                        archivePreparation.SourceVersion != payload.SourceVersion
+                        || !MatchesArchives(archivePreparation.Archives, archives)
+                    )
+            )
+            {
+                throw new SandboxException(
+                    SandboxErrorKind.Protocol,
+                    "The gateway did not acknowledge the exact prepared archive selection.",
+                    statusCode
+                );
+            }
+
+            if (dto.ExpectedSourceVersion is { } expectedVersion && payload.SourceVersion != expectedVersion)
+            {
+                throw new SandboxException(
+                    SandboxErrorKind.Protocol,
+                    "The gateway did not acknowledge the expected source version.",
+                    statusCode
+                );
+            }
+
+            info = ToSandboxInfo(
+                payload,
+                "sandbox creation",
+                statusCode,
+                archives,
+                ReadSourceEcho(payload, "sandbox creation", statusCode),
+                sentSearchFlags: request.Skills is { SearchTool: not null } or { AgentsSearchTool: not null }
+            );
         }
+        catch (SandboxException ex) when (ex.Kind == SandboxErrorKind.Protocol)
+        {
+            await DeleteRejectedSandboxAsync(sessionId, ex).ConfigureAwait(false);
+            throw;
+        }
+
+        if (request.WorkingDir is { } workingDir)
+        {
+            // Before seeding the mount cache: a sandbox whose working directory was not honored is deleted, not used.
+            await RequireAcknowledgedWorkingDirAsync(info, workingDir, (int)response.StatusCode, ct)
+                .ConfigureAwait(false);
+        }
+
         SeedWorkspaceMountId(info);
         return info;
+    }
+
+    /// <summary>
+    /// Deletes a sandbox whose create echo was rejected. When the delete fails too, the thrown exception keeps both
+    /// causes (the rejection and the delete failure, as an <see cref="AggregateException"/>) and names the session id,
+    /// because nothing else holds it any more.
+    /// </summary>
+    private async Task DeleteRejectedSandboxAsync(string sessionId, SandboxException rejection)
+    {
+        try
+        {
+            // Not the caller's token: a cancellation here would orphan the sandbox. The transport budget bounds it.
+            await DeleteAsync(sessionId, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (SandboxException deleteFailure)
+        {
+            throw new SandboxException(
+                SandboxErrorKind.Protocol,
+                $"{rejection.Message} Deleting sandbox '{sessionId}' failed ({deleteFailure.Kind}, status "
+                    + $"{deleteFailure.StatusCode?.ToString() ?? "none"}); delete it with DeleteAsync.",
+                rejection.StatusCode,
+                new AggregateException(rejection, deleteFailure)
+            );
+        }
     }
 
     /// <summary>
@@ -66,12 +155,35 @@ public sealed partial class SandboxClient
             .ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
-            throw MapErrorResponse(response, $"sandbox '{sessionId}'");
+            throw await MapErrorResponseAsync(response, $"sandbox '{sessionId}'", ct).ConfigureAwait(false);
         }
 
         var payload = await ReadSandboxResponseOrThrowAsync(response, $"sandbox '{sessionId}'", ct)
             .ConfigureAwait(false);
-        var info = ToSandboxInfo(payload, $"sandbox '{sessionId}'", (int)response.StatusCode);
+        var operation = $"reading sandbox '{sessionId}'";
+        var statusCode = (int)response.StatusCode;
+        var archives = ReadResolvedArchiveReceipts(
+            payload.ResolvedArchiveReceipts,
+            payload.SourceVersion,
+            operation,
+            statusCode
+        );
+        if (archives.Count != 0 && payload.SessionId != sessionId)
+        {
+            throw new SandboxException(
+                SandboxErrorKind.Protocol,
+                "The gateway returned archive receipts for a different sandbox.",
+                statusCode
+            );
+        }
+
+        var info = ToSandboxInfo(
+            payload,
+            operation,
+            statusCode,
+            archives,
+            ReadSourceEcho(payload, operation, statusCode)
+        );
         SeedWorkspaceMountId(info);
         return info;
     }
@@ -93,7 +205,7 @@ public sealed partial class SandboxClient
             .ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
-            throw MapErrorResponse(response, "sandbox list");
+            throw await MapErrorResponseAsync(response, "sandbox list", ct).ConfigureAwait(false);
         }
 
         ListSandboxesResponseDto? payload;
@@ -103,8 +215,9 @@ public sealed partial class SandboxClient
                 .Content.ReadFromJsonAsync<ListSandboxesResponseDto>(SandboxJson.RestOptions, ct)
                 .ConfigureAwait(false);
         }
-        catch (JsonException ex)
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or NotSupportedException)
         {
+            ct.ThrowIfCancellationRequested(); // A cancel as the body ends is the caller's, not a malformed reply.
             throw new SandboxException(
                 SandboxErrorKind.Protocol,
                 "Sandbox gateway returned a malformed sandbox-list response.",
@@ -150,7 +263,7 @@ public sealed partial class SandboxClient
             .ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
-            throw MapErrorResponse(response, $"deleting sandbox '{sessionId}'");
+            throw await MapErrorResponseAsync(response, $"deleting sandbox '{sessionId}'", ct).ConfigureAwait(false);
         }
 
         // The sandbox (and its workspace mount) no longer exist — drop any cached sessionId→mountId entry
@@ -162,26 +275,111 @@ public sealed partial class SandboxClient
     /// Maps a public <see cref="SandboxCreateRequest"/> to the exact gateway wire shape. Empty
     /// collections become <c>null</c> so <see cref="SandboxJson.RestOptions"/> omits the field
     /// entirely (matching the gateway's "field absent ⇒ apply my default" contract, distinct from
-    /// "field present but empty ⇒ select nothing").
+    /// "field present but empty ⇒ select nothing"). The exceptions send an empty list on purpose:
+    /// <see cref="SandboxCreateRequest.PluginSelection"/> (tri-state) and <see cref="SandboxCreateRequest.Marketplaces"/>
+    /// under <see cref="SandboxCreateRequest.ExplicitMarketplaces"/>.
     /// </summary>
     private static CreateSandboxRequestDto ToWireDto(SandboxCreateRequest request, string appId) =>
         new(
             App: new AppRefDto(appId),
             Workspace: request.Workspace,
             AuthProviders: request.AuthProviders.Count > 0 ? [.. request.AuthProviders.Select(ToDto)] : null,
-            Network: request.NetworkRules.Count > 0 ? new NetworkDto([.. request.NetworkRules.Select(ToDto)]) : null,
+            // Always sent, so unmatched egress is denied whatever the gateway's own default is.
+            Network: new NetworkDto(
+                DefaultAction: "deny",
+                Rules: request.NetworkRules.Count > 0 ? [.. request.NetworkRules.Select(ToDto)] : null
+            ),
             Discovery: request.Discovery is { } discovery
                 ? new DiscoveryDto(new DiscoveryWebhookDto(discovery.WebhookUrl, discovery.WebhookAuth))
                 : null,
-            Marketplaces: request.Marketplaces.Count > 0 ? [.. request.Marketplaces] : null,
+            // Opt-in exact passthrough: ExplicitMarketplaces sends an empty list as [] (mount none);
+            // otherwise empty is omitted and the gateway applies its default set.
+            Marketplaces: request.ExplicitMarketplaces || request.Marketplaces.Count > 0
+                ? [.. request.Marketplaces]
+                : null,
             // Tri-state passthrough: null stays null (field omitted by RestOptions' WhenWritingNull),
             // an empty selection is sent as an explicit empty array.
             PluginSelection: request.PluginSelection is null
                 ? null
                 : [.. request.PluginSelection.Select(ToPluginRefDto)],
             Env: request.Env.Count > 0 ? request.Env : null,
-            Home: request.Home
+            Plugins: request.PluginMounts.Count > 0
+                ? [.. request.PluginMounts.Select(mount => new PluginMountDto(mount.Path, mount.Name, mount.Origin))]
+                : null,
+            Image: request.Image,
+            WorkingDir: request.WorkingDir,
+            Properties: request.Properties.Count > 0 ? request.Properties : null,
+            Webhook: request.Webhook is { } webhook
+                ? new SandboxWebhookDto(webhook.Url, webhook.AuthHeader, webhook.Events)
+                : null,
+            Skills: request.Skills is { } skills
+                ? new SkillsPolicyDto(
+                    skills.DefaultTier is { } tier ? ToWireTier(tier) : null,
+                    // Empty is omitted rather than sent as [], which the gateway treats the same.
+                    skills.Included.Count > 0
+                        ? [.. skills.Included]
+                        : null,
+                    skills.UnlistedHint,
+                    skills.SearchTool,
+                    skills.AgentsSearchTool
+                )
+                : null,
+            Mcp: request.Mcp is { } mcp
+                ? new McpPolicyDto(
+                    mcp.Egress?.ToString().ToLowerInvariant(),
+                    mcp.Servers.Count == 0
+                        ? null
+                        : mcp.Servers.ToDictionary(
+                            pair => pair.Key,
+                            pair => new McpServerPolicyDto(
+                                pair.Value.Auth?.ToString().ToLowerInvariant(),
+                                pair.Value.Headers,
+                                pair.Value.CacheTtlSeconds,
+                                pair.Value.Enabled,
+                                pair.Value.Url
+                            ),
+                            StringComparer.Ordinal
+                        ),
+                    mcp.Direct.Count == 0
+                        ? null
+                        : mcp
+                            .Direct.Select(server => new DirectMcpServerDto(
+                                server.Marketplace,
+                                server.Name,
+                                server.Url
+                            ))
+                            .ToArray()
+                )
+                : null,
+            ArchiveReceipts: request.ArchivePreparation?.Archives.Select(ToArchiveReceiptDto).ToArray(),
+            ExpectedSourceVersion: ExpectedSourceVersionOf(request),
+            // Never `refresh`: preparation consumes it. Omitted when false.
+            RequireFresh: request.RequireFresh ? true : null
         );
+
+    private static string? ExpectedSourceVersionOf(SandboxCreateRequest request)
+    {
+        var archiveVersion = request.ArchivePreparation?.SourceVersion;
+        if (request.ExpectedSourceVersion is not { } expected)
+        {
+            return archiveVersion;
+        }
+
+        if (string.IsNullOrWhiteSpace(expected) || expected.Any(char.IsControl))
+        {
+            throw new ArgumentException(
+                "ExpectedSourceVersion cannot be blank or contain control characters.",
+                nameof(request)
+            );
+        }
+
+        return archiveVersion is null || archiveVersion == expected
+            ? expected
+            : throw new ArgumentException(
+                "ExpectedSourceVersion and ArchivePreparation name different source versions.",
+                nameof(request)
+            );
+    }
 
     private static PluginRefDto ToPluginRefDto(SandboxPluginRef pluginRef) =>
         new(pluginRef.Marketplace, pluginRef.Plugin);
@@ -209,7 +407,14 @@ public sealed partial class SandboxClient
             rule.Priority
         );
 
-    private static SandboxInfo ToSandboxInfo(CreateSandboxResponseDto dto, string operation, int statusCode) =>
+    private static SandboxInfo ToSandboxInfo(
+        CreateSandboxResponseDto dto,
+        string operation,
+        int statusCode,
+        IReadOnlyList<SandboxAppMarketplaceArchive> archives,
+        SourceEcho sourceEcho,
+        bool sentSearchFlags = false
+    ) =>
         new(
             dto.SessionId,
             dto.ContainerId,
@@ -218,8 +423,213 @@ public sealed partial class SandboxClient
             dto.Status,
             ToInventory(dto.Inventory, operation, statusCode),
             ToPluginResolution(dto.PluginResolution, operation, statusCode),
-            dto.Volumes?.Workspace?.Home
+            dto.Volumes?.Workspace?.RelativePath,
+            dto.Image,
+            dto.ImageDigest,
+            dto.ImageReport is null ? null : ToImageReportOrThrow(dto.ImageReport, operation, statusCode),
+            dto.Volumes?.Workspace?.WorkingDir,
+            dto.Properties,
+            dto.Partition is null
+                ? null
+                : SelectNonNullOrThrow(dto.Partition, static key => key, $"the partition of {operation}", statusCode),
+            ToWebhookInfo(dto.Webhook, operation, statusCode),
+            ToSkillsPolicy(dto.Skills, operation, statusCode, sentSearchFlags)
+        )
+        {
+            Mcp = TryToMcpResolvedPolicy(dto.Mcp, statusCode),
+            SourceVersion = dto.SourceVersion,
+            ResolvedArchiveReceipts = archives,
+            SourceMode = sourceEcho.Mode,
+            SourceReceiptSources = sourceEcho.Sources,
+            RawSourceReceipt = sourceEcho.RawReceipt,
+            ResolvedMarketplaceRevisions = sourceEcho.Revisions,
+        };
+
+    /// <summary>The parsed source mode, receipt and marketplace revisions of a create or GET echo.</summary>
+    private readonly record struct SourceEcho(
+        string? Mode,
+        IReadOnlyList<SandboxSourceReceiptEntry>? Sources,
+        JsonElement? RawReceipt,
+        IReadOnlyList<SandboxResolvedMarketplaceRevision> Revisions
+    );
+
+    /// <summary>Reads the source echo, throwing <see cref="SandboxErrorKind.Protocol"/> when it is malformed.</summary>
+    private static SourceEcho ReadSourceEcho(CreateSandboxResponseDto dto, string operation, int statusCode) =>
+        new(
+            dto.SourceMode switch
+            {
+                null or { ValueKind: JsonValueKind.Null } => null,
+                { ValueKind: JsonValueKind.String } mode => TryDecodeString(mode)
+                    ?? throw new SandboxException(
+                        SandboxErrorKind.Protocol,
+                        $"Sandbox gateway returned an undecodable 'sourceMode' for {operation}.",
+                        statusCode
+                    ),
+                _ => throw new SandboxException(
+                    SandboxErrorKind.Protocol,
+                    $"Sandbox gateway returned a non-string 'sourceMode' for {operation}.",
+                    statusCode
+                ),
+            },
+            dto.SourceReceipt is { ValueKind: not JsonValueKind.Null } receipt
+                ? ReadReceiptSources(receipt, operation, statusCode)
+                : null,
+            dto.SourceReceipt is { ValueKind: not JsonValueKind.Null } raw ? raw.Clone() : null,
+            ReadResolvedMarketplaceRevisions(dto.ResolvedMarketplaceRevisions, operation, statusCode)
         );
+
+    private static IReadOnlyList<SandboxResolvedMarketplaceRevision> ReadResolvedMarketplaceRevisions(
+        JsonElement? echo,
+        string operation,
+        int statusCode
+    )
+    {
+        if (echo is not { ValueKind: not JsonValueKind.Null } revisions)
+        {
+            return [];
+        }
+
+        if (revisions.ValueKind != JsonValueKind.Array)
+        {
+            throw new SandboxException(
+                SandboxErrorKind.Protocol,
+                $"Sandbox gateway returned a non-array 'resolvedMarketplaceRevisions' for {operation}.",
+                statusCode
+            );
+        }
+
+        var result = new List<SandboxResolvedMarketplaceRevision>();
+        foreach (var revision in revisions.EnumerateArray())
+        {
+            var marketplace = ReadOptionalString(revision, "marketplace", statusCode, operation);
+            var commit = ReadOptionalString(revision, "commit", statusCode, operation);
+            if (string.IsNullOrEmpty(marketplace) || string.IsNullOrEmpty(commit))
+            {
+                throw new SandboxException(
+                    SandboxErrorKind.Protocol,
+                    $"Sandbox gateway returned a resolved marketplace revision without marketplace or commit for {operation}.",
+                    statusCode
+                );
+            }
+
+            result.Add(new SandboxResolvedMarketplaceRevision(marketplace, commit));
+        }
+
+        return result.AsReadOnly();
+    }
+
+    private static SandboxMcpResolvedPolicy? TryToMcpResolvedPolicy(JsonElement? echo, int statusCode)
+    {
+        if (echo is null || echo.Value.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+        {
+            return null;
+        }
+
+        // The optional echo must not hide an otherwise valid session handle. Do not partially map it.
+        try
+        {
+            var dto = echo.Value.Deserialize<McpResolvedPolicyDto>(SandboxJson.RestOptions);
+            return dto is null ? null : ToMcpResolvedPolicy(dto, statusCode);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+        catch (SandboxException ex) when (ex.Kind == SandboxErrorKind.Protocol)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Maps the GET <c>webhook</c> summary, rejecting one without a URL or flag as <see cref="SandboxErrorKind.Protocol"/>.</summary>
+    private static SandboxWebhookInfo? ToWebhookInfo(WebhookSummaryDto? dto, string operation, int statusCode)
+    {
+        if (dto is null)
+        {
+            return null;
+        }
+
+        if (string.IsNullOrWhiteSpace(dto.Url) || dto.AuthHeaderSet is not { } authHeaderSet)
+        {
+            throw new SandboxException(
+                SandboxErrorKind.Protocol,
+                $"Sandbox gateway returned a webhook summary without a url or auth_header_set for {operation}.",
+                statusCode
+            );
+        }
+
+        var events = dto.Events is null
+            ? null
+            : SelectNonNullOrThrow(dto.Events, static name => name, $"the webhook events of {operation}", statusCode);
+        return new SandboxWebhookInfo(dto.Url, events, authHeaderSet);
+    }
+
+    /// <summary>
+    /// Maps the create response's resolved <c>skills</c> policy. A missing or unknown default tier, or
+    /// <c>unavailable</c> (which the gateway never stores), is <see cref="SandboxErrorKind.Protocol"/>. The gateway
+    /// leaves a false search flag off its response, and an older gateway has no such field, so absent is ambiguous.
+    /// A create that sent a flag settles it: that gateway accepted the fields, so an absent one is off and reusing
+    /// the policy keeps it off. Anywhere else it stays <see langword="null"/>.
+    /// </summary>
+    private static SandboxSkillsPolicy? ToSkillsPolicy(
+        SkillsPolicyDto? dto,
+        string operation,
+        int statusCode,
+        bool sentSearchFlags
+    )
+    {
+        if (dto is null)
+        {
+            return null;
+        }
+
+        var included = SelectNonNullOrThrow(
+            dto.Included,
+            static key => key,
+            $"the included skills of {operation}",
+            statusCode
+        );
+        if (
+            ParseWireTier(dto.DefaultTier) is not { } tier
+            || tier == SandboxSkillTier.Unavailable
+            || included.Any(string.IsNullOrWhiteSpace)
+        )
+        {
+            throw new SandboxException(
+                SandboxErrorKind.Protocol,
+                $"Sandbox gateway returned a skills policy with an invalid default_tier or included skill for {operation}.",
+                statusCode
+            );
+        }
+
+        return new SandboxSkillsPolicy(
+            tier,
+            included,
+            dto.UnlistedHint,
+            sentSearchFlags ? dto.SearchTool ?? false : dto.SearchTool,
+            sentSearchFlags ? dto.AgentsSearchTool ?? false : dto.AgentsSearchTool
+        );
+    }
+
+    /// <summary>The gateway's lowercase spelling of a tier (<c>skills/tiers.rs</c>, <c>SkillTier::as_str</c>).</summary>
+    internal static string ToWireTier(SandboxSkillTier tier) =>
+        tier switch
+        {
+            SandboxSkillTier.Included => "included",
+            SandboxSkillTier.Available => "available",
+            SandboxSkillTier.Unavailable => "unavailable",
+            _ => throw new ArgumentOutOfRangeException(nameof(tier), tier, "Unknown skill tier."),
+        };
+
+    /// <summary>Parses a wire tier, or <see langword="null"/> for an absent or unknown one.</summary>
+    internal static SandboxSkillTier? ParseWireTier(string? tier) =>
+        tier switch
+        {
+            "included" => SandboxSkillTier.Included,
+            "available" => SandboxSkillTier.Available,
+            "unavailable" => SandboxSkillTier.Unavailable,
+            _ => null,
+        };
 
     /// <summary>
     /// Maps the gateway's plugin-resolution block. An absent block maps to <see langword="null"/>
@@ -343,38 +753,116 @@ public sealed partial class SandboxClient
         return new SandboxInventory(dto.Status, dto.UnavailableReason, items);
     }
 
+    /// <summary>
+    /// Reads a create/GET reply in full, typing it in that order (GET and the mount lookup). A malformed body or a
+    /// missing session id is <see cref="SandboxErrorKind.Protocol"/>.
+    /// </summary>
     private static async Task<CreateSandboxResponseDto> ReadSandboxResponseOrThrowAsync(
         HttpResponseMessage response,
         string operation,
         CancellationToken ct
     )
     {
-        CreateSandboxResponseDto? payload;
-        try
-        {
-            payload = await response
-                .Content.ReadFromJsonAsync<CreateSandboxResponseDto>(SandboxJson.RestOptions, ct)
-                .ConfigureAwait(false);
-        }
-        catch (JsonException ex)
-        {
-            throw new SandboxException(
-                SandboxErrorKind.Protocol,
-                $"Sandbox gateway returned a malformed response for {operation}.",
-                (int)response.StatusCode,
-                ex
-            );
-        }
-
+        var statusCode = (int)response.StatusCode;
+        var reply = await ReadSandboxReplyJsonAsync(response, operation, ct).ConfigureAwait(false);
+        var payload = ToSandboxReply(reply, operation, statusCode);
         if (payload is null || string.IsNullOrWhiteSpace(payload.SessionId))
         {
-            throw new SandboxException(
-                SandboxErrorKind.Protocol,
-                $"Sandbox gateway returned a success status but no session id for {operation}.",
-                (int)response.StatusCode
-            );
+            throw NoSessionId(operation, statusCode);
         }
 
         return payload;
     }
+
+    /// <summary>The reply as untyped JSON, so its fields can be typed one step at a time.</summary>
+    private static async Task<JsonElement> ReadSandboxReplyJsonAsync(
+        HttpResponseMessage response,
+        string operation,
+        CancellationToken ct
+    )
+    {
+        try
+        {
+            return await response
+                .Content.ReadFromJsonAsync<JsonElement>(SandboxJson.RestOptions, ct)
+                .ConfigureAwait(false);
+        }
+        catch (JsonException)
+        {
+            throw MalformedSandboxReply(operation, (int)response.StatusCode);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException)
+        {
+            // InvalidOperationException: ReadFromJsonAsync raises it, before any parsing, when Content-Type names a
+            // charset the runtime does not know. NotSupportedException: a disabled encoding such as UTF-7. The reply
+            // may well name a session id that the SDK cannot read, so a create has no id to delete. The cause is kept.
+            throw MalformedSandboxReply(operation, (int)response.StatusCode, ex);
+        }
+    }
+
+    /// <summary>
+    /// Only the reply's <c>session_id</c>, read alone so no other field can hide it: not even a member name that cannot
+    /// be decoded (an escaped lone surrogate), which is never <c>session_id</c>. Each <c>session_id</c> member is checked
+    /// as it is read: a non-string or undecodable one makes the reply malformed, so a later readable member never names
+    /// the sandbox to delete. When every member is readable, a repeat reads as the last one. A null, blank or absent id
+    /// is none.
+    /// </summary>
+    private static string ReadSandboxSessionId(JsonElement reply, string operation, int statusCode)
+    {
+        if (reply.ValueKind == JsonValueKind.Null)
+        {
+            throw NoSessionId(operation, statusCode);
+        }
+
+        if (reply.ValueKind != JsonValueKind.Object)
+        {
+            throw MalformedSandboxReply(operation, statusCode);
+        }
+
+        string? sessionId = null;
+        foreach (var member in reply.EnumerateObject())
+        {
+            if (NameEquals(member, "session_id"))
+            {
+                sessionId = member.Value switch
+                {
+                    { ValueKind: JsonValueKind.Null } => null,
+                    { ValueKind: JsonValueKind.String } value => TryDecodeString(value)
+                        ?? throw MalformedSandboxReply(operation, statusCode),
+                    _ => throw MalformedSandboxReply(operation, statusCode),
+                };
+            }
+        }
+
+        return !string.IsNullOrWhiteSpace(sessionId) ? sessionId : throw NoSessionId(operation, statusCode);
+    }
+
+    private static CreateSandboxResponseDto? ToSandboxReply(JsonElement reply, string operation, int statusCode)
+    {
+        try
+        {
+            return reply.Deserialize<CreateSandboxResponseDto>(SandboxJson.RestOptions);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+        {
+            // InvalidOperationException: a member name System.Text.Json cannot decode (an escaped lone surrogate) while
+            // it matches names to fields. On create the caller then deletes the sandbox the readable session_id names.
+            throw MalformedSandboxReply(operation, statusCode);
+        }
+    }
+
+    private static SandboxException MalformedSandboxReply(string operation, int statusCode, Exception? inner = null) =>
+        new(
+            SandboxErrorKind.Protocol,
+            $"Sandbox gateway returned a malformed response for {operation}.",
+            statusCode,
+            inner
+        );
+
+    private static SandboxException NoSessionId(string operation, int statusCode) =>
+        new(
+            SandboxErrorKind.Protocol,
+            $"Sandbox gateway returned a success status but no session id for {operation}.",
+            statusCode
+        );
 }
