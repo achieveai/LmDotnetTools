@@ -576,8 +576,11 @@ try
         sandboxOptions,
         sp.GetRequiredService<ILogger<SandboxSessionRegistry>>(),
         // Bounds the gateway create/destroy calls; the create-POST runs sync-over-async on the
-        // WebSocket request thread, so the 100s default could stall it indefinitely.
-        GatewayHttpClient(TimeSpan.FromSeconds(30)),
+        // WebSocket request thread, so it must stay finite. 30s was too short: with ~50 sandboxes on a
+        // loaded Docker host, creates took 10-30s and longer, and 146 of 351 Reviewd sends in 85 min
+        // hit the 30s cut-off as 503s. Each cut-off also left an orphan container and a retried create.
+        // 90s stays under Reviewd's 120s send timeout (ReviewdConfig), so the runner sees the outcome.
+        GatewayHttpClient(TimeSpan.FromSeconds(90)),
         authOptions,
         sp.GetRequiredService<SessionSecretStore>(),
         sp.GetRequiredService<PredefinedKeyRegistry>(),
