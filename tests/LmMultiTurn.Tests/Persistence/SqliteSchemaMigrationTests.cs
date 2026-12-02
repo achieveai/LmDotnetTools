@@ -380,6 +380,80 @@ public sealed class SqliteSchemaMigrationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task PreMergeBranchVersionSix_ReentersAtStepSix_AndKeepsItsConversationsAndActionToolsColumn()
+    {
+        // The review-daemon workflow branch numbered its action_tools_suppressed step 6 before it merged
+        // main, whose step 6 is parent_message_id. Its files read 6 but have main's step 5 plus that
+        // column. Read at face value they skip parent_message_id and then fail step 8 on a duplicate
+        // column, rolling back on every start.
+        await using (var seed = await OpenAsync())
+        {
+            using var create = seed.CreateCommand();
+            create.CommandText = """
+                CREATE TABLE thread_metadata (
+                    thread_id      TEXT PRIMARY KEY,
+                    current_run_id TEXT,
+                    last_updated   INTEGER NOT NULL,
+                    metadata_json  TEXT,
+                    tenant_id      TEXT,
+                    owner_user_id  TEXT,
+                    owner_app_id   TEXT,
+                    visibility     TEXT
+                );
+                CREATE TABLE messages (
+                    id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    parent_run_id TEXT,
+                    generation_id TEXT,
+                    message_order_idx INTEGER,
+                    timestamp INTEGER NOT NULL,
+                    message_type TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    from_agent TEXT,
+                    message_json TEXT NOT NULL,
+                    seq INTEGER
+                );
+                CREATE TABLE input_acceptances (
+                    thread_id TEXT NOT NULL,
+                    input_id TEXT NOT NULL,
+                    accepted_at INTEGER NOT NULL,
+                    state TEXT NOT NULL,
+                    spawning_suppressed INTEGER NOT NULL,
+                    idempotency_honored INTEGER NOT NULL,
+                    reservation_id TEXT NOT NULL,
+                    action_tools_suppressed INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (thread_id, input_id)
+                );
+                INSERT INTO thread_metadata (thread_id, last_updated, metadata_json)
+                VALUES ('branch-thread', 5, '{"properties":{"sample.subAgentOf":"root-thread"}}');
+                INSERT INTO messages (
+                    id, thread_id, run_id, message_order_idx, timestamp, message_type, role, message_json, seq)
+                VALUES ('m1', 'branch-thread', 'run-1', 0, 1000, 'text', 'user', '{}', 1),
+                       ('m2', 'branch-thread', 'run-1', 1, 2000, 'text', 'assistant', '{}', 2);
+                INSERT INTO input_acceptances VALUES (
+                    'branch-thread', 'input-1', 1000, 'Pending', 0, 1, '6f1c2a5e-8f0b-4c55-9d2e-0a3b4c5d6e7f', 1);
+                PRAGMA user_version = 6;
+                """;
+            _ = await create.ExecuteNonQueryAsync();
+        }
+
+        await using (var store = new SqliteConversationStore(_databasePath))
+        {
+            (await store.LoadMessagesAsync("branch-thread")).Select(m => m.Id).Should().Equal("m1", "m2");
+            (await store.GetAcceptanceAsync("branch-thread", "input-1"))!
+                .ActionToolsSuppressed.Should()
+                .BeTrue("the column the branch already added keeps its values");
+            (await store.ListThreadsAsync(limit: 10)).Select(t => t.ThreadId).Should().Equal("branch-thread");
+        }
+
+        await using var connection = await OpenAsync();
+        (await ReadUserVersionAsync(connection)).Should().Be(SqliteSchemaInitializer.LatestSchemaVersion);
+        (await ColumnExistsAsync(connection, "messages", "parent_message_id")).Should().BeTrue("main's step 6 ran");
+        (await ReadListingProjectionsAsync(connection)).Should().Equal(("branch-thread", null, null, "root-thread"));
+    }
+
+    [Fact]
     public async Task VersionSixUpgrade_MigratesCanonicalUsage_RemovesLegacyKeys_AndPinsAggregateOnlyRows()
     {
         var first = UsageAttempt("a-canonical", "a-1", revision: 1, inputTokens: 10);

@@ -324,6 +324,10 @@ public static class SqliteSchemaInitializer
         WHERE forked_from_thread_id IS NOT NULL;
         """;
 
+    // migration step 8 - whether an accepted input ran with its action tools suppressed.
+    private const string AddInputAcceptancesActionToolsSuppressedColumnSql =
+        "ALTER TABLE input_acceptances ADD COLUMN action_tools_suppressed INTEGER NOT NULL DEFAULT 0;";
+
     /// <summary>One ordered migration step, applied atomically with its version bump.</summary>
     /// <param name="Version">
     /// The <c>PRAGMA user_version</c> the database holds after this step commits. This array is
@@ -383,13 +387,7 @@ public static class SqliteSchemaInitializer
                 CreateThreadMetadataForkParentIndexSql,
             ]
         ),
-        new(
-            8,
-            [
-                CreateInputAcceptancesTableSql,
-                "ALTER TABLE input_acceptances ADD COLUMN action_tools_suppressed INTEGER NOT NULL DEFAULT 0;",
-            ]
-        ),
+        new(8, [CreateInputAcceptancesTableSql, AddInputAcceptancesActionToolsSuppressedColumnSql]),
     ];
 
     /// <summary>
@@ -441,6 +439,22 @@ public static class SqliteSchemaInitializer
             // check would have seen the old version and waved it through.
             ThrowIfNewerThanThisBuild(current);
 
+            // Builds of the review-daemon workflow branch from before it merged main gave the
+            // action_tools_suppressed column step number 6, which main gives parent_message_id. Their
+            // files read 6 but hold main's step 5 plus that column. Taken at face value they would
+            // skip main's step 6 and fail step 8 on a duplicate column, so they re-enter at step 6
+            // and step 8 keeps the column they already have.
+            var preMergeBranchSix =
+                current == 6
+                && await ColumnExistsAsync(connection, transaction, "input_acceptances", "action_tools_suppressed", ct)
+                    .ConfigureAwait(false)
+                && !await ColumnExistsAsync(connection, transaction, "messages", "parent_message_id", ct)
+                    .ConfigureAwait(false);
+            if (preMergeBranchSix)
+            {
+                current = 5;
+            }
+
             foreach (var step in Migrations)
             {
                 if (step.Version <= current)
@@ -450,6 +464,11 @@ public static class SqliteSchemaInitializer
 
                 foreach (var sql in step.Statements)
                 {
+                    if (preMergeBranchSix && sql == AddInputAcceptancesActionToolsSuppressedColumnSql)
+                    {
+                        continue;
+                    }
+
                     await ExecuteAsync(connection, transaction, sql, ct).ConfigureAwait(false);
                 }
 
@@ -528,6 +547,23 @@ public static class SqliteSchemaInitializer
         command.Transaction = transaction;
         var value = await command.ExecuteScalarAsync(ct).ConfigureAwait(false);
         return Convert.ToInt32(value, CultureInfo.InvariantCulture);
+    }
+
+    private static async Task<bool> ColumnExistsAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        string table,
+        string column,
+        CancellationToken ct
+    )
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT COUNT(*) FROM pragma_table_info($table) WHERE name = $column;";
+        command.Transaction = transaction;
+        _ = command.Parameters.AddWithValue("$table", table);
+        _ = command.Parameters.AddWithValue("$column", column);
+        var value = await command.ExecuteScalarAsync(ct).ConfigureAwait(false);
+        return Convert.ToInt64(value, CultureInfo.InvariantCulture) > 0;
     }
 
     private static async Task ExecuteAsync(
