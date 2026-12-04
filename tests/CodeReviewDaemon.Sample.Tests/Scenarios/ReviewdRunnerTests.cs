@@ -5602,7 +5602,7 @@ public sealed class ReviewdRunnerTests
                 _ =>
                     Json(
                         Transcript(
-                            prompts.SelectMany(prompt => new[] { ("User", prompt), ("Assistant", "Done.") }).ToArray()
+                            [.. prompts.SelectMany(prompt => new[] { ("User", prompt), ("Assistant", "Done.") })]
                         )
                     )
             )
