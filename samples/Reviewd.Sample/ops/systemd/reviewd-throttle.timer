@@ -1,0 +1,10 @@
+[Unit]
+Description=Reviewd fleet slow mode check every 2 minutes
+
+[Timer]
+OnCalendar=*:0/2
+AccuracySec=10s
+Unit=reviewd-throttle.service
+
+[Install]
+WantedBy=timers.target

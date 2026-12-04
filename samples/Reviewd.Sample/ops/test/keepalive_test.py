@@ -2,6 +2,7 @@
 """Tests for the selection check inside ops/keepalive.sh (the Python between << 'PY' and PY), run as keep-alive runs it.
   python3 samples/Reviewd.Sample/ops/test/keepalive_test.py"""
 import contextlib
+import datetime
 import hashlib
 import io
 import json
@@ -47,7 +48,8 @@ class SelectionCheck(unittest.TestCase):
         db.close()
         # Run in-process with keep-alive's arguments; the check ends with sys.exit() or by falling off the end.
         argv, out, scope = sys.argv, io.StringIO(), {"__name__": "__main__"}
-        sys.argv = ["-", str(self.root / "reviews.db"), str(self.root / "selection.json"), str(self.root / "logs")]
+        sys.argv = ["-", str(self.root / "reviews.db"), str(self.root / "selection.json"), str(self.root / "logs"),
+                    str(self.root / "ADMISSION-SLOW")]
         try:
             with contextlib.redirect_stdout(out), contextlib.suppress(SystemExit):
                 exec(compile(CHECK, "keepalive.sh", "exec"), scope)
@@ -83,6 +85,19 @@ class SelectionCheck(unittest.TestCase):
         self.assertEqual(self.state(text, IDLE, [legacy]), "running")
 
     def test_an_empty_selection_is_finished(self):
+        self.assertEqual(self.state(selection(), IDLE), "finished")
+
+    def test_a_finished_selection_in_slow_mode_reports_the_end_so_nothing_picks(self):
+        text, now = selection("1"), datetime.datetime.now(datetime.timezone.utc)
+        queue = ("reviewd/batch-queue/w", {"schemaVersion": 2, "idle": digest(text), "entries": []})
+        end = now + datetime.timedelta(minutes=30)
+        (self.root / "ADMISSION-SLOW").write_text(f"{end:%Y-%m-%dT%H:%M:%SZ}\t3 upstream 429/503 (dev.azure.com)\n")
+        self.assertEqual(self.state(text, IDLE, [queue]), f"upstream slow mode until {end:%Y-%m-%dT%H:%M:%SZ}")
+        self.assertEqual(self.state(text, REVIEWING), "running")
+        # An ended or unreadable slow mode is finished again.
+        (self.root / "ADMISSION-SLOW").write_text(f"{now - datetime.timedelta(minutes=1):%Y-%m-%dT%H:%M:%SZ}\tx\n")
+        self.assertEqual(self.state(selection(), IDLE), "finished")
+        (self.root / "ADMISSION-SLOW").write_text("garbage\n")
         self.assertEqual(self.state(selection(), IDLE), "finished")
 
     def test_no_scheduling_line_is_unknown(self):

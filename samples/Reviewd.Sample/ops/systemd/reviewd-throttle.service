@@ -1,0 +1,8 @@
+[Unit]
+Description=Reviewd fleet slow mode: write ADMISSION-SLOW while ADO or Bluebird answer 429/503
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.local/share/lmdotnettools-review-daemon/reviewd/bin/doctor.py throttle
+Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+TimeoutStartSec=3min

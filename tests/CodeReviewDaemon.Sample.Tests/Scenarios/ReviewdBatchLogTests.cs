@@ -158,6 +158,97 @@ public sealed class ReviewdBatchLogTests : IDisposable
         batch.Runs.Should().Equal("1:fresh", "2:fresh");
     }
 
+    // Fleet slow mode: while ADMISSION-SLOW names a time ahead (ADO or Bluebird answering 429/503), a new PR starts
+    // only when none of this batch's reviews runs, though a retained owner still resumes. Start and end log once.
+    [Fact]
+    public async Task Slow_mode_holds_new_prs_beside_a_running_review_resumes_owners_and_lifts_on_time()
+    {
+        using var batch = new BatchFixture(0, 1);
+        batch.WatchDelay = batch.LiveTick;
+        batch.PutAttempt(
+            "1",
+            new JsonObject
+            {
+                ["slot"] = 1,
+                ["stage"] = "review-running",
+                ["reviewInputId"] = "original",
+                ["mergeSha"] = new string('b', 40),
+            }
+        );
+        batch.SlowUntil(batch.Now.AddMinutes(30));
+        var resumed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thirdStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        batch.OnRunPrAsync = async pr =>
+        {
+            switch (pr)
+            {
+                case "1":
+                    resumed.TrySetResult();
+                    await release.Task;
+                    break;
+                case "2":
+                    // New PR 2 took slot 0 first; owner PR 1 resumes on slot 1 while it runs.
+                    await resumed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                    secondDone.TrySetResult();
+                    break;
+                default:
+                    thirdStarted.TrySetResult();
+                    break;
+            }
+        };
+
+        var schedule = batch.RunLiveAsync();
+        await secondDone.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await batch.AfterTicks(8);
+        batch.Runs.Should().BeEquivalentTo(["2:fresh", "1:resume"], "PR 3 waits while PR 1 runs");
+        batch.AdvanceSeconds(31 * 60);
+        await thirdStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        release.Task.IsCompleted.Should().BeFalse("PR 3 started beside PR 1 once slow mode ended");
+        release.SetResult();
+        batch.Cancellation.Cancel();
+        await schedule;
+
+        batch.RunSlots.Should().Contain([("2", 0), ("1", 1), ("3", 0)]);
+        Count(_out.ToString(), "Upstream slow mode until ").Should().Be(1);
+        Count(_out.ToString(), "Upstream slow mode ended").Should().Be(1);
+    }
+
+    // Slow mode with nothing running: of three free slots across two repos, one pass starts one new PR, and each next
+    // PR starts only once the one before it finishes.
+    [Fact]
+    public async Task Slow_mode_starts_one_new_pr_at_a_time_across_the_free_slots_of_every_repo()
+    {
+        const string other = "org/project/Other";
+        using var batch = new BatchFixture(0, 1);
+        batch.WatchDelay = batch.LiveTick;
+        var lanes = BatchFixture.Lanes(0, 1);
+        lanes[other] = new JsonArray(JsonValue.Create(0));
+        batch.Select(lanes, (BatchFixture.Repo, "1", 'a'), (BatchFixture.Repo, "2", 'a'), (other, "5", 'a'));
+        batch.SlowUntil(batch.Now.AddMinutes(30));
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        batch.OnRunPrAsync = _ => release.Task;
+        int Started()
+        {
+            lock (batch.Runs)
+            {
+                return batch.Runs.Count;
+            }
+        }
+
+        var schedule = batch.RunLiveAsync();
+        await batch.UntilAsync(() => Started() >= 1);
+        await batch.AfterTicks(8);
+        Started().Should().Be(1, "a slowed batch starts a new PR only while none of its reviews runs");
+        release.SetResult();
+        await batch.UntilAsync(() => Started() == 3);
+        batch.Cancellation.Cancel();
+        await schedule;
+
+        batch.Runs.Should().BeEquivalentTo(["1:fresh", "2:fresh", "5:fresh"]);
+    }
+
     // A lock file this user cannot open yet is retried like a lease another batch holds: once per distinct error,
     // and scheduling starts only once the lease is held. Cancellation still ends the wait.
     [Fact]
