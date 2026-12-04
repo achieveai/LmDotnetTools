@@ -630,9 +630,28 @@ class Throttle(unittest.TestCase):
         kept = doctor.recent([line(6), line(5), line(1), "not json", "[]", "{}"], NOW - doctor.THROTTLE_WINDOW)
         self.assertEqual(kept, [line(5), line(1)])
 
+    def test_a_from_file_counts_only_its_last_five_minutes_like_the_gateway_tail(self):
+        def file(minutes_ago):
+            stamp = datetime.datetime.now(datetime.timezone.utc) - minutes(minutes_ago)
+            path = self.root / f"gateway-{minutes_ago}.log"
+            path.write_text("".join(json.dumps({"timestamp": f"{stamp:%Y-%m-%dT%H:%M:%S.%fZ}", "fields": {
+                "message": "proxy_response_evaluation", "dest": "agency.internal", "status": 503}}) + "\n"
+                for _ in range(3)))
+            return str(path)
+        slow = doctor.SLOW_FILE
+        doctor.SLOW_FILE = self.slow
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(doctor.main(["doctor.py", "throttle", "--from", file(10)]), 0)
+                self.assertFalse(self.slow.exists())
+                self.assertEqual(doctor.main(["doctor.py", "throttle", "--from", file(1)]), 0)
+        finally:
+            doctor.SLOW_FILE = slow
+        self.assertTrue(self.slow.exists())
+
     def test_a_gateway_read_that_fails_exits_1_and_leaves_slow_mode_as_it_is(self):
         class Hung(FakeProbe):
-            def gateway_lines(self, now):
+            def gateway_lines(self):
                 raise subprocess.TimeoutExpired("docker", 120)
         self.slow.write_text("2026-10-21T12:30:00Z\tearlier\n")
         probe, slow = doctor.Probe, doctor.SLOW_FILE

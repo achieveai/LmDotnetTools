@@ -9,7 +9,7 @@ could not fix, plus one daily digest. Run by reviewd-doctor.timer every 15 minut
                                forget a PR's failures and resets and restart its age clock, so the next pick
                                reviews it again (exit 3 when it had no released attempt to restart the clock on)
   doctor.py throttle [--from <file>]
-                               fleet slow mode: when the gateway's last 5 min (or the file's lines) hold 3 or more
+                               fleet slow mode: when the last 5 min of the gateway's log (or the file) hold 3 or more
                                ADO or Bluebird 429/503 answers, write $ROOT/ADMISSION-SLOW. Run by
                                reviewd-throttle.timer every 2 minutes. Exit 1 when the gateway log cannot be read.
 
@@ -75,8 +75,9 @@ SLOW_FOR = datetime.timedelta(minutes=30)
 THROTTLED = 3
 THROTTLE_WINDOW = datetime.timedelta(minutes=5)
 GATEWAY = "lmdotnettools-gateway-gateway-1"
-# About 20 minutes of gateway log at December 2026 rates (20,000 lines took 19 minutes).
-GATEWAY_TAIL = 50000
+# About 14 minutes of gateway log at December 2026 rates (50,000 lines held 70 minutes), well over the 5-minute
+# window. 50,000 took up to 13 s and 600 MB a run.
+GATEWAY_TAIL = 10000
 
 
 def ts(value):
@@ -168,11 +169,11 @@ class Probe:
         except OSError:
             return 0
 
-    def gateway_lines(self, now):
-        """The gateway's log lines of the THROTTLE_WINDOW before now. `docker logs --since` reads the whole unrotated
-        log from its start (over a minute); a GATEWAY_TAIL tail takes about a second."""
-        return recent(subprocess.run(["docker", "logs", "--tail", str(GATEWAY_TAIL), GATEWAY], capture_output=True,
-                                     text=True, timeout=120).stdout.splitlines(), now - THROTTLE_WINDOW)
+    def gateway_lines(self):
+        """The gateway's last GATEWAY_TAIL log lines. `docker logs --since` reads the whole unrotated log from its
+        start (over a minute); a GATEWAY_TAIL tail takes about a second."""
+        return subprocess.run(["docker", "logs", "--tail", str(GATEWAY_TAIL), GATEWAY], capture_output=True,
+                              text=True, timeout=120).stdout.splitlines()
 
 
 ATTEMPTS = ("reviewd/review-run/", "reviewd/review-attempt/", "reviewd/attempt-history/")
@@ -749,13 +750,14 @@ def main(argv):
     if command == "throttle":
         source = argv[argv.index("--from") + 1] if "--from" in argv[:-1] else None
         try:
-            lines = Path(source).read_text().splitlines() if source else probe.gateway_lines(now)
+            lines = Path(source).read_text().splitlines() if source else probe.gateway_lines()
         except (OSError, subprocess.SubprocessError) as error:
             # ADMISSION-SLOW stays as it is: a held end still runs out, and no new one starts on no evidence.
             record({"key": "fleet:slow-mode:", "error": f"{type(error).__name__}: {error}"[:300]})
             print(f"could not read the gateway log: {type(error).__name__}: {error}", file=sys.stderr)
             return 1
-        throttle(now, lines)
+        # A file counts only its last 5 minutes too, so a saved old log cannot start slow mode on stale evidence.
+        throttle(now, recent(lines, now - THROTTLE_WINDOW))
         return 0
     if command == "tick":
         return tick(now, probe, dry_run="--dry-run" in argv)
