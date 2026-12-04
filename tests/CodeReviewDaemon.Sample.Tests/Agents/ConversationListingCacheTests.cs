@@ -85,6 +85,20 @@ public class ConversationListingCacheTests
             .Should()
             .Be(new S2SConversationMatch("fresh", "p", true));
         (await client.GetClientToolsDisabledAsync("t2", CancellationToken.None)).Should().BeNull();
+
+        // A preview write shows in the copy too, and a later title-only write keeps it.
+        await client.UpdateMetadataAsync(fresh, "Nova-17", "head cccccccc", CancellationToken.None);
+        await client.UpdateMetadataAsync(fresh, "Nova-17", null, CancellationToken.None);
+        (
+            await client.FindConversationAsync(
+                (title, preview) => title == "Nova-17" && preview == "head cccccccc",
+                "ws",
+                "m",
+                CancellationToken.None
+            )
+        )
+            .Should()
+            .Be(new S2SConversationMatch("fresh", "p", true));
         handler.CountRequests("/api/conversations?").Should().Be(1);
     }
 

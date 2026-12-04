@@ -8825,13 +8825,10 @@ public sealed class ReviewdRunnerTests
         // The head a conversation was stamped for is in its preview, or in an older runner's title.
         foreach (var (head, stamped) in new[] { ('b', "new"), ('a', "old"), ('c', null) })
         {
-            (
-                await FindAsync(
-                    (title, preview) => ReviewRunner.IsStampedFor(title, preview, "Nova", "17", new string(head, 40))
-                )
-            )
-                ?.ThreadId.Should()
-                .Be(stamped);
+            var found = await FindAsync(
+                (title, preview) => ReviewRunner.IsStampedFor(title, preview, "Nova", "17", new string(head, 40))
+            );
+            (found?.ThreadId).Should().Be(stamped);
         }
     }
 
