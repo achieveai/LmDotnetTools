@@ -624,6 +624,27 @@ class Throttle(unittest.TestCase):
         self.slow.write_text("garbage\n")
         self.assertEqual(self.throttle(NOW - minutes(10), *three), NOW + minutes(20))
 
+    def test_only_lines_stamped_in_the_last_five_minutes_of_the_gateway_tail_count(self):
+        def line(minutes_ago):
+            return json.dumps({"timestamp": f"{NOW - minutes(minutes_ago):%Y-%m-%dT%H:%M:%S.%fZ}", "fields": {}})
+        kept = doctor.recent([line(6), line(5), line(1), "not json", "[]", "{}"], NOW - doctor.THROTTLE_WINDOW)
+        self.assertEqual(kept, [line(5), line(1)])
+
+    def test_a_gateway_read_that_fails_exits_1_and_leaves_slow_mode_as_it_is(self):
+        class Hung(FakeProbe):
+            def gateway_lines(self, now):
+                raise subprocess.TimeoutExpired("docker", 120)
+        self.slow.write_text("2026-10-21T12:30:00Z\tearlier\n")
+        probe, slow = doctor.Probe, doctor.SLOW_FILE
+        doctor.Probe, doctor.SLOW_FILE = Hung, self.slow
+        try:
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(doctor.main(["doctor.py", "throttle"]), 1)
+        finally:
+            doctor.Probe, doctor.SLOW_FILE = probe, slow
+        self.assertIn("TimeoutExpired", err.getvalue())
+        self.assertEqual(self.slow.read_text(), "2026-10-21T12:30:00Z\tearlier\n")
+
 
 if __name__ == "__main__":
     unittest.main()

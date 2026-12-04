@@ -215,6 +215,40 @@ public sealed class ReviewdBatchLogTests : IDisposable
         Count(_out.ToString(), "Upstream slow mode ended").Should().Be(1);
     }
 
+    // Slow mode with nothing running: of three free slots across two repos, one pass starts one new PR, and each next
+    // PR starts only once the one before it finishes.
+    [Fact]
+    public async Task Slow_mode_starts_one_new_pr_at_a_time_across_the_free_slots_of_every_repo()
+    {
+        const string other = "org/project/Other";
+        using var batch = new BatchFixture(0, 1);
+        batch.WatchDelay = batch.LiveTick;
+        var lanes = BatchFixture.Lanes(0, 1);
+        lanes[other] = new JsonArray(JsonValue.Create(0));
+        batch.Select(lanes, (BatchFixture.Repo, "1", 'a'), (BatchFixture.Repo, "2", 'a'), (other, "5", 'a'));
+        batch.SlowUntil(batch.Now.AddMinutes(30));
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        batch.OnRunPrAsync = _ => release.Task;
+        int Started()
+        {
+            lock (batch.Runs)
+            {
+                return batch.Runs.Count;
+            }
+        }
+
+        var schedule = batch.RunLiveAsync();
+        await batch.UntilAsync(() => Started() >= 1);
+        await batch.AfterTicks(8);
+        Started().Should().Be(1, "a slowed batch starts a new PR only while none of its reviews runs");
+        release.SetResult();
+        await batch.UntilAsync(() => Started() == 3);
+        batch.Cancellation.Cancel();
+        await schedule;
+
+        batch.Runs.Should().BeEquivalentTo(["1:fresh", "2:fresh", "5:fresh"]);
+    }
+
     // A lock file this user cannot open yet is retried like a lease another batch holds: once per distinct error,
     // and scheduling starts only once the lease is held. Cancellation still ends the wait.
     [Fact]

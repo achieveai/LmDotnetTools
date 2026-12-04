@@ -11,7 +11,7 @@ could not fix, plus one daily digest. Run by reviewd-doctor.timer every 15 minut
   doctor.py throttle [--from <file>]
                                fleet slow mode: when the gateway's last 5 min (or the file's lines) hold 3 or more
                                ADO or Bluebird 429/503 answers, write $ROOT/ADMISSION-SLOW. Run by
-                               reviewd-throttle.timer every 2 minutes.
+                               reviewd-throttle.timer every 2 minutes. Exit 1 when the gateway log cannot be read.
 
 It launches no reviews and keeps no review state. It reads each install's database and logs, and acts only through
 that install's own bin/ scripts or systemctl. It never restarts the shared review host. Its memory (what it already
@@ -73,7 +73,10 @@ HOST_LOG_TAIL = 2 * 2**20
 SLOW_FILE = Path(os.environ.get("REVIEWD_SLOW_FILE") or ROOT / "ADMISSION-SLOW")
 SLOW_FOR = datetime.timedelta(minutes=30)
 THROTTLED = 3
+THROTTLE_WINDOW = datetime.timedelta(minutes=5)
 GATEWAY = "lmdotnettools-gateway-gateway-1"
+# About 20 minutes of gateway log at December 2026 rates (20,000 lines took 19 minutes).
+GATEWAY_TAIL = 50000
 
 
 def ts(value):
@@ -165,10 +168,11 @@ class Probe:
         except OSError:
             return 0
 
-    def gateway_lines(self):
-        """The gateway's log lines of the last 5 minutes."""
-        return subprocess.run(["docker", "logs", "--since", "5m", GATEWAY], capture_output=True, text=True,
-                              timeout=120).stdout.splitlines()
+    def gateway_lines(self, now):
+        """The gateway's log lines of the THROTTLE_WINDOW before now. `docker logs --since` reads the whole unrotated
+        log from its start (over a minute); a GATEWAY_TAIL tail takes about a second."""
+        return recent(subprocess.run(["docker", "logs", "--tail", str(GATEWAY_TAIL), GATEWAY], capture_output=True,
+                                     text=True, timeout=120).stdout.splitlines(), now - THROTTLE_WINDOW)
 
 
 ATTEMPTS = ("reviewd/review-run/", "reviewd/review-attempt/", "reviewd/attempt-history/")
@@ -668,6 +672,19 @@ def report_readmit(store, pr, now, root=None):
     return 1
 
 
+def recent(lines, since):
+    """The JSON log lines stamped at or after since."""
+    kept = []
+    for line in lines:
+        try:
+            stamp = ts(json.loads(line).get("timestamp"))
+        except (ValueError, AttributeError):
+            continue
+        if stamp and stamp >= since:
+            kept.append(line)
+    return kept
+
+
 def throttled_hosts(lines):
     """One host per 429/503 answer from ADO or Bluebird in the gateway's proxy log lines. ADO's telemetry host
     (dc.services.visualstudio.com) is not ADO's quota, so it does not count."""
@@ -731,7 +748,14 @@ def main(argv):
         return check(now, probe)
     if command == "throttle":
         source = argv[argv.index("--from") + 1] if "--from" in argv[:-1] else None
-        throttle(now, Path(source).read_text().splitlines() if source else probe.gateway_lines())
+        try:
+            lines = Path(source).read_text().splitlines() if source else probe.gateway_lines(now)
+        except (OSError, subprocess.SubprocessError) as error:
+            # ADMISSION-SLOW stays as it is: a held end still runs out, and no new one starts on no evidence.
+            record({"key": "fleet:slow-mode:", "error": f"{type(error).__name__}: {error}"[:300]})
+            print(f"could not read the gateway log: {type(error).__name__}: {error}", file=sys.stderr)
+            return 1
+        throttle(now, lines)
         return 0
     if command == "tick":
         return tick(now, probe, dry_run="--dry-run" in argv)
