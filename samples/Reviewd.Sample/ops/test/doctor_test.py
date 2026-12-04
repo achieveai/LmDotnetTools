@@ -115,6 +115,18 @@ class Checks(unittest.TestCase):
         self.assertEqual(kinds(found), ["no-pick"])
         self.assertEqual(found[0]["fix"], "run-keepalive")
 
+    def test_no_pick_during_slow_mode_is_not_a_missing_pick(self):
+        install = make_install(self.root, batch_log=FINISHED, keepalive_log=picked(NOW - minutes(70)))
+        memory, slow, file = {}, doctor.SLOW_FILE, Path(self.root) / "ADMISSION-SLOW"
+        doctor.SLOW_FILE = file
+        try:
+            file.write_text("2026-10-21T12:20:00Z\t3 upstream 429/503 (dev.azure.com)\n")
+            self.check(install, memory)
+            self.assertEqual(self.check(install, memory, NOW + minutes(15)), [], "keep-alive picks nothing on purpose")
+            self.assertEqual(kinds(self.check(install, memory, NOW + minutes(20))), ["no-pick"])
+        finally:
+            doctor.SLOW_FILE = slow
+
     def test_a_pick_whose_pr_pick_failed_does_not_count_as_a_pick(self):
         # pick.sh exits 0 even when pr pick fails; only its "pick exit=0" line makes a pick.
         install = make_install(self.root, batch_log=FINISHED,
@@ -576,6 +588,41 @@ class Ticks(unittest.TestCase):
         self.assertIn("vgbackend#5787379 (head abcdef12)", text)
         self.assertNotIn("5700000", text, "a quarantine older than a week is not listed")
         self.assertIn("doctor.py readmit", text)
+
+
+class Throttle(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / "logs").mkdir()
+        self.home = doctor.HOME
+        doctor.HOME = self.root
+        self.slow = self.root / "ADMISSION-SLOW"
+
+    def tearDown(self):
+        doctor.HOME = self.home
+        self.tmp.cleanup()
+
+    def throttle(self, now, *answers):
+        lines = [json.dumps({"fields": {"message": "proxy_response_evaluation", "dest": dest, "status": status}})
+                 for dest, status in answers]
+        with contextlib.redirect_stdout(io.StringIO()):
+            return doctor.throttle(now, lines + ["not json"], self.slow)
+
+    def test_three_ado_or_bluebird_429_or_503_set_slow_mode_whose_end_only_moves_later(self):
+        # Two, a 500 and ADO's telemetry host are not throttling.
+        telemetry = [("dc.services.visualstudio.com", 429)] * 5
+        self.assertIsNone(self.throttle(NOW, ("dev.azure.com", 429), ("agency.internal", 503),
+                                        ("dev.azure.com", 500), *telemetry))
+        self.assertFalse(self.slow.exists())
+        three = [("dev.azure.com", 429), ("o365exchange.visualstudio.com", 429), ("agency.internal", 503)]
+        self.assertEqual(self.throttle(NOW, *three), NOW + doctor.SLOW_FOR)
+        self.assertEqual(self.slow.read_text(), "2026-10-21T12:30:00Z\t3 upstream 429/503 "
+                         "(agency.internal, dev.azure.com, o365exchange.visualstudio.com)\n")
+        # A run that would end sooner keeps the later end; an unreadable file is replaced.
+        self.assertEqual(self.throttle(NOW - minutes(10), *three), NOW + doctor.SLOW_FOR)
+        self.slow.write_text("garbage\n")
+        self.assertEqual(self.throttle(NOW - minutes(10), *three), NOW + minutes(20))
 
 
 if __name__ == "__main__":

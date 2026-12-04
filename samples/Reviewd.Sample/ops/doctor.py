@@ -8,6 +8,10 @@ could not fix, plus one daily digest. Run by reviewd-doctor.timer every 15 minut
   doctor.py readmit <store, e.g. viva-glint, or NOVA> <PR id>
                                forget a PR's failures and resets and restart its age clock, so the next pick
                                reviews it again (exit 3 when it had no released attempt to restart the clock on)
+  doctor.py throttle [--from <file>]
+                               fleet slow mode: when the gateway's last 5 min (or the file's lines) hold 3 or more
+                               ADO or Bluebird 429/503 answers, write $ROOT/ADMISSION-SLOW. Run by
+                               reviewd-throttle.timer every 2 minutes.
 
 It launches no reviews and keeps no review state. It reads each install's database and logs, and acts only through
 that install's own bin/ scripts or systemctl. It never restarts the shared review host. Its memory (what it already
@@ -64,6 +68,12 @@ LOW_DISK_GB = 150
 NO_REVIEWS = datetime.timedelta(hours=1)
 STALL_KEY = "fleet:no-reviews:"
 HOST_LOG_TAIL = 2 * 2**20
+# Fleet slow mode. Every store shares one ADO and one Bluebird quota. While they answer 429/503, each batch starts a
+# new review only when none of its own runs (ReviewBatch reads this file), and keep-alive does not pick.
+SLOW_FILE = Path(os.environ.get("REVIEWD_SLOW_FILE") or ROOT / "ADMISSION-SLOW")
+SLOW_FOR = datetime.timedelta(minutes=30)
+THROTTLED = 3
+GATEWAY = "lmdotnettools-gateway-gateway-1"
 
 
 def ts(value):
@@ -154,6 +164,11 @@ class Probe:
                 return source.read().count(b"PaymentRequired")
         except OSError:
             return 0
+
+    def gateway_lines(self):
+        """The gateway's log lines of the last 5 minutes."""
+        return subprocess.run(["docker", "logs", "--since", "5m", GATEWAY], capture_output=True, text=True,
+                              timeout=120).stdout.splitlines()
 
 
 ATTEMPTS = ("reviewd/review-run/", "reviewd/review-attempt/", "reviewd/attempt-history/")
@@ -266,8 +281,9 @@ def problems(f, now, memory):
     elif not f["finished"] and not working and now - ts(seen["since"]) >= NO_PROGRESS:
         add("no-progress", f"no scheduling progress since {seen['since'][:16]}Z; last: "
             f"{f['last_line'][:160] or 'no scheduling line yet'}", "restart-batch")
+    # In fleet slow mode keep-alive picks nothing on purpose.
     if (f["finished"] and now - ts(seen["since"]) >= PICK_GRACE
-            and (f["last_pick"] is None or now - f["last_pick"] >= NO_PICK)):
+            and (f["last_pick"] is None or now - f["last_pick"] >= NO_PICK) and (slow_until() or now) <= now):
         add("no-pick", "selection finished but no new pick for over 50 min", "run-keepalive")
     for owner in f["owners"]:
         active = any(word in owner["reaper"] for word in ACTIVE)
@@ -652,6 +668,49 @@ def report_readmit(store, pr, now, root=None):
     return 1
 
 
+def throttled_hosts(lines):
+    """One host per 429/503 answer from ADO or Bluebird in the gateway's proxy log lines. ADO's telemetry host
+    (dc.services.visualstudio.com) is not ADO's quota, so it does not count."""
+    hosts = []
+    for line in lines:
+        try:
+            fields = json.loads(line)["fields"]
+            dest = str(fields["dest"]).lower()
+        except (ValueError, KeyError, TypeError):
+            continue
+        if (fields.get("message") == "proxy_response_evaluation" and fields.get("status") in (429, 503)
+                and dest != "dc.services.visualstudio.com"
+                and (dest in ("dev.azure.com", "agency.internal") or dest.endswith((".dev.azure.com",
+                                                                                     ".visualstudio.com")))):
+            hosts.append(dest)
+    return hosts
+
+
+def slow_until(path=None):
+    """The end ADMISSION-SLOW names, or None when it is missing or unreadable."""
+    try:
+        return ts(Path(path or SLOW_FILE).read_text().split("\t", 1)[0].strip())
+    except OSError:
+        return None
+
+
+def throttle(now, lines, path=None):
+    """Fleet slow mode: THROTTLED or more 429/503 answers set ADMISSION-SLOW to "<UTC until><tab><why>", until now +
+    SLOW_FOR. The end only ever moves later. Fewer answers change nothing: the file simply expires."""
+    path = Path(path or SLOW_FILE)
+    hosts = throttled_hosts(lines)
+    if len(hosts) < THROTTLED:
+        return None
+    until = max(now + SLOW_FOR, slow_until(path) or now).astimezone(datetime.timezone.utc)
+    why = f"{len(hosts)} upstream 429/503 ({', '.join(sorted(set(hosts)))})"
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(f"{until:%Y-%m-%dT%H:%M:%SZ}\t{why}\n")
+    tmp.replace(path)
+    record({"key": "fleet:slow-mode:", "until": f"{until:%Y-%m-%dT%H:%M:%SZ}", "detail": why})
+    print(f"slow mode until {until:%Y-%m-%dT%H:%M:%SZ}: {why}")
+    return until
+
+
 def check(now, probe, root=None):
     """Read-only: prints every problem; exit 1 if any."""
     install_found, _, stall = survey(now, probe, load_state()["memory"], root)
@@ -670,6 +729,10 @@ def main(argv):
         return report_readmit(argv[2], argv[3], now)
     if command == "check":
         return check(now, probe)
+    if command == "throttle":
+        source = argv[argv.index("--from") + 1] if "--from" in argv[:-1] else None
+        throttle(now, Path(source).read_text().splitlines() if source else probe.gateway_lines())
+        return 0
     if command == "tick":
         return tick(now, probe, dry_run="--dry-run" in argv)
     if command == "digest":

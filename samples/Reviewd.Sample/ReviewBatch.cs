@@ -89,6 +89,7 @@ internal static class ReviewBatch
                 EnsureNoDaemon,
                 (delay, cancellation) => Task.Delay(delay, cancellation),
                 () => DateTimeOffset.UtcNow,
+                SlowFilePath,
                 untilIdle: false,
                 token
             );
@@ -402,6 +403,40 @@ internal static class ReviewBatch
     // How often a running batch rereads the selection and looks for a free slot.
     internal static readonly TimeSpan Tick = TimeSpan.FromSeconds(5);
 
+    // Fleet slow mode: doctor.py throttle writes "<UTC until>\t<why>" here while ADO or Bluebird answer 429/503. Every
+    // batch on the host shares their quota, so until then each starts a new review only when none of its own runs, and
+    // keep-alive picks nothing.
+    internal static readonly string SlowFilePath = Environment.GetEnvironmentVariable("REVIEWD_SLOW_FILE")
+        is { Length: > 0 } slowFile
+        ? Path.GetFullPath(slowFile)
+        : Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            ".local",
+            "share",
+            "lmdotnettools-review-daemon",
+            "ADMISSION-SLOW"
+        );
+
+    /// <summary>The slow-mode end the file at <paramref name="path" /> names, or null when it is missing or unreadable.</summary>
+    internal static DateTimeOffset? SlowUntil(string path)
+    {
+        try
+        {
+            return DateTimeOffset.TryParse(
+                File.ReadAllText(path).Split('\t', 2)[0].Trim(),
+                System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.AssumeUniversal,
+                out var until
+            )
+                ? until
+                : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
     /// <summary>
     /// Runs the batch from one saved queue per workspace (<see cref="QueueKey"/>). Each pass merges the latest
     /// selection into the queue and starts queued PRs on the lowest free slots of their repo, so a picked PR never
@@ -419,6 +454,7 @@ internal static class ReviewBatch
         Action checkProducer,
         Func<TimeSpan, CancellationToken, Task> delay,
         Func<DateTimeOffset> now,
+        string slowFile,
         bool untilIdle,
         CancellationToken ct
     )
@@ -496,6 +532,8 @@ internal static class ReviewBatch
         string? mergeError = null;
         // The selection this batch last reported idle; reset once anything runs.
         string? reportedIdle = null;
+        // Set while the slow-mode file (slowFile) names a time still ahead: see SlowFilePath.
+        DateTimeOffset? slowUntil = null;
         try
         {
             do
@@ -996,6 +1034,17 @@ internal static class ReviewBatch
         async Task AdmitAsync(CancellationTokenSource source)
         {
             var nowSeconds = now().ToUnixTimeSeconds();
+            var slow = SlowUntil(slowFile) is { } until && until > now() ? until : (DateTimeOffset?)null;
+            if (slow.HasValue != slowUntil.HasValue)
+            {
+                Console.WriteLine(
+                    slow is { } end
+                        ? $"Upstream slow mode until {end:u}: ADO or Bluebird is throttling; a new review starts only while none runs here."
+                        : "Upstream slow mode ended; every free slot admits again."
+                );
+            }
+
+            slowUntil = slow;
             var busy = running.Values.Select(value => value.Entry).ToHashSet(ReferenceEqualityComparer.Instance);
             var all = state!["entries"]!.AsArray().Select(entry => entry!.AsObject()).ToList();
             var entries = all.Where(entry => !busy.Contains(entry)).ToList();
@@ -1092,6 +1141,11 @@ internal static class ReviewBatch
                     {
                         // A retained owner's slot waits for it, even through its backoff.
                         next = Due(owner) ? owner : null;
+                    }
+                    else if (slowUntil is not null && running.Count > 0)
+                    {
+                        // Slow mode: a new PR waits while any review of this batch runs. Retained owners still resume.
+                        continue;
                     }
                     else
                     {
