@@ -5601,9 +5601,9 @@ public sealed class ReviewdRunnerTests
                     && request.RequestUri!.AbsolutePath == "/api/conversations/thread/messages",
                 _ =>
                     Json(
-                        Transcript(
-                            [.. prompts.SelectMany(prompt => new[] { ("User", prompt), ("Assistant", "Done.") })]
-                        )
+                        Transcript([
+                            .. prompts.SelectMany(prompt => new[] { ("User", prompt), ("Assistant", "Done.") }),
+                        ])
                     )
             )
             .OnAsync(
