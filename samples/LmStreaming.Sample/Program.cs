@@ -324,12 +324,25 @@ try
     // The pool is reached through a lookup delegate rather than injected — the pool's own registration
     // resolves this singleton, so a direct dependency would close a DI construction cycle. The delegate
     // only runs when a subscription ends, long after both singletons exist.
+    // Transcript retention (ADR 0021) is off unless TranscriptMirror:RetentionDays is positive; unset, every
+    // transcript is kept, as ADR 0011 decided. Registered only when on, so the mirror's lookup finds none.
+    var transcriptRetentionDays = builder.Configuration.GetValue<int>(WorkspaceTranscriptRetention.RetentionDaysKey);
+    if (transcriptRetentionDays > 0)
+    {
+        _ = builder.Services.AddSingleton(sp => new WorkspaceTranscriptRetention(
+            sp.GetRequiredService<IWorkspaceFileBrowser>(),
+            transcriptRetentionDays,
+            sp.GetRequiredService<ILogger<WorkspaceTranscriptRetention>>()
+        ));
+    }
+
     _ = builder.Services.AddSingleton(sp => new WorkspaceTranscriptMirror(
         threadId => sp.GetRequiredService<MultiTurnAgentPool>().TryGet(threadId, out var agent) ? agent : null,
         sp.GetRequiredService<IConversationStore>(),
         sp.GetRequiredService<IWorkspaceFileBrowser>(),
         sp.GetRequiredService<ConversationDescendantScanner>(),
-        sp.GetRequiredService<ILoggerFactory>()
+        sp.GetRequiredService<ILoggerFactory>(),
+        retention: sp.GetService<WorkspaceTranscriptRetention>()
     ));
 
     // Mock provider host: eagerly-started in-process Kestrel app that the *-mock providers
