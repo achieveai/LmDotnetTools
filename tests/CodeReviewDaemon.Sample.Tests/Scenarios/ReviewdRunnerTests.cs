@@ -8418,6 +8418,69 @@ public sealed class ReviewdRunnerTests
         );
     }
 
+    // A host that aged a PR's conversation out of its store no longer lists it. The next review starts a new headless
+    // conversation and moves the binding to it, instead of failing every retry with "Reused conversation metadata was
+    // not found". A run still going on the lost conversation defers the review, as one on a continued thread does.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Runner_starts_a_new_conversation_when_the_host_no_longer_lists_the_bound_one(bool stillRunning)
+    {
+        var key = $"reviewd/pr-thread/{PrCommands.ParseRepo("org/project/Nova").NormalizedKey}/17";
+        SqliteKvStore? bindings = null;
+        await PassedOverThreadAsync(
+            handler =>
+                handler
+                    .OnJson(HttpMethod.Get, "/api/conversations?", "[]")
+                    .OnJson(
+                        HttpMethod.Get,
+                        "/api/conversations/prior/run-state",
+                        new JsonObject { ["isInProgress"] = stillRunning, ["currentRunId"] = null }.ToJsonString()
+                    ),
+            async store =>
+            {
+                bindings = store;
+                await store.SetAsync(key, "prior");
+            },
+            async (run, handler) =>
+            {
+                if (stillRunning)
+                {
+                    await FluentActions
+                        .Awaiting(() => run(null))
+                        .Should()
+                        .ThrowAsync<ReviewRunner.ReviewDeferredException>();
+                    handler
+                        .Requests.Should()
+                        .OnlyContain(r => r.Method == HttpMethod.Get, "nothing is claimed or sent");
+                    (await bindings!.GetAsync<string>(key)).Should().Be("prior");
+                    return;
+                }
+
+                (await FluentActions.Awaiting(() => run(null)).Should().ThrowAsync<InvalidOperationException>())
+                    .Which.Message.Should()
+                    .Contain("Errored");
+                JsonNode.Parse(
+                    handler
+                        .Requests.Should()
+                        .ContainSingle(r => r.Method == HttpMethod.Post && r.Uri.AbsolutePath == "/api/conversations")
+                        .Subject.Body!
+                )!["disableClientTools"]!
+                    .GetValue<bool>()
+                    .Should()
+                    .BeTrue();
+                handler
+                    .Requests.Where(r => r.Uri.AbsolutePath.EndsWith("/messages", StringComparison.Ordinal))
+                    .Select(r => r.Uri.AbsolutePath)
+                    .Should()
+                    .Equal("/api/conversations/fresh/messages");
+                (await bindings!.GetAsync<string>(key))
+                    .Should()
+                    .Be("fresh", "the next run must find the new conversation, not the lost one");
+            }
+        );
+    }
+
     // PR 17 on slot 2 whose only conversation is the legacy thread "prior", which a review passes over. A test registers
     // the prior thread's own routes first (the first matching route wins) and seeds the store; the shared routes then
     // let an admitted review start in "fresh", whose scripted input fails as Errored. `act` runs the review with the
