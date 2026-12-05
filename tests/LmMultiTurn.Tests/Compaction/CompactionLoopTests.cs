@@ -2424,10 +2424,8 @@ public class CompactionLoopTests
 
     private static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(5);
 
-    /// <summary>The save-wait budget these tests configure, and how far past it a completion may still come.</summary>
+    /// <summary>The save-wait budget these tests configure.</summary>
     private static readonly TimeSpan SaveBudget = TimeSpan.FromMilliseconds(200);
-
-    private static readonly TimeSpan SaveBudgetSlack = TimeSpan.FromMilliseconds(500);
 
     private static bool HasText(PersistedMessage row, string text) =>
         row.MessageType == nameof(TextMessage) && row.MessageJson.Contains($"\"{text}\"", StringComparison.Ordinal);
@@ -2552,17 +2550,18 @@ public class CompactionLoopTests
             logger: logger
         );
         h.Loop.IssuedSavesWaitBudget = SaveBudget;
+        var clock = new SaveWaitTestClock();
+        h.Loop.SaveWaitClock = clock;
         var probe = ProbeStoredTexts(h);
         try
         {
-            var completed = await h.RunAsync("start").WaitAsync(Watchdog);
+            var run = h.RunAsync("start");
+            // Held until the configured budget runs out on the test's clock, and not a moment less.
+            await clock.RunOutAsync(SaveBudget, probe, publishedBefore: 0, CancellationToken.None);
+            var completed = await run.WaitAsync(Watchdog);
 
             completed.IsError.Should().BeFalse(completed.ErrorMessage);
             var atFirst = probe.Published.Should().ContainSingle().Subject;
-            atFirst
-                .SinceWait.Should()
-                .BeGreaterThanOrEqualTo(SaveBudget)
-                .And.BeLessThan(SaveBudget + SaveBudgetSlack, "the wait ends at the configured budget");
             atFirst.Observed.Should().Equal(["start"]);
             logger.Entries.Count(e => e.Mentions(SaveWait.Unfinished)).Should().Be(1, "the run went ahead and said so");
 

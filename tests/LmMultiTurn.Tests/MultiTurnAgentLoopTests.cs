@@ -1164,9 +1164,6 @@ public class MultiTurnAgentLoopTests
     /// <summary>The save-wait budget these tests configure.</summary>
     private static readonly TimeSpan Budget = TimeSpan.FromMilliseconds(200);
 
-    /// <summary>How far past <see cref="Budget"/> a completion that waited it out may still come.</summary>
-    private static readonly TimeSpan BudgetSlack = TimeSpan.FromMilliseconds(500);
-
     private static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(5);
 
     [Fact]
@@ -1279,7 +1276,9 @@ public class MultiTurnAgentLoopTests
             logger: logger
         );
         loop.IssuedSavesWaitBudget.Should().Be(TimeSpan.FromSeconds(10), "a new loop waits up to 10 s by default");
-        loop.IssuedSavesWaitBudget = Budget;
+        // Time moves only when the test says so: the deadline is checked exactly, with no wall-clock bound.
+        var clock = new SaveWaitTestClock();
+        loop.SaveWaitClock = clock;
         var probe = new RunCompletionProbe<(RunStatus? Ledger, string? Lifecycle)>(
             loop,
             async c =>
@@ -1292,14 +1291,13 @@ public class MultiTurnAgentLoopTests
         var running = loop.RunAsync(cts.Token);
         try
         {
-            var first = await SaveWait.RunAsync(loop, "hi", cts.Token).WaitAsync(Watchdog, cts.Token);
+            var run = SaveWait.RunAsync(loop, "hi", cts.Token);
+            // Held until the default 10 s budget runs out, and not a moment less.
+            await clock.RunOutAsync(TimeSpan.FromSeconds(10), probe, publishedBefore: 0, cts.Token);
+            var first = await run.WaitAsync(Watchdog, cts.Token);
 
             first.IsError.Should().BeFalse(first.ErrorMessage);
             var atFirst = probe.Published.Should().ContainSingle().Subject;
-            atFirst
-                .SinceWait.Should()
-                .BeGreaterThanOrEqualTo(Budget)
-                .And.BeLessThan(Budget + BudgetSlack, "the wait ends at the configured budget");
             atFirst
                 .Observed.Should()
                 .Be(
@@ -1330,11 +1328,17 @@ public class MultiTurnAgentLoopTests
             logger.WarningCount(SaveWait.NotWaitingAgain).Should().Be(1, "the expired wait is not repeated");
             logger.WarningCount(SaveWait.Unfinished).Should().Be(1, "no second budget ran out");
 
-            // The held saves were never abandoned: once the store answers, every row lands in history order.
+            // The held saves were never abandoned: once the store answers, every row lands in history order,
+            // stamped when it was issued rather than when the held save let it through.
+            await Task.Delay(20, cts.Token);
+            var releasedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             store.Release();
             (await SaveWait.StoredTextsEventuallyAsync(store, ThreadId, 4, cts.Token))
                 .Should()
                 .Equal(["hi", "answer", "again", "answer"]);
+            (await inner.LoadMessagesAsync(ThreadId, cts.Token))
+                .Should()
+                .OnlyContain(r => r.Timestamp < releasedAt, "a queued row keeps the time it was issued");
         }
         finally
         {
@@ -1419,21 +1423,26 @@ public class MultiTurnAgentLoopTests
         }
     }
 
-    [Fact]
-    public async Task Stopping_a_run_that_skips_the_wait_behind_an_expired_one_never_reports_it_completed()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Stopping_a_run_that_skips_the_wait_behind_an_expired_one_never_reports_it_completed(
+        bool duringTheSkipWarning
+    )
     {
         // Once a wait has run out, later completions skip waiting while it is still unfinished. A stop that
-        // lands there must still stop the run.
+        // lands there, before the skip or while it is being logged, must still stop the run.
         const string ThreadId = "stopped-behind-expired-wait-thread";
         SetupMockAgentResponse([new TextMessage { Text = "answer", Role = Role.Assistant }]);
         var store = new AppendGateStore(new InMemoryConversationStore(), holds: IsAnswer);
         var logger = new CapturingLogger<MultiTurnAgentLoop>();
+        Action<string>? onLog = null;
         await using var loop = new MultiTurnAgentLoop(
             _mockAgent.Object,
             new FunctionRegistry(),
             ThreadId,
             store: store,
-            logger: logger
+            logger: new HookedLogger<MultiTurnAgentLoop>(logger, message => onLog?.Invoke(message))
         );
         loop.IssuedSavesWaitBudget = Budget;
         var probe = new RunCompletionProbe<bool>(loop, _ => Task.FromResult(true));
@@ -1445,14 +1454,28 @@ public class MultiTurnAgentLoopTests
             first.IsError.Should().BeFalse(first.ErrorMessage);
             probe.Published.Should().ContainSingle("the first run completed once its wait ran out");
 
-            // The next run's completion reaches its save wait with the first answer still held; the stop lands then.
+            // The next run's completion reaches its save wait with the first answer still held; the stop lands
+            // as it gets there, or while it logs that it skips the wait.
             var stopping = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var probing = loop.WaitingForIssuedSavesForTest;
-            loop.WaitingForIssuedSavesForTest = () =>
+            if (duringTheSkipWarning)
             {
-                probing?.Invoke();
-                _ = stopping.TrySetResult(loop.StopAsync(Watchdog));
-            };
+                onLog = message =>
+                {
+                    if (message.Contains(SaveWait.NotWaitingAgain, StringComparison.Ordinal))
+                    {
+                        _ = stopping.TrySetResult(loop.StopAsync(Watchdog));
+                    }
+                };
+            }
+            else
+            {
+                var probing = loop.WaitingForIssuedSavesForTest;
+                loop.WaitingForIssuedSavesForTest = () =>
+                {
+                    probing?.Invoke();
+                    _ = stopping.TrySetResult(loop.StopAsync(Watchdog));
+                };
+            }
             _ = Task.Run(() => SaveWait.RunAsync(loop, "again", cts.Token), cts.Token);
             await await stopping.Task.WaitAsync(cts.Token);
             try
@@ -1462,7 +1485,10 @@ public class MultiTurnAgentLoopTests
             catch (OperationCanceledException) { }
 
             probe.Published.Should().ContainSingle("a stopped run must not be reported completed");
-            logger.WarningCount(SaveWait.NotWaitingAgain).Should().Be(0, "the stop is seen before the skip");
+            logger
+                .WarningCount(SaveWait.NotWaitingAgain)
+                .Should()
+                .Be(duringTheSkipWarning ? 1 : 0, "a stop before the skip is seen before it is logged");
 
             store.Release();
             (await SaveWait.StoredTextsEventuallyAsync(store, ThreadId, 4, cts.Token))
@@ -1481,45 +1507,87 @@ public class MultiTurnAgentLoopTests
     {
         const string ThreadId = "rewait-after-expiry-thread";
         SetupMockAgentResponse([new TextMessage { Text = "answer", Role = Role.Assistant }]);
-        var store = new AppendGateStore(new InMemoryConversationStore(), holds: IsAnswer);
+        // Two gates: the inner one holds the first run's answer, the outer one the second run's.
+        var firstGate = new AppendGateStore(new InMemoryConversationStore(), holds: IsAnswer);
+        var holdSecond = false;
+        var secondGate = new AppendGateStore(firstGate, holds: row => Volatile.Read(ref holdSecond) && IsAnswer(row));
         var logger = new CapturingLogger<MultiTurnAgentLoop>();
         await using var loop = new MultiTurnAgentLoop(
             _mockAgent.Object,
             new FunctionRegistry(),
             ThreadId,
-            store: store,
+            store: secondGate,
             logger: logger
         );
+        var clock = new SaveWaitTestClock();
+        loop.SaveWaitClock = clock;
         loop.IssuedSavesWaitBudget = Budget;
         var probe = new RunCompletionProbe<IReadOnlyList<string>>(
             loop,
-            _ => SaveWait.StoredTextsAsync(store, ThreadId)
+            _ => SaveWait.StoredTextsAsync(firstGate, ThreadId)
         );
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         _ = loop.RunAsync(cts.Token);
         try
         {
-            var first = await SaveWait.RunAsync(loop, "hi", cts.Token).WaitAsync(Watchdog, cts.Token);
-            first.IsError.Should().BeFalse(first.ErrorMessage);
+            var run = SaveWait.RunAsync(loop, "hi", cts.Token);
+            await clock.RunOutAsync(Budget, probe, publishedBefore: 0, cts.Token);
+            (await run.WaitAsync(Watchdog, cts.Token)).IsError.Should().BeFalse();
             logger.WarningCount(SaveWait.Unfinished).Should().Be(1, "the first run's wait ran out");
 
             // The store answers, so the wait that ran out finishes with the held answer saved.
-            store.Release();
-            (await SaveWait.StoredTextsEventuallyAsync(store, ThreadId, 2, cts.Token)).Should().Equal(["hi", "answer"]);
+            firstGate.Release();
+            (await SaveWait.StoredTextsEventuallyAsync(firstGate, ThreadId, 2, cts.Token))
+                .Should()
+                .Equal(["hi", "answer"]);
 
-            var second = await SaveWait.RunAsync(loop, "again", cts.Token).WaitAsync(Watchdog, cts.Token);
+            // The second run's answer is held on its own gate. Its completion must start a fresh wait (a new
+            // timer) and publish only once that answer is saved; time never moves, so the wait cannot run out.
+            Volatile.Write(ref holdSecond, true);
+            run = SaveWait.RunAsync(loop, "again", cts.Token);
+            await secondGate.FirstHeld.WaitAsync(Watchdog, cts.Token);
+            await clock.NextTimerAsync(cts.Token).WaitAsync(Watchdog, cts.Token);
+            await Task.Delay(100, cts.Token);
+            probe.Published.Should().ContainSingle("the second completion waits while its answer is held");
+
+            secondGate.Release();
+            var second = await run.WaitAsync(Watchdog, cts.Token);
 
             second.IsError.Should().BeFalse(second.ErrorMessage);
             logger.WarningCount(SaveWait.NotWaitingAgain).Should().Be(0, "a wait that has finished is not skipped");
             probe
-                .Published[^1]
+                .Published.Should()
+                .HaveCount(2)
+                .And.Subject.Last()
                 .Observed.Should()
                 .Equal(["hi", "answer", "again", "answer"], "the completion waited for its own rows again");
         }
         finally
         {
-            store.Release();
+            firstGate.Release();
+            secondGate.Release();
             await cts.CancelAsync();
+        }
+    }
+
+    /// <summary>Passes every entry to <paramref name="inner"/>, then hands its rendered message to <paramref name="onLog"/>.</summary>
+    private sealed class HookedLogger<T>(ILogger<T> inner, Action<string> onLog) : ILogger<T>
+    {
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => inner.BeginScope(state);
+
+        public bool IsEnabled(LogLevel logLevel) => inner.IsEnabled(logLevel);
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter
+        )
+        {
+            inner.Log(logLevel, eventId, state, exception, formatter);
+            onLog(formatter(state, exception));
         }
     }
 

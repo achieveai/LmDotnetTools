@@ -311,6 +311,8 @@ public class CopilotAgentLoopTests : LoggingTestBase
         );
         var budget = TimeSpan.FromMilliseconds(200);
         loop.IssuedSavesWaitBudget = budget;
+        var clock = new SaveWaitTestClock();
+        loop.SaveWaitClock = clock;
         var probe = new RunCompletionProbe<(RunStatus? Ledger, string? Lifecycle)>(
             loop,
             async c =>
@@ -323,18 +325,15 @@ public class CopilotAgentLoopTests : LoggingTestBase
         _ = loop.RunAsync(cts.Token);
         try
         {
-            var completed = await SaveWait
-                .RunAsync(loop, "hello", cts.Token)
-                .WaitAsync(TimeSpan.FromSeconds(5), cts.Token);
+            var run = SaveWait.RunAsync(loop, "hello", cts.Token);
+            // Held until the configured budget runs out on the test's clock, and not a moment less.
+            await clock.RunOutAsync(budget, probe, publishedBefore: 0, cts.Token);
+            var completed = await run.WaitAsync(TimeSpan.FromSeconds(5), cts.Token);
 
             store.FirstHeld.IsCompleted.Should().BeTrue("non-vacuity: the user row's save was still unfinished");
             completed.IsError.Should().BeTrue();
             completed.ErrorMessage.Should().Be("bridge crashed");
             var published = probe.Published.Should().ContainSingle().Subject;
-            published
-                .SinceWait.Should()
-                .BeGreaterThanOrEqualTo(budget)
-                .And.BeLessThan(budget + TimeSpan.FromMilliseconds(500), "the wait ends at the configured budget");
             published
                 .Observed.Should()
                 .Be(

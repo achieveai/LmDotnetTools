@@ -4,6 +4,7 @@ using AchieveAi.LmDotnetTools.LmCore.Messages;
 using AchieveAi.LmDotnetTools.LmMultiTurn;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Messages;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Persistence;
+using Microsoft.Extensions.Time.Testing;
 
 namespace LmMultiTurn.Tests.Persistence;
 
@@ -102,4 +103,45 @@ internal sealed class RunCompletionProbe<T>
 
     /// <summary>A published completion, how long after its save wait began, and what was observed then.</summary>
     public sealed record Publication(RunCompletedMessage Completed, TimeSpan SinceWait, T Observed);
+}
+
+/// <summary>
+/// A fake clock for <see cref="MultiTurnAgentBase.SaveWaitClock"/> that reports each timer created on it, so a
+/// test moves time only once the save wait it means to run out has started its timer.
+/// </summary>
+internal sealed class SaveWaitTestClock : FakeTimeProvider
+{
+    private readonly SemaphoreSlim _created = new(0);
+
+    public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+    {
+        var timer = base.CreateTimer(callback, state, dueTime, period);
+        _ = _created.Release();
+        return timer;
+    }
+
+    /// <summary>Completes when the next save-wait timer has been created.</summary>
+    public Task NextTimerAsync(CancellationToken ct) => _created.WaitAsync(ct);
+
+    /// <summary>
+    /// Runs the current save wait to just short of <paramref name="budget"/>, checks nothing was published
+    /// then, and runs it out. The probe before the deadline is bounded, so a slow machine can only make it pass.
+    /// </summary>
+    public async Task RunOutAsync<T>(
+        TimeSpan budget,
+        RunCompletionProbe<T> probe,
+        int publishedBefore,
+        CancellationToken ct
+    )
+    {
+        await NextTimerAsync(ct).WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Advance(budget - TimeSpan.FromMilliseconds(1));
+        await Task.Delay(100, ct);
+        if (probe.Published.Count != publishedBefore)
+        {
+            throw new InvalidOperationException("the completion was published before the save-wait budget ran out");
+        }
+
+        Advance(TimeSpan.FromMilliseconds(1));
+    }
 }

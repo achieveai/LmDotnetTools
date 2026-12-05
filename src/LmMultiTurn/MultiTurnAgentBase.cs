@@ -679,6 +679,9 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     /// </summary>
     internal TimeSpan IssuedSavesWaitBudget { get; set; } = TimeSpan.FromSeconds(10);
 
+    /// <summary>The clock <see cref="IssuedSavesWaitBudget"/> is measured on. Tests replace it.</summary>
+    internal TimeProvider SaveWaitClock { get; set; } = TimeProvider.System;
+
     /// <summary>
     /// Test seam, null outside tests: runs when run completion starts waiting for issued row saves, before
     /// anything about the run's end is visible.
@@ -721,7 +724,7 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
         var issued = WaitForIssuedSavesAsync();
         try
         {
-            await issued.WaitAsync(IssuedSavesWaitBudget, ct).ConfigureAwait(false);
+            await issued.WaitAsync(IssuedSavesWaitBudget, SaveWaitClock, ct).ConfigureAwait(false);
             return true;
         }
         catch (TimeoutException)
@@ -1382,9 +1385,11 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     {
         try
         {
+            // Converted before the first await, so the row is stamped when it is issued, not when the save
+            // ahead of it finally lets it through.
+            var persisted = MessagePersistenceConverter.ToPersistedMessage(message, ThreadId, runId);
             // Never faults: every save completes its own source whatever happened to it.
             await previous.ConfigureAwait(false);
-            var persisted = MessagePersistenceConverter.ToPersistedMessage(message, ThreadId, runId);
             await Store!.AppendMessagesAsync(ThreadId, [persisted], ct).ConfigureAwait(false);
         }
         catch (Exception ex)
@@ -3800,6 +3805,9 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
         // at all. Past the budget the rows are still on their way, in order, when the completion goes out.
         WaitingForIssuedSavesForTest?.Invoke();
         _ = await WaitForIssuedSavesWithinBudgetAsync(runId, ct);
+        // A stop that landed at any point of that wait, even while it was logging, still stops the run: the
+        // terminal writes and the publish below do not observe the token themselves.
+        ct.ThrowIfCancellationRequested();
 
         if (RunLedgerStore != null)
         {
