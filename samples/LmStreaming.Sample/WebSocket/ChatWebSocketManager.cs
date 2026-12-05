@@ -461,6 +461,18 @@ public sealed class ChatWebSocketManager
                 await SendDedicatedModeUnsupportedErrorAsync(connection, ex, recordWriter, cancellationToken);
                 return;
             }
+            catch (ConversationAdmissionClosedException)
+            {
+                // The conversation is being deleted: no agent may be built for it until the delete answers. The
+                // REST routes answer this 409 conversation_delete_in_progress.
+                _logger.LogInformation(
+                    "Connection setup for thread {ThreadId} refused: the conversation is being deleted",
+                    threadId
+                );
+
+                await SendDeleteInProgressErrorAsync(connection, recordWriter, cancellationToken);
+                return;
+            }
 
             // Create linked cancellation for connection lifetime
             using var connectionCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -2063,6 +2075,42 @@ public sealed class ChatWebSocketManager
         finally
         {
             await CloseWithinAsync(connection, "Dedicated sandbox mode unsupported");
+        }
+    }
+
+    /// <summary>
+    /// Sends the <c>conversation_delete_in_progress</c> error frame the REST routes answer with 409, then closes.
+    /// </summary>
+    private async Task SendDeleteInProgressErrorAsync(
+        RegisteredWebSocketConnection connection,
+        StreamWriter? recordWriter,
+        CancellationToken ct
+    )
+    {
+        var payload = new Dictionary<string, object?>
+        {
+            ["$type"] = "error",
+            ["code"] = "conversation_delete_in_progress",
+            ["message"] = "This conversation is being deleted.",
+        };
+        var json = JsonSerializer.Serialize(payload, _jsonOptions);
+
+        if (!await connection.TrySendTextAsync(json, ct))
+        {
+            return;
+        }
+
+        try
+        {
+            if (recordWriter != null)
+            {
+                await recordWriter.WriteLineAsync(json);
+                await recordWriter.FlushAsync();
+            }
+        }
+        finally
+        {
+            await CloseWithinAsync(connection, "Conversation delete in progress");
         }
     }
 

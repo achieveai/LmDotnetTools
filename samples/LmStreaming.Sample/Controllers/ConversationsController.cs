@@ -1720,6 +1720,10 @@ public class ConversationsController(
         {
             return (null, PrincipalConflict(threadId, operation, ex));
         }
+        catch (ConversationAdmissionClosedException)
+        {
+            return (null, DeleteInProgress(threadId, operation));
+        }
         catch (DedicatedSandboxModeUnsupportedException ex)
         {
             return (null, DedicatedModeConflict(threadId, operation, ex));
@@ -2828,36 +2832,45 @@ public class ConversationsController(
     /// restore or a purge) retries it: the deleted conversation's own release route answers unknown thread.
     /// </summary>
     /// <returns>
-    /// <see langword="null"/> once the delete has committed and the conversation may go. Otherwise the answer, and the
-    /// conversation must be kept: 409 when an agent of the conversation is pooled again, such as one a send rebuilt
-    /// while the old one was disposed (it holds the sandbox); 503 when the conversation's sandbox records could not
-    /// be read in time (they go with the conversation, so keeping it lets a retry delete every one).
+    /// <c>Kept</c>: the answer, and the conversation must be kept: 409 when an agent of the conversation is pooled again, such as
+    /// one a send rebuilt while the old one was disposed (it holds the sandbox); 503 when the conversation's sandbox
+    /// records could not be read in time (they go with the conversation, so keeping it lets a retry delete every one).
+    /// Otherwise <see langword="null"/>: the delete has committed and the conversation may go. <c>Admission</c> then
+    /// keeps the conversation closed to new agents, from before its records were read, so no turn starts on it before
+    /// it goes; dispose it once the conversation is deleted. Null without a sandbox registry.
     /// </returns>
     /// <remarks>
     /// A delete that times out or whose caller goes away is abandoned before it can delete anything, so the kept
-    /// conversation keeps its sandboxes. One that committed first goes on.
+    /// conversation keeps its sandboxes, and takes turns again at once. One that committed first goes on.
     /// </remarks>
-    private async Task<IActionResult?> TryStartDeletingOwnedSandboxAsync(string threadId, CancellationToken ct)
+    private async Task<(IActionResult? Kept, IDisposable? Admission)> TryStartDeletingOwnedSandboxAsync(
+        string threadId,
+        CancellationToken ct
+    )
     {
         if (sandboxSessionRegistry is not { } registry)
         {
-            return null;
+            return (null, null);
         }
 
         var callerCredential = TryBuildCallerCredential(HttpContext?.Request?.Headers);
         SandboxSessionRegistry.OwnedSessionsDeletion? deletion = null;
         if (
-            !agentPool.TryRunWhileNotPooled(
+            agentPool.TryHoldAdmissionWhileNotPooled(
                 threadId,
                 () => deletion = registry.StartDeletingOwnedSessions(threadId, callerCredential)
             )
+            is not { } hold
         )
         {
-            return WhileRunningConflict(
-                threadId,
-                "delete the conversation",
-                "conversation_delete_while_running",
-                "a new turn took the conversation"
+            return (
+                WhileRunningConflict(
+                    threadId,
+                    "delete the conversation",
+                    "conversation_delete_while_running",
+                    "a new turn took the conversation"
+                ),
+                null
             );
         }
 
@@ -2869,6 +2882,8 @@ public class ConversationsController(
         }
         catch (Exception ex) when (started.TryAbandon())
         {
+            // Kept: the conversation takes turns again.
+            hold.Dispose();
             if (ct.IsCancellationRequested)
             {
                 logger.LogWarning(
@@ -2885,15 +2900,18 @@ public class ConversationsController(
                     + "retry deletes them",
                 threadId
             );
-            return StatusCode(
-                StatusCodes.Status503ServiceUnavailable,
-                new
-                {
-                    error = "conversation_sandboxes_unreadable",
-                    code = "conversation_sandboxes_unreadable",
-                    detail = "The conversation's sandboxes could not be read, so it was not deleted. Retry the delete.",
-                    threadId,
-                }
+            return (
+                StatusCode(
+                    StatusCodes.Status503ServiceUnavailable,
+                    new
+                    {
+                        error = "conversation_sandboxes_unreadable",
+                        code = "conversation_sandboxes_unreadable",
+                        detail = "The conversation's sandboxes could not be read, so it was not deleted. Retry the delete.",
+                        threadId,
+                    }
+                ),
+                null
             );
         }
         catch (Exception ex)
@@ -2917,7 +2935,7 @@ public class ConversationsController(
             TaskContinuationOptions.OnlyOnFaulted,
             TaskScheduler.Default
         );
-        return null;
+        return (null, hold);
     }
 
     /// <summary>
@@ -2989,7 +3007,9 @@ public class ConversationsController(
     /// Deletes a conversation and evicts its agent. Closed to machine callers on an agent-owned thread:
     /// destroying a sibling's transcript — and its live agent with it — is the most damaging thing this
     /// controller can be asked to do by id alone. 409 when an agent of the conversation is pooled again, such as one
-    /// a send rebuilt while the old one was disposed: nothing else is deleted then.
+    /// a send rebuilt while the old one was disposed: nothing else is deleted then. With a sandbox registry, the
+    /// conversation is closed to new agents from before its sandboxes are read until it is deleted: a send meanwhile
+    /// gets 409 conversation_delete_in_progress rather than a turn the delete would erase.
     /// </summary>
     [HttpDelete("{threadId}")]
     public async Task<IActionResult> Delete(string threadId, CancellationToken ct = default)
@@ -3006,17 +3026,21 @@ public class ConversationsController(
 
         await agentPool.RemoveAgentAsync(threadId);
 
-        if (await TryStartDeletingOwnedSandboxAsync(threadId, ct) is { } kept)
+        var (kept, admission) = await TryStartDeletingOwnedSandboxAsync(threadId, ct);
+        if (kept is not null)
         {
             return kept;
         }
 
-        // Not store.DeleteThreadAsync: a fork reads its original's messages in place, so an original
-        // with forks is only marked deleted and kept until its last fork goes.
-        // A configured registry has committed the delete at this point, including when it found no sandboxes.
-        // Once committed, finish the conversation delete even if the caller leaves.
-        var deleteToken = sandboxSessionRegistry is null ? ct : CancellationToken.None;
-        _ = await ConversationForks.DeleteAsync(store, threadId, deleteToken);
+        using (admission)
+        {
+            // Not store.DeleteThreadAsync: a fork reads its original's messages in place, so an original
+            // with forks is only marked deleted and kept until its last fork goes.
+            // A configured registry has committed the delete at this point, including when it found no sandboxes.
+            // Once committed, finish the conversation delete even if the caller leaves.
+            var deleteToken = sandboxSessionRegistry is null ? ct : CancellationToken.None;
+            _ = await ConversationForks.DeleteAsync(store, threadId, deleteToken);
+        }
 
         // Owner-keyed invalidation (see SubAgentScanCoverageCache's remarks) already covers every
         // mode/provider/restart reset automatically, but a deleted thread id CAN be reused by a caller
@@ -3486,6 +3510,10 @@ public class ConversationsController(
         {
             return PrincipalConflict(threadId, "Mode switch", ex);
         }
+        catch (ConversationAdmissionClosedException)
+        {
+            return DeleteInProgress(threadId, "Mode switch");
+        }
         catch (DedicatedSandboxModeUnsupportedException ex)
         {
             // The thread was shared at the check above, then a sandbox release made it dedicated before the agent
@@ -3725,6 +3753,10 @@ public class ConversationsController(
         {
             return PrincipalConflict(threadId, "Provider switch", ex);
         }
+        catch (ConversationAdmissionClosedException)
+        {
+            return DeleteInProgress(threadId, "Provider switch");
+        }
         catch (DedicatedSandboxModeUnsupportedException ex)
         {
             return DedicatedModeConflict(threadId, "Provider switch", ex);
@@ -3919,6 +3951,28 @@ public class ConversationsController(
                 error = "caller_credential_conflict",
                 code = "caller_credential_conflict",
                 detail = "This conversation belongs to a different caller identity and cannot be continued here.",
+                threadId,
+            }
+        );
+    }
+
+    /// <summary>
+    /// 409 <c>conversation_delete_in_progress</c>: the conversation is being deleted, so no agent was built for it. A
+    /// retry once the delete answers finds the conversation gone, or open again when the delete was abandoned.
+    /// </summary>
+    private ConflictObjectResult DeleteInProgress(string threadId, string operation)
+    {
+        logger.LogInformation(
+            "{Operation} for thread {ThreadId} refused: the conversation is being deleted",
+            operation,
+            threadId
+        );
+        return Conflict(
+            new
+            {
+                error = "conversation_delete_in_progress",
+                code = "conversation_delete_in_progress",
+                detail = "This conversation is being deleted.",
                 threadId,
             }
         );
