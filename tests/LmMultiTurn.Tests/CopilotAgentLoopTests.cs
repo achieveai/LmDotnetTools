@@ -345,6 +345,12 @@ public class CopilotAgentLoopTests : LoggingTestBase
                 .WarningCount(SaveWait.Unfinished)
                 .Should()
                 .Be(1, "the failed run waited for the held save, then said so");
+
+            // The held save was not abandoned: once the store answers, the turn's input lands.
+            store.Release();
+            (await SaveWait.StoredTextsEventuallyAsync(inner, "thread-copilot-hung-store", 1, cts.Token))
+                .Should()
+                .Contain("hello");
         }
         finally
         {

@@ -2433,25 +2433,16 @@ public class CompactionLoopTests
         row.MessageType == nameof(TextMessage) && row.MessageJson.Contains($"\"{text}\"", StringComparison.Ordinal);
 
     /// <summary>The stored text rows, in store order.</summary>
-    private static async Task<IReadOnlyList<string>> StoredTextsAsync(Harness h) =>
-        [.. (await h.StoredRowsAsync()).OfType<TextMessage>().Select(m => m.Text)];
+    private static Task<IReadOnlyList<string>> StoredTextsAsync(Harness h) =>
+        SaveWait.StoredTextsAsync(h.Store, Thread);
 
     /// <summary>Records each completion with the texts in the store the moment before it is published.</summary>
     private static RunCompletionProbe<IReadOnlyList<string>> ProbeStoredTexts(Harness h) =>
         new(h.Loop, _ => StoredTextsAsync(h));
 
     /// <summary>The stored texts once there are <paramref name="count"/> of them, or whatever there is after 5 s.</summary>
-    private static async Task<IReadOnlyList<string>> StoredTextsEventuallyAsync(Harness h, int count)
-    {
-        var texts = await StoredTextsAsync(h);
-        for (var i = 0; i < 100 && texts.Count < count; i++)
-        {
-            await Task.Delay(50);
-            texts = await StoredTextsAsync(h);
-        }
-
-        return texts;
-    }
+    private static Task<IReadOnlyList<string>> StoredTextsEventuallyAsync(Harness h, int count) =>
+        SaveWait.StoredTextsEventuallyAsync(h.Store, Thread, count);
 
     [Fact]
     public async Task CompactMode_RunCompletion_WaitsForTheHeldAnswerRow_AndAReaderFindsIt()
@@ -2581,7 +2572,12 @@ public class CompactionLoopTests
 
             next.IsError.Should().BeFalse(next.ErrorMessage);
             probe.Published.Should().HaveCount(2);
-            probe.Published[1].SinceWait.Should().BeLessThan(SaveBudget, "the expired wait is not repeated");
+            // Outcomes, not wall time: the second run skipped the wait instead of running out a second budget.
+            logger
+                .Entries.Count(e => e.Mentions(SaveWait.NotWaitingAgain))
+                .Should()
+                .Be(1, "the expired wait is not repeated");
+            logger.Entries.Count(e => e.Mentions(SaveWait.Unfinished)).Should().Be(1, "no second budget ran out");
             probe.Published[1].Observed.Should().Equal(["start"], "nothing overtakes the held answer");
 
             // The held write was not abandoned: once the store answers, every row lands in history order.
@@ -2605,6 +2601,7 @@ public class CompactionLoopTests
             (_, _, _) => false,
             hold: (row, _) => HasText(row, "answer") ? release.Task : null
         );
+        var logger = new CapturingLogger<MultiTurnAgentLoop>();
         // Request 1 answers the first run; the second run calls Echo six times (~1,870 tokens, over the 1,840
         // compaction threshold and under the 2,060 hard limit), then answers.
         await using var h = new Harness(
@@ -2614,7 +2611,8 @@ public class CompactionLoopTests
                 : [new TextMessage { Text = "done", Role = Role.Assistant }],
             Options(CompactionMode.Compact),
             _ => Window,
-            store: store
+            store: store,
+            logger: logger
         );
         h.Loop.IssuedSavesWaitBudget = SaveBudget;
         var probe = ProbeStoredTexts(h);
@@ -2630,9 +2628,68 @@ public class CompactionLoopTests
                 .Contain(d => d.Reason == CompactionReasons.WatermarkDrift, "the held answer has no Seq yet");
             (await h.StateAsync())?.ActiveCheckpointId.Should().BeNull(decisions);
             probe.Published.Should().HaveCount(2);
-            probe.Published[1].SinceWait.Should().BeLessThan(SaveBudget, "the expired wait is not repeated");
+            // The first run's wait ran out; neither the compaction read nor the second completion waits again.
+            logger
+                .Entries.Count(e => e.Mentions(SaveWait.Unfinished))
+                .Should()
+                .Be(1, "the expired wait is not repeated");
+            logger.Entries.Count(e => e.Mentions(SaveWait.NotWaitingAgain)).Should().BeGreaterThanOrEqualTo(2);
 
             // Once the store answers, the held answer lands first and the second run's rows follow it.
+            _ = release.TrySetResult();
+            (await StoredTextsEventuallyAsync(h, 4)).Should().Equal(["start", "answer", "go", "done"]);
+        }
+        finally
+        {
+            _ = release.TrySetResult();
+        }
+    }
+
+    [Fact]
+    public async Task CompactMode_ARunOverTheThresholdWithItsOwnInputHeld_WaitsForItUpToTheBudget_ThenSkipsTheCut()
+    {
+        // No wait has run out yet when this compaction reads the store, so the read itself must wait for the
+        // held row, up to the budget, before it gives up on placing it. Run completion then does not wait again.
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new FailSaveStore(
+            new InMemoryConversationStore(),
+            (_, _, _) => false,
+            hold: (row, _) => HasText(row, "go") ? release.Task : null
+        );
+        var logger = new CapturingLogger<MultiTurnAgentLoop>();
+        // Request 1 answers the first run; the second run calls Echo six times (~1,870 tokens, over the 1,840
+        // compaction threshold and under the 2,060 hard limit), then answers.
+        await using var h = new Harness(
+            call =>
+                call == 1 ? [new TextMessage { Text = "answer", Role = Role.Assistant }]
+                : call <= 7 ? EchoThenDone(7)(call)
+                : [new TextMessage { Text = "done", Role = Role.Assistant }],
+            Options(CompactionMode.Compact),
+            _ => Window,
+            store: store,
+            logger: logger
+        );
+        h.Loop.IssuedSavesWaitBudget = SaveBudget;
+        try
+        {
+            (await h.RunAsync("start").WaitAsync(Watchdog)).IsError.Should().BeFalse();
+            logger.Entries.Should().NotContain(e => e.Mentions(SaveWait.Unfinished), "the first run saved everything");
+
+            var next = await h.RunAsync("go").WaitAsync(Watchdog);
+
+            var decisions = string.Join(", ", h.Decisions.Select(d => $"{d.Decision}/{d.Reason}"));
+            next.IsError.Should().BeFalse($"error='{next.ErrorMessage}' decisions=[{decisions}]");
+            h.Decisions.Should()
+                .Contain(d => d.Reason == CompactionReasons.WatermarkDrift, "the held input has no Seq yet");
+            // The one wait that ran out is the compaction read's (no run id), not the run's completion.
+            logger
+                .Entries.Where(e => e.Mentions(SaveWait.Unfinished))
+                .Should()
+                .ContainSingle(decisions)
+                .Which.Properties["RunId"]
+                .Should()
+                .BeNull("the compaction read waited the budget out before the run's completion did");
+
             _ = release.TrySetResult();
             (await StoredTextsEventuallyAsync(h, 4)).Should().Equal(["start", "answer", "go", "done"]);
         }

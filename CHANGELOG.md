@@ -130,8 +130,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compaction the base loop now also saves one row at a time, so a later row from the same loop never lands before a held
   one. While a wait that ran out is still unfinished, later completions and compaction store reads do not wait again,
   and a compaction that cannot place the held row skips with `watermark_drift`. A stop that lands as the budget runs
-  out still stops the run. The budget covers the row wait only: the terminal run-ledger write still comes before the
-  completion, and a store that serializes writes (SQLite) can hold it behind the same unfinished append.
+  out, or while a completion skips the wait, still stops the run. The budget covers the row wait only: the terminal
+  run-ledger write still comes before the completion, and a store that serializes writes (SQLite) can hold it behind
+  the same unfinished append. Not yet bounded: a store that never answers keeps every later row queued behind the held
+  one (#1038), and a reader that loads the transcript after the budget ran out is not told when the held row lands
+  (#1033).
 
 - **`ToolOutputSpillOptions.TimeProvider`.** The clock `SaveTimeout` is measured on; defaults to `TimeProvider.System`.
 

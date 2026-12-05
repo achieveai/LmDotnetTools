@@ -3,14 +3,18 @@ using System.Diagnostics;
 using AchieveAi.LmDotnetTools.LmCore.Messages;
 using AchieveAi.LmDotnetTools.LmMultiTurn;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Messages;
+using AchieveAi.LmDotnetTools.LmMultiTurn.Persistence;
 
 namespace LmMultiTurn.Tests.Persistence;
 
 /// <summary>Shared pieces of the tests that hold a row save open across a run's completion.</summary>
 internal static class SaveWait
 {
-    /// <summary>What a loop logs whenever it goes ahead with row saves still unfinished.</summary>
-    public const string Unfinished = "still unfinished";
+    /// <summary>
+    /// What a loop logs when its wait for row saves runs out of budget. A skipped wait logs
+    /// <see cref="NotWaitingAgain"/> instead, so each count tells the two apart.
+    /// </summary>
+    public const string Unfinished = "goes ahead with message saves still unfinished";
 
     /// <summary>What a loop logs when it skips the wait because an earlier one already ran out.</summary>
     public const string NotWaitingAgain = "goes ahead without waiting";
@@ -30,6 +34,37 @@ internal static class SaveWait
         }
 
         return completed ?? throw new InvalidOperationException("the run never completed");
+    }
+
+    /// <summary>The thread's stored text rows, in store order.</summary>
+    public static async Task<IReadOnlyList<string>> StoredTextsAsync(
+        IConversationStore store,
+        string threadId,
+        CancellationToken ct = default
+    ) =>
+        [
+            .. MessagePersistenceConverter
+                .FromPersistedMessagesResilient(await store.LoadMessagesAsync(threadId, ct))
+                .OfType<TextMessage>()
+                .Select(m => m.Text),
+        ];
+
+    /// <summary>The stored texts once there are <paramref name="count"/> of them, or whatever there is after 5 s.</summary>
+    public static async Task<IReadOnlyList<string>> StoredTextsEventuallyAsync(
+        IConversationStore store,
+        string threadId,
+        int count,
+        CancellationToken ct = default
+    )
+    {
+        var texts = await StoredTextsAsync(store, threadId, ct);
+        for (var i = 0; i < 100 && texts.Count < count; i++)
+        {
+            await Task.Delay(50, ct);
+            texts = await StoredTextsAsync(store, threadId, ct);
+        }
+
+        return texts;
     }
 }
 

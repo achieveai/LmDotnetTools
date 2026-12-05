@@ -707,6 +707,8 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     {
         if (Volatile.Read(ref _expiredSaveWait) is { IsCompleted: false })
         {
+            // Not waiting must not let a stop through either: nothing may report a stopped run completed.
+            ct.ThrowIfCancellationRequested();
             Logger.LogWarning(
                 "Run {RunId} on thread {ThreadId} goes ahead without waiting: message saves are still unfinished from a wait that ran out after {Budget}",
                 runId,
