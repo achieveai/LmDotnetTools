@@ -1264,8 +1264,8 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
 
     /// <summary>
     /// A conversation delete whose records read outlasts its wait (30 s), or whose caller goes away first, is abandoned
-    /// before it deletes anything: the read finishing later deletes nothing, the conversation and its records stay, and
-    /// its next turn reuses the same sandbox.
+    /// before it deletes anything. The abandonment ends the read at once; releasing the held read later deletes
+    /// nothing either. The conversation and its records stay, and its next turn reuses the same sandbox.
     /// </summary>
     [Theory]
     [InlineData(false)]
@@ -1292,6 +1292,8 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
 
         var delete = fixture.Client.DeleteAsync($"/api/conversations/{a}", caller.Token);
         await fixture.Records.WaitForLoadStartedAsync();
+        // The abandonment ends the held read at once: the delete sees it without the read being released.
+        var abandoned = fixture.Logs.WaitForAsync(DeleteAbandonedTemplate, "OwnerThreadId", a, Patience);
         if (callerGoesAway)
         {
             var stopped = fixture.Logs.WaitForAsync(CallerLeftDeleteTemplate, a, Patience);
@@ -1307,9 +1309,8 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
             (await timedOut.Content.ReadAsStringAsync()).Should().Contain("conversation_sandboxes_unreadable");
         }
 
-        var abandoned = fixture.Logs.WaitForAsync(DeleteAbandonedTemplate, "OwnerThreadId", a, Patience);
-        loads.SetResult();
         _ = await abandoned;
+        loads.SetResult();
 
         fixture.LogGateway();
         fixture.Gateway.DeleteAttempts.Should().Be(0, "an abandoned delete deletes nothing, then or later");
@@ -1322,6 +1323,157 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
         _ = fixture.BuildAgent(a);
         fixture.Gateway.Creates.Should().ContainSingle("the kept conversation reuses its sandbox");
         OwnSessionId(fixture, a).Should().Be(session);
+    }
+
+    /// <summary>
+    /// A retire queued behind a conversation delete takes the sandbox out of its slot at once, but runs only after that
+    /// delete. While the delete still reads its records, the sandbox is in neither the delete's view nor any slot. A
+    /// delete that then commits deletes it with the conversation, and the retire leaves it alone. A delete abandoned
+    /// instead (it timed out) deletes nothing, and the retire retires the sandbox as usual.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_retire_queued_behind_a_conversation_delete_leaves_the_sandbox_to_that_delete_unless_it_is_abandoned(
+        bool abandoned
+    )
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        await using var fixture = await StartAsync(
+            timeProvider: clock,
+            configureServices: services =>
+            {
+                HostLogCapture.Install(services);
+                _ = services.AddSingleton<TimeProvider>(clock);
+            }
+        );
+        var a = await fixture.ProvisionAsync("PRs/r-7");
+        _ = fixture.BuildAgent(a);
+        var session = fixture.Gateway.Creates.Single().SessionId;
+        var secrets = fixture.Services.GetRequiredService<SessionSecretStore>();
+        var loads = fixture.Records.HoldLoads(once: true);
+        try
+        {
+            var delete = fixture.Client.DeleteAsync($"/api/conversations/{a}");
+            await fixture.Records.WaitForLoadStartedAsync();
+            var retire = fixture.Registry.RetireOwnedSessionsAsync(a);
+            fixture
+                .Registry.TryGetExistingSession(fixture.WorkspaceId, readOnlyEgress: false, a)
+                .Should()
+                .BeNull("the retire took the sandbox out of its slot as it was queued");
+
+            if (abandoned)
+            {
+                using (var timedOut = await AdvanceUntilAsync(clock, delete, TimeSpan.FromSeconds(31)))
+                {
+                    timedOut.StatusCode.Should().Be(HttpStatusCode.ServiceUnavailable);
+                }
+
+                loads.SetResult();
+                await retire.WaitAsync(Patience);
+                fixture.LogGateway();
+                fixture.Gateway.DeleteAttempts.Should().Be(0, "an abandoned delete deletes nothing");
+                (await fixture.Store.LoadMetadataAsync(a)).Should().NotBeNull("the conversation is kept");
+                (await fixture.Registry.LoadOwnedSandboxesAsync(a))
+                    .Select(record => (record.SessionId, record.Retired))
+                    .Should()
+                    .Equal([(session, true)], "the retire retired it");
+                (await secrets.ExistsAsync(session)).Should().BeTrue("a retired sandbox keeps its webhook secret");
+                return;
+            }
+
+            loads.SetResult();
+            using (var deleted = await delete.WaitAsync(Patience))
+            {
+                deleted.StatusCode.Should().Be(HttpStatusCode.NoContent);
+            }
+
+            await retire.WaitAsync(Patience);
+            await fixture.Registry.ReleaseOwnedSessionsAsync(a);
+            fixture.LogGateway();
+            fixture
+                .Gateway.Deletes.Should()
+                .Equal([session], "the committed delete deletes the sandbox the retire took out");
+            (await secrets.ExistsAsync(session)).Should().BeFalse("a deleted sandbox loses its webhook secret");
+            (await fixture.Store.LoadMetadataAsync(a)).Should().BeNull();
+        }
+        finally
+        {
+            _ = loads.TrySetResult();
+        }
+    }
+
+    /// <summary>
+    /// A conversation delete abandoned while its records read hangs stops that read at once, so nothing queued behind
+    /// it waits for the read: a retried delete deletes the sandbox, or the release route retires it and the next turn
+    /// gets a fresh one. The hung read ending later deletes nothing more.
+    /// </summary>
+    [Theory]
+    [InlineData("retry")]
+    [InlineData("retire")]
+    public async Task An_abandoned_conversation_delete_whose_records_read_hangs_holds_back_no_later_release(string next)
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        await using var fixture = await StartAsync(
+            timeProvider: clock,
+            configureServices: services =>
+            {
+                HostLogCapture.Install(services);
+                _ = services.AddSingleton<TimeProvider>(clock);
+            }
+        );
+        var a = await fixture.ProvisionAsync("PRs/r-7");
+        _ = fixture.BuildAgent(a);
+        var session = fixture.Gateway.Creates.Single().SessionId;
+        var loads = fixture.Records.HoldLoads(once: true);
+        try
+        {
+            var delete = fixture.Client.DeleteAsync($"/api/conversations/{a}");
+            await fixture.Records.WaitForLoadStartedAsync();
+            using (var timedOut = await AdvanceUntilAsync(clock, delete, TimeSpan.FromSeconds(31)))
+            {
+                timedOut.StatusCode.Should().Be(HttpStatusCode.ServiceUnavailable);
+            }
+
+            // The first read is still held.
+            if (next == "retry")
+            {
+                using (var retried = await fixture.Client.DeleteAsync($"/api/conversations/{a}").WaitAsync(Patience))
+                {
+                    retried.StatusCode.Should().Be(HttpStatusCode.NoContent);
+                }
+
+                await fixture.Registry.ReleaseOwnedSessionsAsync(a).WaitAsync(Patience);
+                fixture.Gateway.Deletes.Should().Equal([session]);
+            }
+            else
+            {
+                using (var released = await fixture.ReleaseAsync(a, directory: null).WaitAsync(Patience))
+                {
+                    released.StatusCode.Should().Be(HttpStatusCode.OK);
+                }
+
+                _ = fixture.BuildAgent(a);
+                fixture.Gateway.Creates.Should().HaveCount(2, "the next turn gets a fresh sandbox");
+                fixture.Gateway.DeleteAttempts.Should().Be(0, "a retire deletes nothing");
+            }
+
+            loads.SetResult();
+            if (next == "retry")
+            {
+                // Waits for every release of the conversation, the retried delete's included.
+                await fixture.Registry.ReleaseOwnedSessionsAsync(a).WaitAsync(Patience);
+            }
+
+            fixture.LogGateway();
+            fixture
+                .Gateway.DeleteAttempts.Should()
+                .Be(next == "retry" ? 1 : 0, "the abandoned read ending later deletes nothing");
+        }
+        finally
+        {
+            _ = loads.TrySetResult();
+        }
     }
 
     [Theory]

@@ -19,6 +19,7 @@ internal sealed class HeldOwnedSandboxStore(IOwnedSandboxStore inner) : IOwnedSa
     private readonly SemaphoreSlim _loadsStarted = new(0);
     private TaskCompletionSource? _hold;
     private TaskCompletionSource? _loadHold;
+    private bool _loadHoldOnce;
 
     /// <summary>When set, every write fails, writing nothing.</summary>
     public volatile bool FailWrites;
@@ -60,13 +61,15 @@ internal sealed class HeldOwnedSandboxStore(IOwnedSandboxStore inner) : IOwnedSa
     public async Task WaitForWriteStartedAsync() =>
         (await _writesStarted.WaitAsync(S_patience)).Should().BeTrue("a sandbox record write was expected");
 
-    /// <summary>Holds every read from now on until the returned gate is completed; the read then sees the store as
-    /// it is at that moment.</summary>
-    public TaskCompletionSource HoldLoads()
+    /// <summary>Holds every read from now on (only the next one when <paramref name="once"/>) until the returned gate
+    /// is completed; the read then sees the store as it is at that moment. A held read ends early when its caller
+    /// cancels it.</summary>
+    public TaskCompletionSource HoldLoads(bool once = false)
     {
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         while (_loadsStarted.Wait(0)) { }
 
+        Volatile.Write(ref _loadHoldOnce, once);
         Volatile.Write(ref _loadHold, gate);
         return gate;
     }
@@ -78,7 +81,10 @@ internal sealed class HeldOwnedSandboxStore(IOwnedSandboxStore inner) : IOwnedSa
     public async Task<IReadOnlyList<OwnedSandboxRecord>> LoadAsync(string threadId, CancellationToken ct = default)
     {
         _ = _loadsStarted.Release();
-        if (Volatile.Read(ref _loadHold) is { } hold)
+        var hold = Volatile.Read(ref _loadHoldOnce)
+            ? Interlocked.Exchange(ref _loadHold, null)
+            : Volatile.Read(ref _loadHold);
+        if (hold is not null)
         {
             await hold.Task.WaitAsync(ct);
         }
