@@ -996,15 +996,24 @@ internal static class ReviewRunner
         // Such a thread is passed over for a new headless conversation, but kept here so a run still going on
         // it keeps the PR ineligible. Its binding is replaced only once this review claims the slot.
         string? questionThread = null;
-        if (
-            thread is not null
-            && !resume
-            && !cleanupOnly
-            && await client.GetClientToolsDisabledAsync(thread, ct) == false
-        )
+        // A conversation the host no longer lists aged out of its store (or is older than the listing window), so
+        // there is nothing to continue: the review starts a new one rather than failing on every retry. A run still
+        // going on it defers the review below, and its binding is replaced only once this review claims the slot.
+        string? goneThread = null;
+        if (thread is not null && !resume && !cleanupOnly)
         {
-            questionThread = thread;
-            thread = null;
+            var headless = await client.GetClientToolsDisabledAsync(thread, ct);
+            if (headless is null)
+            {
+                // A shadow run cannot post beside it, and never touches a live thread.
+                goneThread = shadow ? null : thread;
+                thread = null;
+            }
+            else if (headless == false)
+            {
+                questionThread = thread;
+                thread = null;
+            }
         }
         // Durable, cross-run reuse: when this pending db has no local binding (a fresh/next batch),
         // the host itself remembers the PR's conversation via its title "{repo}-{pr}-{sha}". Reuse
@@ -1160,6 +1169,7 @@ internal static class ReviewRunner
             && (
                 (successful is null && thread is not null && (await client.GetRunStateAsync(thread, ct)).IsInProgress)
                 || (questionThread is not null && await TreeInFlightAsync(client, questionThread, now(), abandoned, ct))
+                || (goneThread is not null && (await client.GetRunStateAsync(goneThread, ct)).IsInProgress)
             )
         )
         {
