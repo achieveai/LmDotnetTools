@@ -6,8 +6,10 @@ using AchieveAi.LmDotnetTools.CopilotSdkProvider.Models;
 using AchieveAi.LmDotnetTools.LmCore.Core;
 using AchieveAi.LmDotnetTools.LmCore.Messages;
 using AchieveAi.LmDotnetTools.LmCore.Middleware;
+using AchieveAi.LmDotnetTools.LmLifecycle;
 using AchieveAi.LmDotnetTools.LmMultiTurn;
 using AchieveAi.LmDotnetTools.LmMultiTurn.ClientTools;
+using AchieveAi.LmDotnetTools.LmMultiTurn.Lifecycle;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Messages;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Persistence;
 using AchieveAi.LmDotnetTools.LmTestUtils.Logging;
@@ -295,41 +297,60 @@ public class CopilotAgentLoopTests : LoggingTestBase
             events: [],
             failWith: new InvalidOperationException("bridge crashed")
         );
-        var store = new AppendGateStore(new InMemoryConversationStore(), holds: _ => true);
+        var inner = new InMemoryConversationStore();
+        var store = new AppendGateStore(inner, holds: _ => true);
+        var logger = new CapturingLogger<CopilotAgentLoop>();
         await using var loop = new CopilotAgentLoop(
             new CopilotSdkOptions(),
             threadId: "thread-copilot-hung-store",
             store: store,
             clientFactory: (_, _) => fakeClient,
-            logger: LoggerFactory.CreateLogger<CopilotAgentLoop>()
+            logger: logger,
+            persistRunLedger: true,
+            lifecycleServices: new MultiTurnLifecycleServices { LifecycleStore = inner }
         );
-        loop.IssuedSavesWaitBudget = TimeSpan.FromMilliseconds(200);
+        var budget = TimeSpan.FromMilliseconds(200);
+        loop.IssuedSavesWaitBudget = budget;
+        var probe = new RunCompletionProbe<(RunStatus? Ledger, string? Lifecycle)>(
+            loop,
+            async c =>
+                (
+                    (await inner.LoadRunLedgerAsync(c.CompletedRunId))?.Status,
+                    (await inner.LoadRunLifecycleAsync(c.CompletedRunId))?.Outcome
+                )
+        );
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         _ = loop.RunAsync(cts.Token);
+        try
+        {
+            var completed = await SaveWait
+                .RunAsync(loop, "hello", cts.Token)
+                .WaitAsync(TimeSpan.FromSeconds(5), cts.Token);
 
-        var input = new UserInput([new TextMessage { Role = Role.User, Text = "hello" }]);
-        var messages = await Task.Run(
-                async () =>
-                {
-                    var seen = new List<IMessage>();
-                    await foreach (var msg in loop.ExecuteRunAsync(input, cts.Token))
-                    {
-                        seen.Add(msg);
-                    }
-
-                    return seen;
-                },
-                cts.Token
-            )
-            .WaitAsync(TimeSpan.FromSeconds(5), cts.Token);
-
-        store.FirstHeld.IsCompleted.Should().BeTrue("non-vacuity: the user row's save was still unfinished");
-        messages
-            .OfType<RunCompletedMessage>()
-            .Should()
-            .ContainSingle(m => m.IsError && m.ErrorMessage == "bridge crashed");
-        store.Release();
-        await cts.CancelAsync();
+            store.FirstHeld.IsCompleted.Should().BeTrue("non-vacuity: the user row's save was still unfinished");
+            completed.IsError.Should().BeTrue();
+            completed.ErrorMessage.Should().Be("bridge crashed");
+            var published = probe.Published.Should().ContainSingle().Subject;
+            published
+                .SinceWait.Should()
+                .BeGreaterThanOrEqualTo(budget)
+                .And.BeLessThan(budget + TimeSpan.FromMilliseconds(500), "the wait ends at the configured budget");
+            published
+                .Observed.Should()
+                .Be(
+                    (RunStatus.Errored, LifecycleRunOutcomes.Error),
+                    "the failed run's terminal state is written before its completion goes out"
+                );
+            logger
+                .WarningCount(SaveWait.Unfinished)
+                .Should()
+                .Be(1, "the failed run waited for the held save, then said so");
+        }
+        finally
+        {
+            store.Release();
+            await cts.CancelAsync();
+        }
     }
 
     [Fact]

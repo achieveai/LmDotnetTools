@@ -124,9 +124,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `MultiTurnAgentBase` saved each history row without waiting and published `RunCompletedMessage` while those saves
   could still be in flight. A sub-agent's roster marks the child finished from that message, so a focus view that then
   replayed the child's transcript could read an empty or partial one. Completion now waits for the row saves already
-  issued (with compaction on, the ordered saver is drained, which stops at a row that keeps failing). A failed save is
-  logged and does not hold completion. A slow store delays completion only up to the save-wait budget (10 s); past it
-  the run completes with a warning and the unfinished saves carry on.
+  issued (with compaction on, the ordered saver is drained, which stops at a row that keeps failing). The save-wait
+  budget (10 s) bounds that row wait; with compaction on, the ordered saver's read-back or retry of a refused row runs
+  inside it. Past the budget the run completes with a warning and the unfinished saves carry on, in order: without
+  compaction the base loop now also saves one row at a time, so a later row from the same loop never lands before a held
+  one. While a wait that ran out is still unfinished, later completions and compaction store reads do not wait again,
+  and a compaction that cannot place the held row skips with `watermark_drift`. A stop that lands as the budget runs
+  out still stops the run. The budget covers the row wait only: the terminal run-ledger write still comes before the
+  completion, and a store that serializes writes (SQLite) can hold it behind the same unfinished append.
 
 - **`ToolOutputSpillOptions.TimeProvider`.** The clock `SaveTimeout` is measured on; defaults to `TimeProvider.System`.
 

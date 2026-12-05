@@ -6,14 +6,17 @@ namespace LmMultiTurn.Tests.Persistence;
 /// Controls message appends; everything else goes straight to <paramref name="inner"/>. A row that
 /// <paramref name="holds"/> picks waits until <see cref="Release"/>, like a store on a slow disk, or for good
 /// if it is never released. With <paramref name="refuse"/> every append throws at once, the way a locked
-/// SQLite database does.
+/// SQLite database does. Its run ledger is <paramref name="inner"/>'s, when that has one.
 /// </summary>
 internal sealed class AppendGateStore(
     IConversationStore inner,
     Func<PersistedMessage, bool>? holds = null,
     bool refuse = false
-) : IConversationStore
+) : IConversationStore, IRunLedgerStore
 {
+    private IRunLedgerStore Ledger =>
+        inner as IRunLedgerStore ?? throw new NotSupportedException("the inner store keeps no run ledger");
+
     private readonly TaskCompletionSource _held = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private int _refused;
@@ -88,4 +91,26 @@ internal sealed class AppendGateStore(
         ConversationListOptions? options = null,
         CancellationToken ct = default
     ) => inner.ListThreadsAsync(limit, offset, options, ct);
+
+    public Task UpsertRunLedgerAsync(RunLedgerEntry entry, CancellationToken ct = default) =>
+        Ledger.UpsertRunLedgerAsync(entry, ct);
+
+    public Task<RunLedgerEntry?> LoadRunLedgerAsync(string runId, CancellationToken ct = default) =>
+        Ledger.LoadRunLedgerAsync(runId, ct);
+
+    public Task<IReadOnlyList<RunLedgerEntry>> ListRunLedgerAsync(string threadId, CancellationToken ct = default) =>
+        Ledger.ListRunLedgerAsync(threadId, ct);
+
+    public Task RecordAcceptedInputAsync(
+        string threadId,
+        string inputId,
+        DateTimeOffset acceptedAt,
+        CancellationToken ct = default
+    ) => Ledger.RecordAcceptedInputAsync(threadId, inputId, acceptedAt, ct);
+
+    public Task RemoveAcceptedInputAsync(string threadId, string inputId, CancellationToken ct = default) =>
+        Ledger.RemoveAcceptedInputAsync(threadId, inputId, ct);
+
+    public Task<IReadOnlySet<string>> ListAcceptedInputIdsAsync(string threadId, CancellationToken ct = default) =>
+        Ledger.ListAcceptedInputIdsAsync(threadId, ct);
 }
