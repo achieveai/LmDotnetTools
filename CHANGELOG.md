@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **LmStreaming: a turn cannot start on a conversation that is being deleted (#1001).** A send that arrived while a
+  conversation delete read its sandbox records used to build a new agent: it took over the sandbox the delete was
+  deleting, and its turn was erased with the conversation. From that read until the conversation is deleted, a send,
+  a socket connect or a mode or provider switch now answers `409 conversation_delete_in_progress` (the socket gets the
+  error frame) and builds nothing. An abandoned delete (`503`, or its caller went away) opens the conversation again
+  at once. `MultiTurnAgentPool.TryHoldAdmissionWhileNotPooled` and `ConversationAdmissionClosedException` are new;
+  callers that take no hold see no change.
+
 - **Sandbox: unreadable charsets in the REST replies listed below now map to `Protocol` (#1026).** A Content-Type
   charset the runtime cannot decode (unknown, such as `x-bogus`, which throws `InvalidOperationException`; or disabled,
   such as UTF-7, which throws `NotSupportedException`) now gives `SandboxException` `Protocol` ("malformed") with the
@@ -16,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as such a reply ends is `OperationCanceledException`, not `Protocol`. Without a caller cancel,
   `GetGatewayVersionAsync` returns null for such a reply, as for one that is not JSON. The gateway submodule pin moves
   to v0.1.23 (`cab783d6`), the release contract CI runs.
+
 - **Sandbox: private app marketplaces and source preparation (#1004, #1005).** `RegisterAppMarketplaceAsync(alias,
   SandboxAppMarketplaceRegistration)` sends an opaque `connectionId`; the old `(alias, url, gitRef, ct)` overload is
   unchanged. `PrepareSourcesAsync` captures a selection's exact commits, `ResumeSourcePreparationAsync` resumes a saved

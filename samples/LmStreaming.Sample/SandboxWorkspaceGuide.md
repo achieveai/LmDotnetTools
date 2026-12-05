@@ -625,7 +625,11 @@ rest of the workspace is read-only to it (gateway ADR 0044). Sandboxes are never
   rebuilt while the delete disposed the old one: nothing
   is deleted, the conversation or its sandbox. Retry the delete. `503` `conversation_sandboxes_unreadable` when the
   conversation's records could not be read (they are read after any release of it still running, for up to 30
-  seconds): the conversation and its records are kept, so a retry deletes every sandbox they name.
+  seconds): the conversation and its records are kept, so a retry deletes every sandbox they name. From the read
+  until the conversation is deleted, no agent is built for it: a send, a socket connect or a mode or provider switch
+  meanwhile answers `409` `conversation_delete_in_progress` (the socket gets that error frame and closes), so no
+  turn starts that the delete would erase. A delete that answers `503`, or whose caller goes away before it commits,
+  opens the conversation again at once.
 - **Release and move.** `POST /api/conversations/{threadId}/sandbox/release` with an optional
   `workingDirectoryRelPath` retires the sandbox and, once that is recorded, stores the new directory. Retiring sends
   the gateway no DELETE: the sandbox sleeps there, recorded on the conversation, until the conversation is deleted.

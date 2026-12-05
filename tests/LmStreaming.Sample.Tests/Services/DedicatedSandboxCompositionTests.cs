@@ -1324,6 +1324,90 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
         OwnSessionId(fixture, a).Should().Be(session);
     }
 
+    /// <summary>
+    /// A turn asked for while a conversation delete reads its sandbox records is refused with 409
+    /// conversation_delete_in_progress, over REST and over the socket, and builds no agent: none takes over the sandbox
+    /// the delete deletes, and no turn starts that the delete would erase. A delete that commits then deletes the
+    /// conversation with no agent pooled on it. One abandoned at its 30-second wait (503) keeps the conversation, and
+    /// its next turn runs on the same sandbox.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_turn_asked_for_while_a_conversation_delete_reads_its_records_is_refused_until_the_delete_answers(
+        bool abandoned
+    )
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        await using var fixture = await StartAsync(
+            timeProvider: clock,
+            configureServices: services =>
+            {
+                HostLogCapture.Install(services);
+                _ = services.AddSingleton<TimeProvider>(clock);
+            }
+        );
+        var a = await fixture.ProvisionAsync("PRs/r-7");
+        _ = fixture.BuildAgent(a);
+        var session = fixture.Gateway.Creates.Single().SessionId;
+        var loads = fixture.Records.HoldLoads();
+        try
+        {
+            var delete = fixture.Client.DeleteAsync($"/api/conversations/{a}");
+            await fixture.Records.WaitForLoadStartedAsync();
+
+            using (var refused = await fixture.SendAsync(a).WaitAsync(Patience))
+            {
+                refused.StatusCode.Should().Be(HttpStatusCode.Conflict);
+                (await refused.Content.ReadAsStringAsync()).Should().Contain("conversation_delete_in_progress");
+            }
+
+            var (frames, _, _) = await fixture.ConnectUntilClosedAsync(a, WorkspaceMode.Id).WaitAsync(Patience);
+            frames.Should().ContainSingle(frame => frame.Contains("conversation_delete_in_progress"));
+            fixture.Pool.HasAgent(a).Should().BeFalse("no agent is built while the delete reads its records");
+            delete.IsCompleted.Should().BeFalse("the delete is still reading");
+
+            if (abandoned)
+            {
+                using (var timedOut = await AdvanceUntilAsync(clock, delete, TimeSpan.FromSeconds(31)))
+                {
+                    timedOut.StatusCode.Should().Be(HttpStatusCode.ServiceUnavailable);
+                }
+
+                loads.SetResult();
+                using (var sent = await fixture.SendAsync(a).WaitAsync(Patience))
+                {
+                    sent.IsSuccessStatusCode.Should().BeTrue("an abandoned delete opens the conversation again");
+                }
+
+                fixture.Gateway.Creates.Should().ContainSingle("the kept conversation reuses its sandbox");
+                OwnSessionId(fixture, a).Should().Be(session);
+                return;
+            }
+
+            loads.SetResult();
+            using (var deleted = await delete.WaitAsync(Patience))
+            {
+                deleted.StatusCode.Should().Be(HttpStatusCode.NoContent);
+            }
+
+            await fixture.Registry.ReleaseOwnedSessionsAsync(a).WaitAsync(Patience);
+            fixture.LogGateway();
+            fixture.Pool.HasAgent(a).Should().BeFalse("no agent was built on the deleted conversation");
+            fixture.Gateway.Deletes.Should().Equal([session]);
+            fixture.Gateway.Creates.Should().ContainSingle("no turn recreated a sandbox for the deleted conversation");
+            (await fixture.Store.LoadMetadataAsync(a)).Should().BeNull();
+            using (var after = await fixture.SendAsync(a).WaitAsync(Patience))
+            {
+                after.StatusCode.Should().Be(HttpStatusCode.NotFound, "the conversation is gone");
+            }
+        }
+        finally
+        {
+            _ = loads.TrySetResult();
+        }
+    }
+
     [Theory]
     [InlineData(true, false)]
     [InlineData(true, true)]
