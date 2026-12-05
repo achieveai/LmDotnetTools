@@ -2422,6 +2422,226 @@ public class CompactionLoopTests
         (await h.StateAsync())!.ActiveCheckpointId.Should().NotBeNull(decisions);
     }
 
+    private static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(5);
+
+    /// <summary>The save-wait budget these tests configure, and how far past it a completion may still come.</summary>
+    private static readonly TimeSpan SaveBudget = TimeSpan.FromMilliseconds(200);
+
+    private static readonly TimeSpan SaveBudgetSlack = TimeSpan.FromMilliseconds(500);
+
+    private static bool HasText(PersistedMessage row, string text) =>
+        row.MessageType == nameof(TextMessage) && row.MessageJson.Contains($"\"{text}\"", StringComparison.Ordinal);
+
+    /// <summary>The stored text rows, in store order.</summary>
+    private static async Task<IReadOnlyList<string>> StoredTextsAsync(Harness h) =>
+        [.. (await h.StoredRowsAsync()).OfType<TextMessage>().Select(m => m.Text)];
+
+    /// <summary>Records each completion with the texts in the store the moment before it is published.</summary>
+    private static RunCompletionProbe<IReadOnlyList<string>> ProbeStoredTexts(Harness h) =>
+        new(h.Loop, _ => StoredTextsAsync(h));
+
+    /// <summary>The stored texts once there are <paramref name="count"/> of them, or whatever there is after 5 s.</summary>
+    private static async Task<IReadOnlyList<string>> StoredTextsEventuallyAsync(Harness h, int count)
+    {
+        var texts = await StoredTextsAsync(h);
+        for (var i = 0; i < 100 && texts.Count < count; i++)
+        {
+            await Task.Delay(50);
+            texts = await StoredTextsAsync(h);
+        }
+
+        return texts;
+    }
+
+    [Fact]
+    public async Task CompactMode_RunCompletion_WaitsForTheHeldAnswerRow_AndAReaderFindsIt()
+    {
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new FailSaveStore(
+            new InMemoryConversationStore(),
+            (_, _, _) => false,
+            hold: (row, attempt) =>
+            {
+                if (!HasText(row, "answer"))
+                {
+                    return null;
+                }
+
+                _ = held.TrySetResult();
+                return release.Task;
+            }
+        );
+        var logger = new CapturingLogger<MultiTurnAgentLoop>();
+        await using var h = new Harness(
+            EchoThenDone(0, "answer"),
+            Options(CompactionMode.Compact),
+            _ => 1_000_000,
+            store: store,
+            logger: logger
+        );
+        var probe = ProbeStoredTexts(h);
+        try
+        {
+            var run = h.RunAsync("start");
+
+            // The run has reached its end while the answer is held on its way into the store.
+            await held.Task.WaitAsync(Watchdog);
+            await probe.Waiting.WaitAsync(Watchdog);
+            await Task.Delay(250);
+            probe.Published.Should().BeEmpty("the run must not report completion while its answer is unsaved");
+
+            _ = release.TrySetResult();
+            var completed = await run.WaitAsync(Watchdog);
+
+            completed.IsError.Should().BeFalse(completed.ErrorMessage);
+            probe
+                .Published.Should()
+                .ContainSingle()
+                .Which.Observed.Should()
+                .Equal(["start", "answer"], "a reader acting on the completion must find the whole run saved");
+            logger.Entries.Count(e => e.Mentions(SaveWait.Unfinished)).Should().Be(0);
+        }
+        finally
+        {
+            _ = release.TrySetResult();
+        }
+    }
+
+    [Fact]
+    public async Task CompactMode_AnAnswerRowRefusedOnEveryAttempt_DoesNotHoldCompletion_AndIsSavedOnceTheStoreRecovers()
+    {
+        var refusing = true;
+        var store = new FailSaveStore(
+            new InMemoryConversationStore(),
+            (row, _, _) => Volatile.Read(ref refusing) && HasText(row, "answer")
+        );
+        var logger = new CapturingLogger<MultiTurnAgentLoop>();
+        await using var h = new Harness(
+            EchoThenDone(0, "answer"),
+            Options(CompactionMode.Compact),
+            _ => 1_000_000,
+            store: store,
+            logger: logger
+        );
+        var probe = ProbeStoredTexts(h);
+
+        // Well inside the 10 s save-wait budget: completion must come from the drain giving up, not a timeout.
+        var completed = await h.RunAsync("start").WaitAsync(Watchdog);
+
+        completed.IsError.Should().BeFalse(completed.ErrorMessage);
+        store.FailedSaves.Should().BeGreaterThanOrEqualTo(2, "completion tried the refused row once more");
+        probe.Published[^1].Observed.Should().Equal(["start"], "the refused answer is still queued");
+        logger.Entries.Count(e => e.Mentions(SaveWait.Unfinished)).Should().Be(0);
+
+        // The store recovers; the next row issued writes the queued answer first, in order.
+        Volatile.Write(ref refusing, false);
+        var next = await h.RunAsync("again").WaitAsync(Watchdog);
+
+        next.IsError.Should().BeFalse(next.ErrorMessage);
+        probe.Published[^1].Observed.Should().Equal(["start", "answer", "again", "answer"]);
+        logger.Entries.Count(e => e.Mentions(SaveWait.Unfinished)).Should().Be(0);
+    }
+
+    [Fact]
+    public async Task CompactMode_AnAnswerRowThatNeverSaves_HoldsCompletionOnlyForTheBudget_AndStaysQueuedInOrder()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new FailSaveStore(
+            new InMemoryConversationStore(),
+            (_, _, _) => false,
+            hold: (row, _) => HasText(row, "answer") ? release.Task : null
+        );
+        var logger = new CapturingLogger<MultiTurnAgentLoop>();
+        await using var h = new Harness(
+            EchoThenDone(0, "answer"),
+            Options(CompactionMode.Compact),
+            _ => 1_000_000,
+            store: store,
+            logger: logger
+        );
+        h.Loop.IssuedSavesWaitBudget = SaveBudget;
+        var probe = ProbeStoredTexts(h);
+        try
+        {
+            var completed = await h.RunAsync("start").WaitAsync(Watchdog);
+
+            completed.IsError.Should().BeFalse(completed.ErrorMessage);
+            var atFirst = probe.Published.Should().ContainSingle().Subject;
+            atFirst
+                .SinceWait.Should()
+                .BeGreaterThanOrEqualTo(SaveBudget)
+                .And.BeLessThan(SaveBudget + SaveBudgetSlack, "the wait ends at the configured budget");
+            atFirst.Observed.Should().Equal(["start"]);
+            logger.Entries.Count(e => e.Mentions(SaveWait.Unfinished)).Should().Be(1, "the run went ahead and said so");
+
+            // The answer is still held through the next run. Its rows queue behind the answer, so waiting for
+            // them would only wait the budget out again; the run completes without that.
+            var next = await h.RunAsync("again").WaitAsync(Watchdog);
+
+            next.IsError.Should().BeFalse(next.ErrorMessage);
+            probe.Published.Should().HaveCount(2);
+            probe.Published[1].SinceWait.Should().BeLessThan(SaveBudget, "the expired wait is not repeated");
+            probe.Published[1].Observed.Should().Equal(["start"], "nothing overtakes the held answer");
+
+            // The held write was not abandoned: once the store answers, every row lands in history order.
+            _ = release.TrySetResult();
+            (await StoredTextsEventuallyAsync(h, 4)).Should().Equal(["start", "answer", "again", "answer"]);
+        }
+        finally
+        {
+            _ = release.TrySetResult();
+        }
+    }
+
+    [Fact]
+    public async Task CompactMode_ASecondRunOverTheThresholdWithTheOldAnswerHeld_SkipsTheCutWithinTheBudget_AndKeepsRowOrder()
+    {
+        // A compaction reads the store after waiting for the rows the loop issued. With the first run's answer
+        // held that wait used to have no budget, so the second run stalled before its next provider call.
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new FailSaveStore(
+            new InMemoryConversationStore(),
+            (_, _, _) => false,
+            hold: (row, _) => HasText(row, "answer") ? release.Task : null
+        );
+        // Request 1 answers the first run; the second run calls Echo six times (~1,870 tokens, over the 1,840
+        // compaction threshold and under the 2,060 hard limit), then answers.
+        await using var h = new Harness(
+            call =>
+                call == 1 ? [new TextMessage { Text = "answer", Role = Role.Assistant }]
+                : call <= 7 ? EchoThenDone(7)(call)
+                : [new TextMessage { Text = "done", Role = Role.Assistant }],
+            Options(CompactionMode.Compact),
+            _ => Window,
+            store: store
+        );
+        h.Loop.IssuedSavesWaitBudget = SaveBudget;
+        var probe = ProbeStoredTexts(h);
+        try
+        {
+            (await h.RunAsync("start").WaitAsync(Watchdog)).IsError.Should().BeFalse();
+
+            var next = await h.RunAsync("go").WaitAsync(Watchdog);
+
+            var decisions = string.Join(", ", h.Decisions.Select(d => $"{d.Decision}/{d.Reason}"));
+            next.IsError.Should().BeFalse($"error='{next.ErrorMessage}' decisions=[{decisions}]");
+            h.Decisions.Should()
+                .Contain(d => d.Reason == CompactionReasons.WatermarkDrift, "the held answer has no Seq yet");
+            (await h.StateAsync())?.ActiveCheckpointId.Should().BeNull(decisions);
+            probe.Published.Should().HaveCount(2);
+            probe.Published[1].SinceWait.Should().BeLessThan(SaveBudget, "the expired wait is not repeated");
+
+            // Once the store answers, the held answer lands first and the second run's rows follow it.
+            _ = release.TrySetResult();
+            (await StoredTextsEventuallyAsync(h, 4)).Should().Equal(["start", "answer", "go", "done"]);
+        }
+        finally
+        {
+            _ = release.TrySetResult();
+        }
+    }
+
     [Fact]
     public async Task CompactMode_AFailedSaveOnSqlite_AfterARestart_SendsTheCallBeforeItsResult()
     {

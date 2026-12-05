@@ -65,6 +65,12 @@ internal sealed record CompactionRuntimeHost
 
     public RunTurnLifecycleFinalizer? Lifecycle { get; init; }
 
+    /// <summary>
+    ///     Waits, within the loop's save-wait budget, for the rows the loop has issued to reach the store. Null
+    ///     drains <see cref="CompactionRuntime.Saver" /> with no budget.
+    /// </summary>
+    public Func<CancellationToken, Task>? WaitForIssuedSaves { get; init; }
+
     public ILogger Logger { get; init; } = NullLogger.Instance;
 }
 
@@ -2069,8 +2075,11 @@ internal sealed class CompactionRuntime
         CancellationToken ct
     )
     {
-        // A row that still cannot be written stays queued, and reconciliation reports it below.
-        await (Saver?.DrainAsync() ?? Task.CompletedTask).WaitAsync(ct).ConfigureAwait(false);
+        // A row that still cannot be written, or is still on its way when the budget runs out, stays queued, and
+        // reconciliation reports it below.
+        await (
+            _host.WaitForIssuedSaves?.Invoke(ct) ?? (Saver?.DrainAsync() ?? Task.CompletedTask).WaitAsync(ct)
+        ).ConfigureAwait(false);
 
         var persisted = await store.LoadMessagesAsync(_host.ThreadId, ct).ConfigureAwait(false);
         var rows = SequencedHistory.FromPersisted(persisted);
