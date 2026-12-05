@@ -55,14 +55,16 @@ public sealed partial class SandboxSessionRegistry
         private const int Abandoned = 2;
 
         private readonly TaskCompletionSource _read = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Canceled when the delete is abandoned, which ends a records read still running.</summary>
+        private readonly CancellationTokenSource _abandoned = new();
         private int _state;
         private Action? _onAbandoned;
 
-        internal OwnedSessionsDeletion(SandboxCredential? callerCredential) => CallerCredential = callerCredential;
-
         /// <summary>
         /// Completes once the records are read and the delete is committed: delete the conversation then, as its
-        /// records go with it. Faults when they could not be read; canceled when the delete was abandoned first.
+        /// records go with it. Faults when they could not be read. Canceled when the delete was abandoned first,
+        /// including when the read then failed, or ended because the abandonment canceled it.
         /// </summary>
         public Task Read => _read.Task;
 
@@ -73,6 +75,14 @@ public sealed partial class SandboxSessionRegistry
         public Task Completion { get; private set; } = Task.CompletedTask;
 
         internal SandboxCredential? CallerCredential { get; }
+
+        /// <summary>Canceled once the delete is abandoned: the records read stops at once.</summary>
+        internal CancellationToken AbandonedToken => _abandoned.Token;
+
+        /// <summary>Whether the delete was abandoned before it committed.</summary>
+        internal bool IsAbandoned => Volatile.Read(ref _state) == Abandoned;
+
+        internal OwnedSessionsDeletion(SandboxCredential? callerCredential) => CallerCredential = callerCredential;
 
         /// <summary>
         /// Abandons the delete unless it already committed, for a caller that keeps the conversation (its records
@@ -92,6 +102,8 @@ public sealed partial class SandboxSessionRegistry
             if (state == Pending)
             {
                 Interlocked.Exchange(ref _onAbandoned, null)?.Invoke();
+                // Off this thread: the caller may be in an exception filter, and the read's continuation runs on.
+                _ = _abandoned.CancelAsync();
             }
 
             return true;
@@ -122,6 +134,16 @@ public sealed partial class SandboxSessionRegistry
         Lazy<Task<SandboxSession>>,
         (string WorkspaceId, string AppId, bool ReadOnlyEgress, string? OwnerThreadId)
     > _retiringSessions = new();
+
+    /// <summary>
+    /// Sessions a retire took out of their slots and has not reached yet, keyed as <see cref="_retiringSessions"/>. A
+    /// conversation delete that commits first claims its owner's (see <see cref="ClaimPendingRetires"/>): the retire
+    /// is queued behind that delete, so it would otherwise evict them only after the delete, which never saw them.
+    /// </summary>
+    private readonly ConcurrentDictionary<
+        Lazy<Task<SandboxSession>>,
+        (string WorkspaceId, string AppId, bool ReadOnlyEgress, string? OwnerThreadId)
+    > _pendingRetires = new();
 
     /// <summary>Guards <see cref="_ownerReleaseTails"/> and makes take-out plus enqueue one step.</summary>
     private readonly object _ownerReleaseLock = new();
@@ -337,11 +359,31 @@ public sealed partial class SandboxSessionRegistry
                 if (retired is not null)
                 {
                     retired.Add((entry.Value, entry.Key));
+                    _pendingRetires[entry.Value] = entry.Key;
                 }
                 else
                 {
                     _retiringSessions[entry.Value] = entry.Key;
                 }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Moves the sessions of <paramref name="threadId"/> that a retire queued behind its committing delete took out,
+    /// and has not reached, into <see cref="_retiringSessions"/>: the delete deletes them, and that retire skips them.
+    /// Call under <see cref="_ownerReleaseLock"/>.
+    /// </summary>
+    private void ClaimPendingRetires(string threadId)
+    {
+        foreach (var (slot, key) in _pendingRetires)
+        {
+            if (
+                string.Equals(key.OwnerThreadId, threadId, StringComparison.Ordinal)
+                && _pendingRetires.TryRemove(slot, out _)
+            )
+            {
+                _retiringSessions[slot] = key;
             }
         }
     }
@@ -450,15 +492,21 @@ public sealed partial class SandboxSessionRegistry
         IReadOnlyList<OwnedSandboxRecord> records;
         try
         {
+            // Ended by an abandonment, so a read that hangs holds back none of the owner's later releases.
             records = _ownedSandboxes is null
                 ? []
-                : await _ownedSandboxes.LoadAsync(threadId, CancellationToken.None).ConfigureAwait(false);
+                : await _ownedSandboxes.LoadAsync(threadId, deletion.AbandonedToken).ConfigureAwait(false);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!deletion.IsAbandoned)
         {
             // Nothing is deleted: the caller keeps the conversation, and with it the records a retry reads.
             deletion.SetReadFailed(ex);
             throw;
+        }
+        catch (Exception)
+        {
+            // Abandoned while reading: handled below, as an abandonment after the read is.
+            records = [];
         }
 
         lock (_ownerReleaseLock)
@@ -475,6 +523,7 @@ public sealed partial class SandboxSessionRegistry
             }
 
             TakeOutOwnerSessions(threadId, retired: null);
+            ClaimPendingRetires(threadId);
             TrackPersistedForDelete(threadId, records, deletion.CallerCredential);
         }
 
@@ -511,6 +560,8 @@ public sealed partial class SandboxSessionRegistry
     {
         await AwaitPreviousReleaseAsync(previous).ConfigureAwait(false);
 
+        // A conversation delete that committed meanwhile claimed the ones it found here, and deleted them.
+        retired = [.. retired.Where(entry => _pendingRetires.TryRemove(entry.Slot, out _))];
         var sessions =
             new List<(
                 SandboxSession Session,

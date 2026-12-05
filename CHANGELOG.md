@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **LmStreaming: a conversation delete no longer races a sandbox retire, and an abandoned one holds nothing back
+  (#1001).** A retire queued while a conversation delete still reads its sandbox records used to take the sandbox out
+  of its slot unseen by that delete, so the delete removed the conversation and left the sandbox running. The delete
+  now deletes that sandbox, and the retire skips it; if the delete is abandoned instead, the retire retires it as
+  before. A delete abandoned at its 30-second wait (503) or by its caller now cancels its records read at once, so a
+  hung read no longer delays the owner's later delete or retire.
 - **Sandbox: unreadable charsets in the REST replies listed below now map to `Protocol` (#1026).** A Content-Type
   charset the runtime cannot decode (unknown, such as `x-bogus`, which throws `InvalidOperationException`; or disabled,
   such as UTF-7, which throws `NotSupportedException`) now gives `SandboxException` `Protocol` ("malformed") with the
