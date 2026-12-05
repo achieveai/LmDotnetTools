@@ -144,6 +144,11 @@ public enum TranscriptFlushOutcome
 ///     </list>
 ///     </para>
 ///     <para>
+///     <see cref="WorkspaceTranscriptRetention"/> is the only other code that changes <c>.conversations</c>.
+///     It deletes whole conversations nothing has written to for its period, runs off this type's path, and
+///     is off unless configured.
+///     </para>
+///     <para>
 ///     <b>What none of the seven can cover — and a retracted claim about what they could not.</b> An earlier
 ///     revision of this paragraph asserted that a HARD link at a transcript's name was undetectable here,
 ///     because <c>[ -L ]</c> cannot see one and "the gateway does not expose <c>st_nlink</c>". The first
@@ -699,6 +704,7 @@ public sealed class ConversationTranscriptWriter
     private readonly ILogger<ConversationTranscriptWriter> _logger;
     private readonly TimeSpan _readSettleDelay;
     private readonly int _maxSubAgentFilesPerFlush;
+    private readonly WorkspaceTranscriptRetention? _retention;
     private readonly string _shortThreadId;
     private readonly string _tempPath;
 
@@ -763,6 +769,7 @@ public sealed class ConversationTranscriptWriter
     /// <param name="logger">Every failure reports here; nothing is thrown to the caller.</param>
     /// <param name="readSettleDelay">Overrides <see cref="DefaultReadSettleDelay"/>.</param>
     /// <param name="maxSubAgentFilesPerFlush">Overrides <see cref="DefaultMaxSubAgentFilesPerFlush"/>.</param>
+    /// <param name="retention">Told about each workspace a flush reaches; null when retention is off.</param>
     /// <exception cref="ArgumentException"><paramref name="threadId"/> is blank.</exception>
     /// <exception cref="ArgumentNullException">A required dependency is null.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxSubAgentFilesPerFlush"/> is not positive.</exception>
@@ -773,7 +780,8 @@ public sealed class ConversationTranscriptWriter
         ConversationDescendantScanner descendants,
         ILogger<ConversationTranscriptWriter> logger,
         TimeSpan? readSettleDelay = null,
-        int maxSubAgentFilesPerFlush = DefaultMaxSubAgentFilesPerFlush
+        int maxSubAgentFilesPerFlush = DefaultMaxSubAgentFilesPerFlush,
+        WorkspaceTranscriptRetention? retention = null
     )
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(threadId);
@@ -790,6 +798,7 @@ public sealed class ConversationTranscriptWriter
         _logger = logger;
         _readSettleDelay = readSettleDelay ?? DefaultReadSettleDelay;
         _maxSubAgentFilesPerFlush = maxSubAgentFilesPerFlush;
+        _retention = retention;
         _shortThreadId = WorkspaceTranscriptLine.ShortId(threadId);
         _tempPath = $"{TempDirectory}/{_shortThreadId}{TempExtension}";
     }
@@ -863,6 +872,10 @@ public sealed class ConversationTranscriptWriter
         {
             return TranscriptFlushOutcome.Unavailable;
         }
+
+        // Only records that the workspace is in use; the sweep runs on retention's own loop, never on this
+        // drain. A resolved session implies a workspace id.
+        _retention?.Note(ReadWorkspaceId(metadata)!, sessionId);
 
         var messages = await ReadStableAsync(ThreadId, ct).ConfigureAwait(false);
         if (messages is null)

@@ -81,6 +81,7 @@ together with their slugs.
 * [0017 — Infer resolution from absence over exposed PRs, and guard it against cohort drift](0017-resolution-from-absence-over-exposed-prs.md)
 * [0018 — Route improvement feedback to the producer, never to the judge](0018-feedback-to-producer-not-judge.md)
 * [0019 — Agent names are the advertised address; ordinals stay the stored key](0019-agent-names-are-the-advertised-address.md)
+* [0021 — Mirrored transcripts may age out, but only where a host opts in](0021-transcript-retention-is-opt-in.md) (annotates property 2 of 0011)
 
 Records 0015–0018 are the first ADRs covering `samples/CodeReviewDaemon.Sample`'s own architecture.
 Earlier records name that component only in passing: where it consumes a host or gateway decision
