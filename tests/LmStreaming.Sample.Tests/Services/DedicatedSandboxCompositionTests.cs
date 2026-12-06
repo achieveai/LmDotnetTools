@@ -1688,21 +1688,29 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
     {
         const string TrackingPersistedSandbox =
             "Deleting sandbox session {SessionId} of owner {OwnerThreadId} that this host no longer tracked (retired: {Retired})";
+        // The route's 30-second wait runs on this clock, which never moves: only the caller's cancel ends the wait.
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
         var committed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var releaseRead = new ManualResetEventSlim();
-        await using var fixture = await StartAsync(configureServices: services =>
-            _ = HostLogCapture.Install(
-                services,
-                entry =>
-                {
-                    if (entry.MessageTemplate.Text == TrackingPersistedSandbox)
+        await using var fixture = await StartAsync(
+            timeProvider: clock,
+            configureServices: services =>
+            {
+                _ = services.AddSingleton<TimeProvider>(clock);
+                _ = HostLogCapture.Install(
+                    services,
+                    entry =>
                     {
-                        // The registry has committed. Hold its Read signal so the caller's cancel ends the wait.
-                        _ = committed.TrySetResult();
-                        _ = releaseRead.Wait(Patience + Patience);
+                        if (entry.MessageTemplate.Text == TrackingPersistedSandbox)
+                        {
+                            // The registry has committed. Its Read signal stays held until the test releases it, so
+                            // the wait cannot end on the read before the caller cancels.
+                            _ = committed.TrySetResult();
+                            releaseRead.Wait();
+                        }
                     }
-                }
-            )
+                );
+            }
         );
         var a = await fixture.ProvisionAsync("PRs/r-7");
         _ = fixture.BuildAgent(a);

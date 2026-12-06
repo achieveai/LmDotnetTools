@@ -629,12 +629,16 @@ rest of the workspace is read-only to it (gateway ADR 0044). Sandboxes are never
   until the conversation is deleted, no agent is built for it, so no turn starts that the delete would erase. Over
   REST, a send, a freeze or unfreeze, a manual compaction (where compaction is enabled) and a mode or provider switch
   that reach the held admission check meanwhile answer `409` `conversation_delete_in_progress`; one whose persisted
-  provider is unavailable can answer `503` `provider_unavailable` first. A socket connect gets that error frame and
-  closes. So does a sub-agent tab whose caller may write the conversation and replay the child's transcript, when the
-  parent is not loaded and its rebuild meets the hold; a read-only tab still replays the transcript. Retry the refused
-  call once the outstanding deletes answer: after a delete, a send answers `404`; on a kept conversation it runs. A
-  delete that answers `503`, or whose caller goes away before it commits, releases only its own hold, at once: a kept
-  conversation takes turns again when its last outstanding delete ends.
+  provider is unavailable can answer `503` `provider_unavailable` first. A chat socket whose setup reaches the held
+  check gets that error frame and closes; one whose persisted provider is unavailable gets `provider_unavailable`
+  instead. A sub-agent tab whose caller may write the conversation and replay the child's transcript gets the same
+  frame when the parent is not loaded and its rebuild meets the hold. A read-only tab with no live stream still
+  replays the transcript when it is nonempty and the caller may read it; otherwise it gets `subagent_unavailable` and
+  closes. Retry the refused call once the outstanding deletes answer: after a delete, a send answers `404`; on a kept
+  conversation the delete no longer blocks it, and the usual send checks apply. Only a delete abandoned before it
+  commits (it answers `503`, or its caller went away first) releases its own hold at once; one whose commit wins that
+  race holds admission through the conversation delete. While deletes overlap, the last hold to end clears the
+  admission block; a deleted conversation stays deleted.
 - **Release and move.** `POST /api/conversations/{threadId}/sandbox/release` with an optional
   `workingDirectoryRelPath` retires the sandbox and, once that is recorded, stores the new directory. Retiring sends
   the gateway no DELETE: the sandbox sleeps there, recorded on the conversation, until the conversation is deleted.
