@@ -191,8 +191,6 @@ public sealed class ChatWebSocketManagerPrincipalHandoffTests
         );
         await socket.WaitUntilAsync(() => socket.CloseAsyncCalled, cts.Token);
         _ = socket.SentContains("\"$type\":\"sandbox_session_refresh\"").Should().BeTrue();
-        _ = socket.LastCloseStatus.Should().Be(WebSocketCloseStatus.NormalClosure);
-        _ = socket.LastCloseDescription.Should().Be("Agent released");
         _ = pool.HasAgent(threadId).Should().BeFalse("the message rebuilt nothing on the held thread");
 
         var reconnect = new FakeWebSocket();
@@ -208,6 +206,10 @@ public sealed class ChatWebSocketManagerPrincipalHandoffTests
 
         await cts.CancelAsync();
         await handlerTask;
+
+        // Read once the first socket's handler has exited, so a later close cannot overwrite them unseen.
+        _ = socket.LastCloseStatus.Should().Be(WebSocketCloseStatus.NormalClosure);
+        _ = socket.LastCloseDescription.Should().Be("Agent released");
     }
 
     /// <summary>

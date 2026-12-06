@@ -1531,6 +1531,7 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
         );
         response.StatusCode.Should().Be(HttpStatusCode.Conflict);
         using var refusal = JsonDocument.Parse(body);
+        refusal.RootElement.GetProperty("error").GetString().Should().Be("conversation_delete_in_progress");
         refusal.RootElement.GetProperty("code").GetString().Should().Be("conversation_delete_in_progress");
         refusal.RootElement.GetProperty("threadId").GetString().Should().Be(threadId);
     }
@@ -1674,6 +1675,148 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
         finally
         {
             DetachedStoreTeardown.Purge(root);
+        }
+    }
+
+    /// <summary>
+    /// A throw while a committed delete hands off to the route (here its warning that the commit won the wait, from a
+    /// failing log sink) escapes, and the delete's admission hold is released on the way out: the same thread builds
+    /// an agent again rather than staying closed on this host.
+    /// </summary>
+    [Fact]
+    public async Task A_throw_while_a_committed_delete_hands_off_escapes_and_releases_the_admission_hold()
+    {
+        const string TrackingPersistedSandbox =
+            "Deleting sandbox session {SessionId} of owner {OwnerThreadId} that this host no longer tracked (retired: {Retired})";
+        var committed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseRead = new ManualResetEventSlim();
+        await using var fixture = await StartAsync(configureServices: services =>
+            _ = HostLogCapture.Install(
+                services,
+                entry =>
+                {
+                    if (entry.MessageTemplate.Text == TrackingPersistedSandbox)
+                    {
+                        // The registry has committed. Hold its Read signal so the caller's cancel ends the wait.
+                        _ = committed.TrySetResult();
+                        _ = releaseRead.Wait(Patience + Patience);
+                    }
+                }
+            )
+        );
+        var a = await fixture.ProvisionAsync("PRs/r-7");
+        _ = fixture.BuildAgent(a);
+        using (var retired = await fixture.ReleaseAsync(a, directory: null))
+        {
+            // Retired, so only its record names it, and the commit logs the line the test holds on.
+            retired.StatusCode.Should().Be(HttpStatusCode.OK);
+        }
+
+        await using var scope = fixture.Services.CreateAsyncScope();
+        var controller = ActivatorUtilities.CreateInstance<ConversationsController>(
+            scope.ServiceProvider,
+            new CommittedWaitThrowingLogger()
+        );
+        controller.ControllerContext = new ControllerContext
+        {
+            HttpContext = new DefaultHttpContext { RequestServices = scope.ServiceProvider },
+        };
+        using var caller = new CancellationTokenSource();
+        try
+        {
+            var delete = controller.Delete(a, caller.Token);
+            await committed.Task.WaitAsync(Patience);
+            await caller.CancelAsync();
+            await FluentActions
+                .Awaiting(() => delete.WaitAsync(Patience))
+                .Should()
+                .ThrowAsync<InvalidOperationException>()
+                .WithMessage(CommittedWaitThrowingLogger.Failure);
+        }
+        finally
+        {
+            releaseRead.Set();
+        }
+
+        fixture.Pool.HasAgent(a).Should().BeFalse();
+        FluentActions.Invoking(() => fixture.BuildAgent(a)).Should().NotThrow("the hold was released on the way out");
+        fixture.Pool.HasAgent(a).Should().BeTrue();
+    }
+
+    /// <summary>
+    /// A conversation store delete that fails after the hand-off fails the conversation delete, and the admission hold
+    /// the route took over ends with it: the conversation, still stored, builds an agent again.
+    /// </summary>
+    [Fact]
+    public async Task A_store_delete_that_fails_after_the_hand_off_releases_the_admission_hold()
+    {
+        ThreadDeleteHoldStore? store = null;
+        await using var fixture = await StartAsync(configureServices: services =>
+            store = ThreadDeleteHoldStore.Install(services)
+        );
+        var a = await fixture.ProvisionAsync("PRs/r-7");
+        _ = fixture.BuildAgent(a);
+        var (storeDeleteEntered, releaseStoreDelete) = store!.HoldNextDelete(a);
+
+        await using var scope = fixture.Services.CreateAsyncScope();
+        var controller = ActivatorUtilities.CreateInstance<ConversationsController>(scope.ServiceProvider);
+        controller.ControllerContext = new ControllerContext
+        {
+            HttpContext = new DefaultHttpContext { RequestServices = scope.ServiceProvider },
+        };
+        try
+        {
+            var delete = controller.Delete(a, CancellationToken.None);
+            await storeDeleteEntered.WaitAsync(Patience);
+            FluentActions
+                .Invoking(() => fixture.BuildAgent(a))
+                .Should()
+                .Throw<ConversationAdmissionClosedException>("the route holds the thread through the store delete");
+
+            releaseStoreDelete.SetException(new IOException("The conversation store is down."));
+            await FluentActions.Awaiting(() => delete.WaitAsync(Patience)).Should().ThrowAsync<IOException>();
+        }
+        finally
+        {
+            _ = releaseStoreDelete.TrySetResult();
+        }
+
+        (await fixture.Store.LoadMetadataAsync(a)).Should().NotBeNull("the failed store delete removed nothing");
+        FluentActions.Invoking(() => fixture.BuildAgent(a)).Should().NotThrow("the hold ended with the failed delete");
+        fixture.Pool.HasAgent(a).Should().BeTrue();
+    }
+
+    /// <summary>
+    /// The route's logger, failing on the one warning a committed delete logs when its commit won the wait: a throw
+    /// between the commit and the hand-off.
+    /// </summary>
+    private sealed class CommittedWaitThrowingLogger : ILogger<ConversationsController>
+    {
+        public const string Failure = "The log sink is down.";
+
+        private const string CommittedWaitEnded =
+            "The delete of conversation {ThreadId} committed as its wait ended; deleting the conversation";
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter
+        )
+        {
+            if (
+                state is IReadOnlyList<KeyValuePair<string, object?>> values
+                && values.Any(value => value.Key == "{OriginalFormat}" && Equals(value.Value, CommittedWaitEnded))
+            )
+            {
+                throw new InvalidOperationException(Failure);
+            }
         }
     }
 

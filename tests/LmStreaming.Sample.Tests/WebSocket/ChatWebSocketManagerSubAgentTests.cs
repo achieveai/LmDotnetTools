@@ -407,9 +407,10 @@ public sealed class ChatWebSocketManagerSubAgentTests
 
         var modeStore = new LmStreaming.Sample.Tests.Services.InMemoryChatModeStoreFake();
         modeStore.Seed(mode);
+        var registry = new WebSocketConnectionRegistry();
         var manager = new ChatWebSocketManager(
             pool,
-            new WebSocketConnectionRegistry(),
+            registry,
             new LmStreaming.Sample.Services.WorkflowRunRegistry(),
             new PendingAuthCoordinator(
                 Mock.Of<IAuthEventNotifier>(),
@@ -445,6 +446,7 @@ public sealed class ChatWebSocketManagerSubAgentTests
             socket.SentContains("\"$type\":\"done\"").Should().BeFalse("a writer is refused, not sent to a replay");
             socket.LastCloseStatus.Should().Be(WebSocketCloseStatus.NormalClosure);
             socket.LastCloseStatusDescription.Should().Be("Conversation delete in progress");
+            registry.Snapshot().Should().BeEmpty("the refused writer's connection is unregistered");
         }
         else
         {

@@ -11,8 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   conversation delete read its sandbox records used to build a new agent: it took over the sandbox the delete was
   deleting, and its turn was erased with the conversation. From that read until the conversation is deleted, no
   agent is built for it. Over REST, a send, a freeze, an unfreeze, a manual compaction (where enabled) and a mode or
-  provider switch answer `409 conversation_delete_in_progress`. A socket connect, and a sub-agent tab opened by a
-  caller who may write the conversation, get that error frame and close; a read-only tab still replays the
+  provider switch that reach the held admission check answer `409 conversation_delete_in_progress`; one whose
+  persisted provider is unavailable can answer `503 provider_unavailable` first. A socket connect gets that error
+  frame and closes. So does a sub-agent tab whose caller may write the conversation and replay the child's
+  transcript, when the parent is not loaded and its rebuild meets the hold; a read-only tab still replays the
   transcript. Retry once the delete answers: a deleted conversation answers `404`, a kept one takes the turn. A delete
   that is abandoned (`503`, or its caller went away) releases its own hold at once; while DELETEs overlap, the
   conversation reopens when the last of them ends. `MultiTurnAgentPool.TryHoldAdmissionWhileNotPooled` and
