@@ -20,6 +20,7 @@ internal sealed class HeldOwnedSandboxStore(IOwnedSandboxStore inner) : IOwnedSa
     private TaskCompletionSource? _hold;
     private TaskCompletionSource? _loadHold;
     private bool _loadHoldOnce;
+    private bool _loadHoldCooperative = true;
 
     /// <summary>When set, every write fails, writing nothing.</summary>
     public volatile bool FailWrites;
@@ -62,14 +63,16 @@ internal sealed class HeldOwnedSandboxStore(IOwnedSandboxStore inner) : IOwnedSa
         (await _writesStarted.WaitAsync(S_patience)).Should().BeTrue("a sandbox record write was expected");
 
     /// <summary>Holds every read from now on (only the next one when <paramref name="once"/>) until the returned gate
-    /// is completed; the read then sees the store as it is at that moment. A held read ends early when its caller
-    /// cancels it.</summary>
-    public TaskCompletionSource HoldLoads(bool once = false)
+    /// is completed; the read then sees the store as it is at that moment, or fails as the gate does. A held read ends
+    /// early when its caller cancels it, unless <paramref name="cooperative"/> is false: then it ignores cancellation
+    /// once started, as a SQLite read does past its cancellation check.</summary>
+    public TaskCompletionSource HoldLoads(bool once = false, bool cooperative = true)
     {
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         while (_loadsStarted.Wait(0)) { }
 
         Volatile.Write(ref _loadHoldOnce, once);
+        Volatile.Write(ref _loadHoldCooperative, cooperative);
         Volatile.Write(ref _loadHold, gate);
         return gate;
     }
@@ -86,7 +89,8 @@ internal sealed class HeldOwnedSandboxStore(IOwnedSandboxStore inner) : IOwnedSa
             : Volatile.Read(ref _loadHold);
         if (hold is not null)
         {
-            await hold.Task.WaitAsync(ct);
+            ct.ThrowIfCancellationRequested();
+            await (Volatile.Read(ref _loadHoldCooperative) ? hold.Task.WaitAsync(ct) : hold.Task);
         }
 
         return FailLoads

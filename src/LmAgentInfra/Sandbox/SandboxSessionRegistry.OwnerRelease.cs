@@ -492,10 +492,7 @@ public sealed partial class SandboxSessionRegistry
         IReadOnlyList<OwnedSandboxRecord> records;
         try
         {
-            // Ended by an abandonment, so a read that hangs holds back none of the owner's later releases.
-            records = _ownedSandboxes is null
-                ? []
-                : await _ownedSandboxes.LoadAsync(threadId, deletion.AbandonedToken).ConfigureAwait(false);
+            records = await ReadRecordsForDeletionAsync(threadId, deletion).ConfigureAwait(false);
         }
         catch (Exception ex) when (!deletion.IsAbandoned)
         {
@@ -503,12 +500,18 @@ public sealed partial class SandboxSessionRegistry
             deletion.SetReadFailed(ex);
             throw;
         }
-        catch (Exception)
+        catch (Exception ex)
         {
             // Abandoned while reading: handled below, as an abandonment after the read is.
+            if (ex is not OperationCanceledException)
+            {
+                LogAbandonedRecordsReadFailure(threadId, ex);
+            }
+
             records = [];
         }
 
+        List<Lazy<Task<SandboxSession>>> unresolved;
         lock (_ownerReleaseLock)
         {
             if (!deletion.TryCommit())
@@ -524,12 +527,102 @@ public sealed partial class SandboxSessionRegistry
 
             TakeOutOwnerSessions(threadId, retired: null);
             ClaimPendingRetires(threadId);
-            TrackPersistedForDelete(threadId, records, deletion.CallerCredential);
+            unresolved =
+            [
+                .. _retiringSessions
+                    .Where(entry =>
+                        string.Equals(entry.Value.OwnerThreadId, threadId, StringComparison.Ordinal)
+                        && (!entry.Key.IsValueCreated || !entry.Key.Value.IsCompleted)
+                    )
+                    .Select(entry => entry.Key),
+            ];
+            if (unresolved.Count == 0)
+            {
+                TrackPersistedForDelete(threadId, records, deletion.CallerCredential);
+            }
+        }
+
+        if (unresolved.Count > 0)
+        {
+            // A slot still creating or adopting may resolve to a recorded sandbox. Tracking that record before then
+            // would DELETE the same id twice, so the records wait for the slots; one that fails, or resolves to another
+            // id, leaves its record to be tracked as usual.
+            _logger.LogInformation(
+                "Deleting the sandboxes of owner {OwnerThreadId} once the {SlotCount} still being created or adopted "
+                    + "resolve",
+                threadId,
+                unresolved.Count
+            );
+            foreach (var slot in unresolved)
+            {
+                try
+                {
+                    _ = await slot.Value.ConfigureAwait(false);
+                }
+                catch
+                {
+                    // A create that failed left no sandbox: its record, if any, is tracked below.
+                }
+            }
+
+            lock (_ownerReleaseLock)
+            {
+                TrackPersistedForDelete(threadId, records, deletion.CallerCredential);
+            }
         }
 
         deletion.SetRead();
         return true;
     }
+
+    /// <summary>
+    /// Reads the owner's records for <paramref name="deletion"/>, off the owner's release queue: an abandonment ends
+    /// the wait at once, even for a store read that does not observe cancellation (a SQLite read runs synchronously
+    /// past its cancellation check), so a hung read holds back none of the owner's later releases.
+    /// </summary>
+    /// <exception cref="OperationCanceledException">The delete was abandoned first.</exception>
+    private async Task<IReadOnlyList<OwnedSandboxRecord>> ReadRecordsForDeletionAsync(
+        string threadId,
+        OwnedSessionsDeletion deletion
+    )
+    {
+        if (_ownedSandboxes is not { } store)
+        {
+            return [];
+        }
+
+        var abandoned = deletion.AbandonedToken;
+        var read = Task.Run(() => store.LoadAsync(threadId, abandoned), CancellationToken.None);
+        try
+        {
+            return await read.WaitAsync(abandoned).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (abandoned.IsCancellationRequested)
+        {
+            // The read may run on: observe how it ends, and log a failure, which nothing else would see.
+            _ = read.ContinueWith(
+                late =>
+                {
+                    if (late.Exception?.GetBaseException() is { } failure and not OperationCanceledException)
+                    {
+                        LogAbandonedRecordsReadFailure(threadId, failure);
+                    }
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default
+            );
+            throw;
+        }
+    }
+
+    private void LogAbandonedRecordsReadFailure(string threadId, Exception failure) =>
+        _logger.LogWarning(
+            failure,
+            "The sandbox records read of owner {OwnerThreadId} failed after its conversation delete was abandoned; "
+                + "nothing is deleted and the conversation is kept",
+            threadId
+        );
 
     /// <summary>
     /// Runs <paramref name="commit"/>, when there is one, then publishes <paramref name="movedToWorkingDir"/> as the
