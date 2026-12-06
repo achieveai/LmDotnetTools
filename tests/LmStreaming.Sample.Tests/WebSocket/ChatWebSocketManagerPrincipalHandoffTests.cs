@@ -162,6 +162,55 @@ public sealed class ChatWebSocketManagerPrincipalHandoffTests
     }
 
     /// <summary>
+    /// A conversation delete (#1001) removes the pooled agent, then holds the thread closed while it reads the
+    /// conversation's sandboxes. A message on a socket already open meanwhile gets the released-agent frame and a
+    /// normal close, and the reconnect that prompts is refused with <c>conversation_delete_in_progress</c> while the
+    /// hold lasts. Neither builds an agent.
+    /// </summary>
+    [Fact]
+    public async Task AMessageOnAnOpenSocketWhileADeleteHoldsTheThread_GetsTheRefresh_AndTheReconnectIsRefused()
+    {
+        const string threadId = "delete-held";
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await using var pool = CreatePool();
+
+        var socket = new FakeWebSocket();
+        var handlerTask = Connect(pool, socket, threadId, Alice, cts.Token);
+        await socket.WaitUntilAsync(
+            () => string.Equals(pool.GetAgentOwnerUserId(threadId), Alice, StringComparison.Ordinal),
+            cts.Token
+        );
+
+        // What the delete route does: remove the agent, then hold the thread closed.
+        await pool.RemoveAgentAsync(threadId);
+        using var hold = pool.TryHoldAdmissionWhileNotPooled(threadId, () => { });
+        _ = hold.Should().NotBeNull();
+
+        socket.EnqueueTextFrame( /*lang=json,strict*/
+            """{"Message":"still here?"}"""
+        );
+        await socket.WaitUntilAsync(() => socket.CloseAsyncCalled, cts.Token);
+        _ = socket.SentContains("\"$type\":\"sandbox_session_refresh\"").Should().BeTrue();
+        _ = socket.LastCloseStatus.Should().Be(WebSocketCloseStatus.NormalClosure);
+        _ = socket.LastCloseDescription.Should().Be("Agent released");
+        _ = pool.HasAgent(threadId).Should().BeFalse("the message rebuilt nothing on the held thread");
+
+        var reconnect = new FakeWebSocket();
+        await Connect(pool, reconnect, threadId, Alice, cts.Token).WaitAsync(cts.Token);
+        _ = reconnect
+            .SentFrames.Should()
+            .ContainSingle(frame => frame.Contains("\"code\":\"conversation_delete_in_progress\""))
+            .Which.Should()
+            .Contain("\"$type\":\"error\"");
+        _ = reconnect.LastCloseStatus.Should().Be(WebSocketCloseStatus.NormalClosure);
+        _ = reconnect.LastCloseDescription.Should().Be("Conversation delete in progress");
+        _ = pool.HasAgent(threadId).Should().BeFalse("the refused reconnect built nothing");
+
+        await cts.CancelAsync();
+        await handlerTask;
+    }
+
+    /// <summary>
     /// The same release, met during CONNECTION SETUP rather than on a later message. Setup calls
     /// <c>GetOrCreateAgent</c> and then <c>EnsureCurrentAgentAsync</c>; a handoff removing the entry in
     /// between - or, as here, while the refresh is awaiting the live-session resolver - leaves the

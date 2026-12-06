@@ -436,6 +436,15 @@ public class ConversationsControllerTests
             store.Verify(s => s.ListThreadsAsync(int.MaxValue, 0, null, It.IsAny<CancellationToken>()), Times.Once);
             (await backing.LoadMetadataAsync(threadId)).Should().BeNull();
             (await backing.LoadMessagesAsync(threadId)).Should().BeEmpty();
+
+            // The delete's admission hold (#1001) ended with it: the same id, seeded again, builds an agent.
+            await backing.SaveMetadataAsync(threadId, metadata);
+            var mode = SystemChatModes.GetById(SystemChatModes.DefaultModeId)!;
+            FluentActions
+                .Invoking(() => pool.GetOrCreateAgent(threadId, mode))
+                .Should()
+                .NotThrow("a finished delete leaves the id open");
+            pool.HasAgent(threadId).Should().BeTrue();
         }
     }
 

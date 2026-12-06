@@ -756,6 +756,10 @@ public sealed class MultiTurnAgentPool : IAsyncDisposable, IAgentRunActivityProb
     /// If the agent doesn't exist, it's created and its RunAsync() is started.
     /// The provider id is resolved from persisted metadata (if any) or the registry default.
     /// </summary>
+    /// <exception cref="ConversationAdmissionClosedException">
+    /// Thrown, before the factory runs, when no agent is pooled and a conversation delete holds the thread closed
+    /// (see <see cref="TryHoldAdmissionWhileNotPooled"/>).
+    /// </exception>
     public IMultiTurnAgent GetOrCreateAgent(
         string threadId,
         AgentProfile mode,
@@ -810,6 +814,10 @@ public sealed class MultiTurnAgentPool : IAsyncDisposable, IAgentRunActivityProb
     /// <exception cref="PrincipalConflictException">
     /// Thrown when <paramref name="ownerUserId"/> differs from the user the thread's existing agent
     /// was created under.
+    /// </exception>
+    /// <exception cref="ConversationAdmissionClosedException">
+    /// Thrown, before the factory runs, when no agent is pooled and a conversation delete holds the thread closed
+    /// (see <see cref="TryHoldAdmissionWhileNotPooled"/>).
     /// </exception>
     public IMultiTurnAgent GetOrCreateAgent(
         string threadId,
@@ -2683,6 +2691,10 @@ public sealed class MultiTurnAgentPool : IAsyncDisposable, IAgentRunActivityProb
     /// Thrown when <paramref name="callerCredential"/>'s <c>AppId</c> differs from the app id the
     /// conversation is bound to.
     /// </exception>
+    /// <exception cref="ConversationAdmissionClosedException">
+    /// Thrown, before the factory runs, when no agent is pooled (the switch would build one from nothing) and a
+    /// conversation delete holds the thread closed (see <see cref="TryHoldAdmissionWhileNotPooled"/>).
+    /// </exception>
     public async Task<AgentSwitchResult> SwitchModeAsync(
         string threadId,
         AgentProfile mode,
@@ -2755,6 +2767,10 @@ public sealed class MultiTurnAgentPool : IAsyncDisposable, IAgentRunActivityProb
     /// <exception cref="SandboxCredentialConflictException">
     /// Thrown when <paramref name="callerCredential"/>'s <c>AppId</c> differs from the app id the
     /// conversation is bound to.
+    /// </exception>
+    /// <exception cref="ConversationAdmissionClosedException">
+    /// Thrown, before the factory runs, when no agent is pooled (the switch would build one from nothing) and a
+    /// conversation delete holds the thread closed (see <see cref="TryHoldAdmissionWhileNotPooled"/>).
     /// </exception>
     public async Task<AgentSwitchResult> SwitchProviderAsync(
         string threadId,

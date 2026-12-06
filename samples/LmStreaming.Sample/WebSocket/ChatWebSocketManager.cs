@@ -131,8 +131,9 @@ public sealed class ChatWebSocketManager
     /// workflow, and has persisted metadata is rebuilt, in its persisted mode, as
     /// <c>ConversationsController</c> does. A sub-agent parent is never pooled: it
     /// is reached through its own parent's manager, which a follow-up rebuilds. Any failure is logged and
-    /// leaves the tab on the replay path it took before. The caller must hold write on the parent: the
-    /// rebuild freezes the pooled agent's owner to <paramref name="ownerUserId"/>.
+    /// leaves the tab on the replay path it took before, except a parent a conversation delete holds closed:
+    /// <see cref="ConversationAdmissionClosedException"/> is thrown so the tab is refused. The caller must hold
+    /// write on the parent: the rebuild freezes the pooled agent's owner to <paramref name="ownerUserId"/>.
     /// </remarks>
     private async Task RebuildUnloadedParentAsync(string parentThreadId, string? ownerUserId, CancellationToken ct)
     {
@@ -214,6 +215,11 @@ public sealed class ChatWebSocketManager
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            throw;
+        }
+        catch (ConversationAdmissionClosedException)
+        {
+            // The parent is being deleted: the writer's tab is refused, not left on a replay it could write from.
             throw;
         }
         catch (Exception ex)
@@ -605,7 +611,24 @@ public sealed class ChatWebSocketManager
 
             if (mayWrite && mayReplayPersistedTranscript)
             {
-                await RebuildUnloadedParentAsync(parentThreadId, ownerUserId, connectionCts.Token);
+                try
+                {
+                    await RebuildUnloadedParentAsync(parentThreadId, ownerUserId, connectionCts.Token);
+                }
+                catch (ConversationAdmissionClosedException)
+                {
+                    // The parent is being deleted (#1001): a writer gets the refusal the parent's own socket gets.
+                    // A reader never rebuilds, so it keeps the read-only replay.
+                    _logger.LogInformation(
+                        "Sub-agent connection for parent thread {ParentThreadId} sub-agent {AgentId} refused: the "
+                            + "conversation is being deleted",
+                        parentThreadId,
+                        agentId
+                    );
+
+                    await SendDeleteInProgressErrorAsync(connection, recordWriter: null, cancellationToken);
+                    return;
+                }
             }
 
             if (

@@ -2841,7 +2841,8 @@ public class ConversationsController(
     /// </returns>
     /// <remarks>
     /// A delete that times out or whose caller goes away is abandoned before it can delete anything, so the kept
-    /// conversation keeps its sandboxes, and takes turns again at once. One that committed first goes on.
+    /// conversation keeps its sandboxes, and the delete releases its own hold at once: the conversation takes turns
+    /// again when no other delete still holds it. One that committed first goes on.
     /// </remarks>
     private async Task<(IActionResult? Kept, IDisposable? Admission)> TryStartDeletingOwnedSandboxAsync(
         string threadId,
@@ -2874,68 +2875,82 @@ public class ConversationsController(
             );
         }
 
-        // Set by the action above, which ran.
-        var started = deletion!;
+        // The hold passes to the caller only with a committed delete; every other way out of here releases it, so a
+        // throw (a log write, say) cannot leave the conversation closed.
+        var transferred = false;
         try
         {
-            await started.Read.WaitAsync(S_ownedSandboxReadTimeout, timeProvider, ct);
-        }
-        catch (Exception ex) when (started.TryAbandon())
-        {
-            // Kept: the conversation takes turns again.
-            hold.Dispose();
-            if (ct.IsCancellationRequested)
+            // Set by the action above, which ran.
+            var started = deletion!;
+            try
             {
-                logger.LogWarning(
-                    "The caller stopped waiting for the delete of conversation {ThreadId}; it was abandoned before "
-                        + "deleting anything and the conversation is kept",
+                await started.Read.WaitAsync(S_ownedSandboxReadTimeout, timeProvider, ct);
+            }
+            catch (Exception ex) when (started.TryAbandon())
+            {
+                // Kept: this delete's hold ends now, not after the logging below.
+                hold.Dispose();
+                if (ct.IsCancellationRequested)
+                {
+                    logger.LogWarning(
+                        "The caller stopped waiting for the delete of conversation {ThreadId}; it was abandoned before "
+                            + "deleting anything and the conversation is kept",
+                        threadId
+                    );
+                    throw;
+                }
+
+                logger.LogError(
+                    ex,
+                    "Could not read the dedicated sandboxes of conversation {ThreadId}; the conversation is kept so a "
+                        + "retry deletes them",
                     threadId
                 );
-                throw;
+                return (
+                    StatusCode(
+                        StatusCodes.Status503ServiceUnavailable,
+                        new
+                        {
+                            error = "conversation_sandboxes_unreadable",
+                            code = "conversation_sandboxes_unreadable",
+                            detail = "The conversation's sandboxes could not be read, so it was not deleted. Retry the delete.",
+                            threadId,
+                        }
+                    ),
+                    null
+                );
+            }
+            catch (Exception ex)
+            {
+                // Committed just before the wait ended: its sandboxes are going, so the conversation goes too.
+                logger.LogWarning(
+                    ex,
+                    "The delete of conversation {ThreadId} committed as its wait ended; deleting the conversation",
+                    threadId
+                );
             }
 
-            logger.LogError(
-                ex,
-                "Could not read the dedicated sandboxes of conversation {ThreadId}; the conversation is kept so a "
-                    + "retry deletes them",
-                threadId
+            _ = started.Completion.ContinueWith(
+                task =>
+                    logger.LogWarning(
+                        task.Exception,
+                        "Could not delete the dedicated sandbox of deleted conversation {ThreadId}",
+                        threadId
+                    ),
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted,
+                TaskScheduler.Default
             );
-            return (
-                StatusCode(
-                    StatusCodes.Status503ServiceUnavailable,
-                    new
-                    {
-                        error = "conversation_sandboxes_unreadable",
-                        code = "conversation_sandboxes_unreadable",
-                        detail = "The conversation's sandboxes could not be read, so it was not deleted. Retry the delete.",
-                        threadId,
-                    }
-                ),
-                null
-            );
+            transferred = true;
+            return (null, hold);
         }
-        catch (Exception ex)
+        finally
         {
-            // Committed just before the wait ended: its sandboxes are going, so the conversation goes too.
-            logger.LogWarning(
-                ex,
-                "The delete of conversation {ThreadId} committed as its wait ended; deleting the conversation",
-                threadId
-            );
+            if (!transferred)
+            {
+                hold.Dispose();
+            }
         }
-
-        _ = started.Completion.ContinueWith(
-            task =>
-                logger.LogWarning(
-                    task.Exception,
-                    "Could not delete the dedicated sandbox of deleted conversation {ThreadId}",
-                    threadId
-                ),
-            CancellationToken.None,
-            TaskContinuationOptions.OnlyOnFaulted,
-            TaskScheduler.Default
-        );
-        return (null, hold);
     }
 
     /// <summary>
