@@ -511,68 +511,88 @@ public sealed partial class SandboxSessionRegistry
             records = [];
         }
 
-        List<Lazy<Task<SandboxSession>>> unresolved;
-        lock (_ownerReleaseLock)
+        // Commits only once none of the owner's slots is still creating or adopting, all in one step under the lock:
+        // a slot that resolves to a recorded sandbox then names it, so its record is not tracked a second time, and no
+        // new slot of the owner falls between the check and the take-out. The wait comes before the commit, so an
+        // abandonment ends it and the conversation, with its records, is kept.
+        while (true)
         {
-            if (!deletion.TryCommit())
+            List<Lazy<Task<SandboxSession>>> unresolved;
+            lock (_ownerReleaseLock)
             {
-                _logger.LogInformation(
-                    "Not deleting the sandboxes of owner {OwnerThreadId}: the conversation delete was abandoned and "
-                        + "the conversation is kept",
-                    threadId
-                );
-                deletion.SetAbandonedSeen();
-                return false;
+                unresolved = deletion.IsAbandoned ? [] : UnresolvedOwnerSlots(threadId);
+                if (unresolved.Count == 0)
+                {
+                    if (!deletion.TryCommit())
+                    {
+                        _logger.LogInformation(
+                            "Not deleting the sandboxes of owner {OwnerThreadId}: the conversation delete was abandoned "
+                                + "and the conversation is kept",
+                            threadId
+                        );
+                        deletion.SetAbandonedSeen();
+                        return false;
+                    }
+
+                    TakeOutOwnerSessions(threadId, retired: null);
+                    ClaimPendingRetires(threadId);
+                    TrackPersistedForDelete(threadId, records, deletion.CallerCredential);
+                    break;
+                }
             }
 
-            TakeOutOwnerSessions(threadId, retired: null);
-            ClaimPendingRetires(threadId);
-            unresolved =
-            [
-                .. _retiringSessions
-                    .Where(entry =>
-                        string.Equals(entry.Value.OwnerThreadId, threadId, StringComparison.Ordinal)
-                        && (!entry.Key.IsValueCreated || !entry.Key.Value.IsCompleted)
-                    )
-                    .Select(entry => entry.Key),
-            ];
-            if (unresolved.Count == 0)
-            {
-                TrackPersistedForDelete(threadId, records, deletion.CallerCredential);
-            }
-        }
-
-        if (unresolved.Count > 0)
-        {
-            // A slot still creating or adopting may resolve to a recorded sandbox. Tracking that record before then
-            // would DELETE the same id twice, so the records wait for the slots; one that fails, or resolves to another
-            // id, leaves its record to be tracked as usual.
             _logger.LogInformation(
                 "Deleting the sandboxes of owner {OwnerThreadId} once the {SlotCount} still being created or adopted "
                     + "resolve",
                 threadId,
                 unresolved.Count
             );
-            foreach (var slot in unresolved)
+            try
             {
-                try
-                {
-                    _ = await slot.Value.ConfigureAwait(false);
-                }
-                catch
-                {
-                    // A create that failed left no sandbox: its record, if any, is tracked below.
-                }
+                await Task.WhenAll(unresolved.Select(ObserveSlotAsync))
+                    .WaitAsync(deletion.AbandonedToken)
+                    .ConfigureAwait(false);
             }
-
-            lock (_ownerReleaseLock)
+            catch (OperationCanceledException) when (deletion.AbandonedToken.IsCancellationRequested)
             {
-                TrackPersistedForDelete(threadId, records, deletion.CallerCredential);
+                // Abandoned while waiting: seen at the top of the loop.
             }
         }
 
         deletion.SetRead();
         return true;
+    }
+
+    /// <summary>
+    /// The slots of <paramref name="threadId"/> still creating or adopting: in use, taken out by a retire that has not
+    /// run yet, or being deleted. Call under <see cref="_ownerReleaseLock"/>.
+    /// </summary>
+    private List<Lazy<Task<SandboxSession>>> UnresolvedOwnerSlots(string threadId)
+    {
+        static bool Unresolved(Lazy<Task<SandboxSession>> slot) => !slot.IsValueCreated || !slot.Value.IsCompleted;
+
+        bool Owned((string WorkspaceId, string AppId, bool ReadOnlyEgress, string? OwnerThreadId) key) =>
+            string.Equals(key.OwnerThreadId, threadId, StringComparison.Ordinal);
+
+        return
+        [
+            .. _sessions.Where(entry => Owned(entry.Key) && Unresolved(entry.Value)).Select(entry => entry.Value),
+            .. _pendingRetires.Where(entry => Owned(entry.Value) && Unresolved(entry.Key)).Select(entry => entry.Key),
+            .. _retiringSessions.Where(entry => Owned(entry.Value) && Unresolved(entry.Key)).Select(entry => entry.Key),
+        ];
+    }
+
+    /// <summary>Completes once <paramref name="slot"/> resolves, either way.</summary>
+    private static async Task ObserveSlotAsync(Lazy<Task<SandboxSession>> slot)
+    {
+        try
+        {
+            _ = await slot.Value.ConfigureAwait(false);
+        }
+        catch
+        {
+            // A create that failed left no sandbox: a record that names it is tracked for the delete as usual.
+        }
     }
 
     /// <summary>

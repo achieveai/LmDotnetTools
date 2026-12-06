@@ -11,8 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (#1001).** A retire queued while a conversation delete still reads its sandbox records used to take the sandbox out
   of its slot unseen by that delete, so the delete removed the conversation and left the sandbox running. The delete
   now deletes that sandbox, and the retire skips it; if the delete is abandoned instead, the retire retires it as
-  before. A sandbox still being created or adopted when the delete commits is deleted once, after it resolves, not
-  twice. A delete abandoned at its 30-second wait (503) or by its caller now stops waiting for its records read at
+  before. Before it commits, the delete waits for the conversation's sandboxes still being created or adopted, so
+  each is deleted once; a delete still waiting when its 30-second wait ends is abandoned (503) and keeps the
+  conversation and its records. A delete abandoned at its 30-second wait (503) or by its caller now stops waiting for its records read at
   once, even a read that ignores cancellation, so a hung read no longer delays the owner's later delete or retire;
   a failure that read reports later is logged with its owner.
 - **Sandbox: unreadable charsets in the REST replies listed below now map to `Protocol` (#1026).** A Content-Type

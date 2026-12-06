@@ -20,7 +20,7 @@ internal sealed class HeldOwnedSandboxStore(IOwnedSandboxStore inner) : IOwnedSa
     private TaskCompletionSource? _hold;
     private TaskCompletionSource? _loadHold;
     private bool _loadHoldOnce;
-    private bool _loadHoldCooperative = true;
+    private LoadHold _loadHoldMode;
 
     /// <summary>When set, every write fails, writing nothing.</summary>
     public volatile bool FailWrites;
@@ -63,34 +63,52 @@ internal sealed class HeldOwnedSandboxStore(IOwnedSandboxStore inner) : IOwnedSa
         (await _writesStarted.WaitAsync(S_patience)).Should().BeTrue("a sandbox record write was expected");
 
     /// <summary>Holds every read from now on (only the next one when <paramref name="once"/>) until the returned gate
-    /// is completed; the read then sees the store as it is at that moment, or fails as the gate does. A held read ends
-    /// early when its caller cancels it, unless <paramref name="cooperative"/> is false: then it ignores cancellation
-    /// once started, as a SQLite read does past its cancellation check.</summary>
-    public TaskCompletionSource HoldLoads(bool once = false, bool cooperative = true)
+    /// is completed; the read then sees the store as it is at that moment, or fails as the gate does.
+    /// <paramref name="mode"/> says how a held read waits.</summary>
+    public TaskCompletionSource HoldLoads(bool once = false, LoadHold mode = LoadHold.Cooperative)
     {
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         while (_loadsStarted.Wait(0)) { }
 
         Volatile.Write(ref _loadHoldOnce, once);
-        Volatile.Write(ref _loadHoldCooperative, cooperative);
+        _loadHoldMode = mode;
         Volatile.Write(ref _loadHold, gate);
         return gate;
     }
 
-    /// <summary>Waits until one more read has reached the store (held or not).</summary>
+    /// <summary>Waits until one more read has reached the store (held or not): a held one has taken its gate and is
+    /// past its cancellation check by then.</summary>
     public async Task WaitForLoadStartedAsync() =>
         (await _loadsStarted.WaitAsync(S_patience)).Should().BeTrue("a sandbox record read was expected");
 
     public async Task<IReadOnlyList<OwnedSandboxRecord>> LoadAsync(string threadId, CancellationToken ct = default)
     {
-        _ = _loadsStarted.Release();
         var hold = Volatile.Read(ref _loadHoldOnce)
             ? Interlocked.Exchange(ref _loadHold, null)
             : Volatile.Read(ref _loadHold);
         if (hold is not null)
         {
             ct.ThrowIfCancellationRequested();
-            await (Volatile.Read(ref _loadHoldCooperative) ? hold.Task.WaitAsync(ct) : hold.Task);
+            _ = _loadsStarted.Release();
+            switch (_loadHoldMode)
+            {
+                case LoadHold.Cooperative:
+                    await hold.Task.WaitAsync(ct);
+                    break;
+                case LoadHold.IgnoresCancellation:
+                    await hold.Task;
+                    break;
+                case LoadHold.BlocksCaller:
+                    // On the caller's thread, before any task is returned.
+                    hold.Task.GetAwaiter().GetResult();
+                    break;
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(_loadHoldMode), _loadHoldMode, null);
+            }
+        }
+        else
+        {
+            _ = _loadsStarted.Release();
         }
 
         return FailLoads
@@ -122,4 +140,17 @@ internal sealed class HeldOwnedSandboxStore(IOwnedSandboxStore inner) : IOwnedSa
 
         await inner.UpdateAsync(threadId, update, ct);
     }
+}
+
+/// <summary>How a read held by <see cref="HeldOwnedSandboxStore.HoldLoads"/> waits for its gate.</summary>
+internal enum LoadHold
+{
+    /// <summary>Ends early when its caller cancels it.</summary>
+    Cooperative,
+
+    /// <summary>Ignores cancellation once started, as a SQLite read does past its cancellation check.</summary>
+    IgnoresCancellation,
+
+    /// <summary>Blocks its caller's thread before it returns a task, ignoring cancellation.</summary>
+    BlocksCaller,
 }

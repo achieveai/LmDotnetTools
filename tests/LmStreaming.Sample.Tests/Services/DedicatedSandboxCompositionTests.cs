@@ -1405,7 +1405,8 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
 
     /// <summary>
     /// A conversation delete abandoned while its records read hangs stops waiting for that read at once, even a read
-    /// that ignores cancellation (as a SQLite read does once started), so nothing queued behind it waits for the read:
+    /// that blocks its caller's thread before it returns and ignores cancellation (a SQLite read runs synchronously
+    /// past its cancellation check), so nothing queued behind it waits for the read:
     /// a retried delete deletes the sandbox, or the release route retires it and the next turn gets a fresh one. The
     /// hung read ending later deletes nothing more.
     /// </summary>
@@ -1426,7 +1427,7 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
         var a = await fixture.ProvisionAsync("PRs/r-7");
         _ = fixture.BuildAgent(a);
         var session = fixture.Gateway.Creates.Single().SessionId;
-        var loads = fixture.Records.HoldLoads(once: true, cooperative: false);
+        var loads = fixture.Records.HoldLoads(once: true, mode: LoadHold.BlocksCaller);
         try
         {
             var delete = fixture.Client.DeleteAsync($"/api/conversations/{a}");
@@ -1497,7 +1498,7 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
         var a = await fixture.ProvisionAsync("PRs/r-7");
         _ = fixture.BuildAgent(a);
         var session = fixture.Gateway.Creates.Single().SessionId;
-        var loads = fixture.Records.HoldLoads(once: true, cooperative: false);
+        var loads = fixture.Records.HoldLoads(once: true, mode: LoadHold.IgnoresCancellation);
         try
         {
             var delete = fixture.Client.DeleteAsync($"/api/conversations/{a}");
@@ -1626,9 +1627,9 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
     }
 
     /// <summary>
-    /// After a restart, a conversation delete that claims the slot a queued retire took out while the host was still
-    /// adopting the recorded sandbox (its GET in flight) waits for that adoption, then deletes the sandbox once: the
-    /// adopted slot and the record name the same sandbox.
+    /// After a restart, a conversation delete that reads its records while the host is still adopting the recorded
+    /// sandbox (its GET in flight), and a queued retire has taken that slot out, waits for the adoption before it
+    /// commits, then claims the slot and deletes the sandbox once: the adopted slot and the record name the same one.
     /// </summary>
     [Fact]
     public async Task A_conversation_delete_claiming_a_sandbox_still_being_adopted_deletes_it_once()
@@ -1665,7 +1666,7 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
                 await gateway.WaitForProbeStartedAsync();
                 var retire = second.Registry.RetireOwnedSessionsAsync(a);
 
-                // The delete commits, claims the slot the retire took out, and waits for its adoption.
+                // The delete waits for the adoption of the slot the retire took out before it commits.
                 var waiting = second.Logs.WaitForAsync(DeleteWaitsForSlotsTemplate, "OwnerThreadId", a, Patience);
                 loads.SetResult();
                 _ = await waiting;
@@ -1695,6 +1696,242 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
         {
             DetachedStoreTeardown.Purge(root);
         }
+    }
+
+    /// <summary>
+    /// After a restart, a conversation delete waiting for its own sandbox's adoption holds back no other
+    /// conversation's delete: that one commits at once and deletes its own sandbox, and the first deletes its sandbox
+    /// once the adoption resolves.
+    /// </summary>
+    [Fact]
+    public async Task A_conversation_delete_waiting_for_its_adopting_sandbox_holds_back_no_other_conversations_delete()
+    {
+        var root = FakeGatewayWebAppFactory.NewRoot();
+        var gateway = new OwnedSandboxGateway { DescribeSessions = true };
+        try
+        {
+            var (workspaceId, threads, sessions) = await RecordSandboxesThenStopAsync(
+                root,
+                gateway,
+                "PRs/r-7",
+                "PRs/r-8"
+            );
+            var (a, b) = (threads[0], threads[1]);
+            await using var second = await StartAsync(
+                root: root,
+                workspaceId: workspaceId,
+                gateway: gateway,
+                configureServices: services => HostLogCapture.Install(services)
+            );
+            var loads = second.Records.HoldLoads(once: true);
+            var probes = gateway.HoldProbes();
+            try
+            {
+                var deleteB = second.Client.DeleteAsync($"/api/conversations/{b}");
+                await second.Records.WaitForLoadStartedAsync();
+                var adoptB = Task.Run(() => second.BuildAgent(b));
+                await gateway.WaitForProbeStartedAsync();
+                var waiting = second.Logs.WaitForAsync(DeleteWaitsForSlotsTemplate, "OwnerThreadId", b, Patience);
+                loads.SetResult();
+                _ = await waiting;
+
+                using (var deletedA = await second.Client.DeleteAsync($"/api/conversations/{a}").WaitAsync(Patience))
+                {
+                    deletedA.StatusCode.Should().Be(HttpStatusCode.NoContent);
+                }
+
+                await second.Registry.ReleaseOwnedSessionsAsync(a).WaitAsync(Patience);
+                gateway.Deletes.Should().Equal([sessions[0]], "A's delete deletes A's sandbox while B's still waits");
+                deleteB.IsCompleted.Should().BeFalse("B's delete still waits for B's adoption");
+
+                probes.SetResult();
+                _ = await adoptB.WaitAsync(Patience);
+                using (var deletedB = await deleteB.WaitAsync(Patience))
+                {
+                    deletedB.StatusCode.Should().Be(HttpStatusCode.NoContent);
+                }
+
+                await second.Registry.ReleaseOwnedSessionsAsync(b).WaitAsync(Patience);
+                second.LogGateway();
+                gateway.Deletes.Should().Equal([sessions[0], sessions[1]]);
+                gateway.Creates.Should().HaveCount(2, "the restart adopted B's sandbox, creating none");
+            }
+            finally
+            {
+                _ = loads.TrySetResult();
+                _ = probes.TrySetResult();
+            }
+        }
+        finally
+        {
+            DetachedStoreTeardown.Purge(root);
+        }
+    }
+
+    /// <summary>
+    /// After a restart, a conversation delete waiting for its sandbox's adoption, whose GET then fails (500), deletes
+    /// the recorded sandbox once: the failed adoption names no sandbox, so the record does.
+    /// </summary>
+    [Fact]
+    public async Task A_conversation_delete_whose_sandbox_fails_to_adopt_deletes_the_recorded_sandbox_once()
+    {
+        var root = FakeGatewayWebAppFactory.NewRoot();
+        var gateway = new OwnedSandboxGateway { DescribeSessions = true };
+        try
+        {
+            var (workspaceId, threads, sessions) = await RecordSandboxesThenStopAsync(root, gateway, "PRs/r-7");
+            var (a, session) = (threads[0], sessions[0]);
+            await using var second = await StartAsync(
+                root: root,
+                workspaceId: workspaceId,
+                gateway: gateway,
+                configureServices: services => HostLogCapture.Install(services)
+            );
+            var loads = second.Records.HoldLoads(once: true);
+            var probes = gateway.HoldProbes();
+            try
+            {
+                var delete = second.Client.DeleteAsync($"/api/conversations/{a}");
+                await second.Records.WaitForLoadStartedAsync();
+                var adopt = Task.Run(() => second.BuildAgent(a));
+                await gateway.WaitForProbeStartedAsync();
+                var waiting = second.Logs.WaitForAsync(DeleteWaitsForSlotsTemplate, "OwnerThreadId", a, Patience);
+                loads.SetResult();
+                _ = await waiting;
+
+                gateway.FailProbesWithStatus = 500;
+                probes.SetResult();
+                var failure = await Record.ExceptionAsync(() => adopt.WaitAsync(Patience));
+                failure
+                    .Should()
+                    .NotBeNull()
+                    .And.Subject.ToString()
+                    .Should()
+                    .Contain($"Could not check whether the sandbox gateway still has sandbox '{session}'");
+                gateway.FailProbesWithStatus = 0;
+
+                using (var deleted = await delete.WaitAsync(Patience))
+                {
+                    deleted.StatusCode.Should().Be(HttpStatusCode.NoContent);
+                }
+
+                await second.Registry.ReleaseOwnedSessionsAsync(a).WaitAsync(Patience);
+                second.LogGateway();
+                gateway.DeleteAttempts.Should().Be(1, "only the record names the sandbox, once");
+                gateway.Deletes.Should().Equal(session);
+                gateway.Creates.Should().ContainSingle("nothing was created after the restart");
+            }
+            finally
+            {
+                _ = loads.TrySetResult();
+                _ = probes.TrySetResult();
+            }
+        }
+        finally
+        {
+            DetachedStoreTeardown.Purge(root);
+        }
+    }
+
+    /// <summary>
+    /// After a restart, a conversation delete still waiting for its sandbox's adoption when its 30-second wait ends is
+    /// abandoned before it commits: it answers 503 and deletes nothing, the abandonment ends the wait at once (while
+    /// the adoption is still in flight), and the conversation and its record stay. Once the adoption resolves, a
+    /// retried delete deletes the sandbox.
+    /// </summary>
+    [Fact]
+    public async Task A_conversation_delete_still_waiting_for_an_adoption_at_its_timeout_is_abandoned_before_it_commits()
+    {
+        var root = FakeGatewayWebAppFactory.NewRoot();
+        var gateway = new OwnedSandboxGateway { DescribeSessions = true };
+        try
+        {
+            var (workspaceId, threads, sessions) = await RecordSandboxesThenStopAsync(root, gateway, "PRs/r-7");
+            var (a, session) = (threads[0], sessions[0]);
+            var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+            await using var second = await StartAsync(
+                root: root,
+                workspaceId: workspaceId,
+                gateway: gateway,
+                timeProvider: clock,
+                configureServices: services =>
+                {
+                    HostLogCapture.Install(services);
+                    _ = services.AddSingleton<TimeProvider>(clock);
+                }
+            );
+            var loads = second.Records.HoldLoads(once: true);
+            var probes = gateway.HoldProbes();
+            try
+            {
+                var delete = second.Client.DeleteAsync($"/api/conversations/{a}");
+                await second.Records.WaitForLoadStartedAsync();
+                var adopt = Task.Run(() => second.BuildAgent(a));
+                await gateway.WaitForProbeStartedAsync();
+                var waiting = second.Logs.WaitForAsync(DeleteWaitsForSlotsTemplate, "OwnerThreadId", a, Patience);
+                loads.SetResult();
+                _ = await waiting;
+
+                var abandoned = second.Logs.WaitForAsync(DeleteAbandonedTemplate, "OwnerThreadId", a, Patience);
+                using (var timedOut = await AdvanceUntilAsync(clock, delete, TimeSpan.FromSeconds(31)))
+                {
+                    timedOut.StatusCode.Should().Be(HttpStatusCode.ServiceUnavailable);
+                }
+
+                // The adoption's GET is still held: only the abandonment can have ended the wait.
+                _ = await abandoned;
+                gateway.DeleteAttempts.Should().Be(0, "an abandoned delete deletes nothing");
+                (await second.Store.LoadMetadataAsync(a)).Should().NotBeNull("the conversation is kept");
+                (await second.Registry.LoadOwnedSandboxesAsync(a))
+                    .Select(record => (record.SessionId, record.Retired))
+                    .Should()
+                    .Equal([(session, false)], "its record is kept for a later delete");
+
+                probes.SetResult();
+                _ = await adopt.WaitAsync(Patience);
+                using (var retried = await second.Client.DeleteAsync($"/api/conversations/{a}").WaitAsync(Patience))
+                {
+                    retried.StatusCode.Should().Be(HttpStatusCode.NoContent);
+                }
+
+                await second.Registry.ReleaseOwnedSessionsAsync(a).WaitAsync(Patience);
+                second.LogGateway();
+                gateway.Deletes.Should().Equal(session);
+                gateway.Creates.Should().ContainSingle("the restart adopted the sandbox, creating none");
+            }
+            finally
+            {
+                _ = loads.TrySetResult();
+                _ = probes.TrySetResult();
+            }
+        }
+        finally
+        {
+            DetachedStoreTeardown.Purge(root);
+        }
+    }
+
+    /// <summary>
+    /// A first host over <paramref name="root"/> and <paramref name="gateway"/>: provisions one conversation per
+    /// directory and builds its agent, so each records its own sandbox, then stops without deleting any.
+    /// </summary>
+    private async Task<(string WorkspaceId, string[] Threads, string[] Sessions)> RecordSandboxesThenStopAsync(
+        string root,
+        OwnedSandboxGateway gateway,
+        params string[] directories
+    )
+    {
+        await using var first = await StartAsync(root: root, gateway: gateway);
+        var threads = new string[directories.Length];
+        var sessions = new string[directories.Length];
+        for (var i = 0; i < directories.Length; i++)
+        {
+            threads[i] = await first.ProvisionAsync(directories[i]);
+            _ = first.BuildAgent(threads[i]);
+            sessions[i] = OwnSessionId(first, threads[i])!;
+        }
+
+        return (first.WorkspaceId, threads, sessions);
     }
 
     [Theory]
