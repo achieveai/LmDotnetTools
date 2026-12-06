@@ -9,20 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **LmStreaming: a turn cannot start on a conversation that is being deleted (#1001).** A send that arrived while a
   conversation delete read its sandbox records used to build a new agent: it took over the sandbox the delete was
-  deleting, and its turn was erased with the conversation. From that read until the conversation is deleted, no
-  agent is built for it. Over REST, a send, a freeze, an unfreeze, a manual compaction (where enabled) and a mode or
-  provider switch that reach the held admission check answer `409 conversation_delete_in_progress`; one whose
-  persisted provider is unavailable can answer `503 provider_unavailable` first. A chat socket whose setup reaches the
-  held check gets that error frame and closes; one whose persisted provider is unavailable gets `provider_unavailable`
-  instead. A sub-agent tab whose caller may write the conversation and replay the child's transcript gets the same
-  frame when the parent is not loaded and its rebuild meets the hold. A read-only tab with no live stream still
-  replays a nonempty transcript its caller may read; otherwise it gets `subagent_unavailable` and closes. Retry once
-  the delete answers: a deleted conversation's send answers `404`; on a kept conversation the delete no longer blocks
-  the send, and the usual send checks apply. Only a delete abandoned before it commits (`503`, or its caller went away
-  first) releases its own hold at once; one whose commit wins that race holds admission through the conversation
-  delete. While DELETEs overlap, the last hold to end clears the admission block; a deleted conversation stays
-  deleted. `MultiTurnAgentPool.TryHoldAdmissionWhileNotPooled` and `ConversationAdmissionClosedException` are new;
-  callers that take no hold see no change.
+  deleting, and its turn was erased with the conversation. From that read until the conversation is deleted, no agent is
+  built for it. Over REST, a send, a freeze, an unfreeze, a manual compaction (where enabled) and a mode or provider
+  switch that reach the held admission check answer `409 conversation_delete_in_progress`; one whose persisted provider
+  is unavailable can answer `503 provider_unavailable` first. A chat socket whose setup reaches the held check gets that
+  error frame and closes. A socket stopped earlier gets that step's answer instead: HTTP `404` from the Mini App gate
+  before the upgrade, or `provider_unavailable` when setup reaches provider validation with an unavailable persisted
+  provider. A sub-agent tab whose caller may write the conversation and replay the child's transcript gets the same
+  frame when the parent is not loaded and its rebuild meets the hold. A read-only tab with no live stream still replays
+  a nonempty transcript its caller may read; otherwise it gets `subagent_unavailable` and closes. Retry a refused,
+  otherwise valid REST send only after every outstanding delete has finished: a deleted conversation's send answers
+  `404`; on a kept conversation the delete no longer blocks the send, and the usual send checks apply. Do not retry a
+  refused mode switch the same way: with identity enforcement off, one retried after a hard delete can create a fresh
+  conversation at that id. Only a delete abandoned before it commits (`503`, or its caller went away first) releases its
+  own hold at once; one whose commit wins that race holds admission through the conversation delete. While DELETEs
+  overlap, the last hold to end clears the admission block; a deleted conversation stays deleted.
+  `MultiTurnAgentPool.TryHoldAdmissionWhileNotPooled` and `ConversationAdmissionClosedException` are new; callers that
+  take no hold see no change.
 
 - **Sandbox: unreadable charsets in the REST replies listed below now map to `Protocol` (#1026).** A Content-Type
   charset the runtime cannot decode (unknown, such as `x-bogus`, which throws `InvalidOperationException`; or disabled,

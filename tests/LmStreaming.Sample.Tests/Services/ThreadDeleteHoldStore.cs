@@ -4,13 +4,15 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 namespace LmStreaming.Sample.Tests.Services;
 
 /// <summary>
-/// The host's <see cref="IConversationStore"/>, plus a one-shot hold: the next <see cref="DeleteThreadAsync"/> of a
-/// chosen thread waits until released. Lets a test act after a conversation delete has committed its sandboxes and
-/// before the store removes the thread. The run ledger is the wrapped store's, which a pooled agent needs.
+/// The host's <see cref="IConversationStore"/>, plus one-shot holds: the next <see cref="DeleteThreadAsync"/> of a
+/// chosen thread, or the next metadata update that marks it deleted (a fork parent's delete), waits until released.
+/// Lets a test act after a conversation delete has committed its sandboxes and before the store removes or hides the
+/// thread. The run ledger is the wrapped store's, which a pooled agent needs.
 /// </summary>
 internal sealed class ThreadDeleteHoldStore(IConversationStore inner) : IConversationStore, IRunLedgerStore
 {
     private Hold? _hold;
+    private Hold? _markerHold;
 
     /// <summary>Replaces the registered conversation store with one that wraps it.</summary>
     public static ThreadDeleteHoldStore Install(IServiceCollection services)
@@ -34,6 +36,17 @@ internal sealed class ThreadDeleteHoldStore(IConversationStore inner) : IConvers
     {
         var hold = new Hold(threadId);
         Volatile.Write(ref _hold, hold);
+        return (hold.Entered.Task, hold.Release);
+    }
+
+    /// <summary>
+    /// Holds the next metadata update that marks <paramref name="threadId"/> deleted, as a delete of a conversation
+    /// with forks does. Other updates of the thread pass.
+    /// </summary>
+    public (Task Entered, TaskCompletionSource Release) HoldNextDeleteMarker(string threadId)
+    {
+        var hold = new Hold(threadId);
+        Volatile.Write(ref _markerHold, hold);
         return (hold.Entered.Task, hold.Release);
     }
 
@@ -69,11 +82,32 @@ internal sealed class ThreadDeleteHoldStore(IConversationStore inner) : IConvers
     public Task SaveMetadataAsync(string threadId, ThreadMetadata metadata, CancellationToken ct = default) =>
         inner.SaveMetadataAsync(threadId, metadata, ct);
 
-    public Task UpdateMetadataAsync(
+    public async Task UpdateMetadataAsync(
         string threadId,
         Func<ThreadMetadata?, ThreadMetadata> update,
         CancellationToken ct = default
-    ) => inner.UpdateMetadataAsync(threadId, update, ct);
+    )
+    {
+        if (
+            Volatile.Read(ref _markerHold) is { } hold
+            && string.Equals(hold.ThreadId, threadId, StringComparison.Ordinal)
+        )
+        {
+            // The update is a pure function of the stored metadata, so a trial run shows whether it is the marker.
+            var current = await inner.LoadMetadataAsync(threadId, ct);
+            if (
+                !ConversationLineage.IsDeleted(current)
+                && ConversationLineage.IsDeleted(update(current))
+                && ReferenceEquals(Interlocked.CompareExchange(ref _markerHold, null, hold), hold)
+            )
+            {
+                _ = hold.Entered.TrySetResult();
+                await hold.Release.Task.WaitAsync(ct);
+            }
+        }
+
+        await inner.UpdateMetadataAsync(threadId, update, ct);
+    }
 
     public async Task DeleteThreadAsync(string threadId, CancellationToken ct = default)
     {
