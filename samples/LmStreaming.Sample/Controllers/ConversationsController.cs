@@ -2881,8 +2881,8 @@ public class ConversationsController(
 
             logger.LogError(
                 ex,
-                "Could not read the dedicated sandboxes of conversation {ThreadId}; the conversation is kept so a "
-                    + "retry deletes them",
+                "Could not read the dedicated sandboxes of conversation {ThreadId}, or one was still being created or "
+                    + "adopted when the wait ended; the conversation is kept so a retry deletes them",
                 threadId
             );
             return StatusCode(
@@ -2891,7 +2891,8 @@ public class ConversationsController(
                 {
                     error = "conversation_sandboxes_unreadable",
                     code = "conversation_sandboxes_unreadable",
-                    detail = "The conversation's sandboxes could not be read, so it was not deleted. Retry the delete.",
+                    detail = "The conversation's sandboxes could not be read, or one was still being created or "
+                        + "adopted, so it was not deleted. Retry the delete.",
                     threadId,
                 }
             );

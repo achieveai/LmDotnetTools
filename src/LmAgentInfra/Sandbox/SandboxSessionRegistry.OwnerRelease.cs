@@ -540,9 +540,14 @@ public sealed partial class SandboxSessionRegistry
                 threadId,
                 unresolved.Count
             );
+            // Each slot is observed on the thread pool: one still inside its factory (a synchronous store open) blocks
+            // whoever reads its value, and that must not be the owner's release queue, or an abandonment could not end
+            // the wait.
             try
             {
-                await Task.WhenAll(unresolved.Select(ObserveSlotAsync))
+                await Task.WhenAll(
+                        unresolved.Select(slot => Task.Run(() => ObserveSlotAsync(slot), CancellationToken.None))
+                    )
                     .WaitAsync(deletion.AbandonedToken)
                     .ConfigureAwait(false);
             }

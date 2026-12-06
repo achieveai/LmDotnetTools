@@ -1912,6 +1912,168 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
     }
 
     /// <summary>
+    /// After a restart, a conversation delete waiting for an adoption whose records read blocks its caller (a
+    /// synchronous store open inside the slot's factory) is still abandoned at its timeout: the abandonment ends the
+    /// wait at once, while the adoption is still blocked, and nothing is deleted. Once the adoption resolves, a
+    /// retried delete deletes the sandbox.
+    /// </summary>
+    [Fact]
+    public async Task A_conversation_delete_waiting_for_an_adoption_that_blocks_its_caller_is_still_abandoned_at_its_timeout()
+    {
+        var root = FakeGatewayWebAppFactory.NewRoot();
+        var gateway = new OwnedSandboxGateway { DescribeSessions = true };
+        try
+        {
+            var (workspaceId, threads, sessions) = await RecordSandboxesThenStopAsync(root, gateway, "PRs/r-7");
+            var (a, session) = (threads[0], sessions[0]);
+            var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+            await using var second = await StartAsync(
+                root: root,
+                workspaceId: workspaceId,
+                gateway: gateway,
+                timeProvider: clock,
+                configureServices: services =>
+                {
+                    HostLogCapture.Install(services);
+                    _ = services.AddSingleton<TimeProvider>(clock);
+                }
+            );
+            var workspace = await second
+                .Services.GetRequiredService<LmStreaming.Sample.Persistence.IWorkspaceStore>()
+                .GetAsync(second.WorkspaceId);
+            var ownRef = Program.BuildWorkspaceRef(second.WorkspaceId, workspace) with
+            {
+                OwnerThreadId = a,
+                WorkingDir = ConversationDedicatedSandbox.ResolveWorkingDir("PRs/r-7", workspace?.WorkingDir),
+            };
+            var loads = second.Records.HoldLoads(once: true, mode: LoadHold.BlocksCaller);
+            try
+            {
+                // Blocks the thread that runs the slot's factory, so on the thread pool.
+                var adopt = Task.Run(() => second.Registry.GetOrCreateSessionAsync(ownRef));
+                await second.Records.WaitForLoadStartedAsync();
+                var waiting = second.Logs.WaitForAsync(DeleteWaitsForSlotsTemplate, "OwnerThreadId", a, Patience);
+                var delete = second.Client.DeleteAsync($"/api/conversations/{a}");
+                _ = await waiting;
+
+                var abandoned = second.Logs.WaitForAsync(DeleteAbandonedTemplate, "OwnerThreadId", a, Patience);
+                using (var timedOut = await AdvanceUntilAsync(clock, delete, TimeSpan.FromSeconds(31)))
+                {
+                    timedOut.StatusCode.Should().Be(HttpStatusCode.ServiceUnavailable);
+                }
+
+                // The adoption's read still blocks its caller: only the abandonment can have ended the wait.
+                _ = await abandoned;
+                gateway.DeleteAttempts.Should().Be(0, "an abandoned delete deletes nothing");
+                (await second.Store.LoadMetadataAsync(a)).Should().NotBeNull("the conversation is kept");
+
+                loads.SetResult();
+                (await adopt.WaitAsync(Patience)).SessionId.Should().Be(session);
+                using (var retried = await second.Client.DeleteAsync($"/api/conversations/{a}").WaitAsync(Patience))
+                {
+                    retried.StatusCode.Should().Be(HttpStatusCode.NoContent);
+                }
+
+                await second.Registry.ReleaseOwnedSessionsAsync(a).WaitAsync(Patience);
+                second.LogGateway();
+                gateway.Deletes.Should().Equal(session);
+            }
+            finally
+            {
+                _ = loads.TrySetResult();
+            }
+        }
+        finally
+        {
+            DetachedStoreTeardown.Purge(root);
+        }
+    }
+
+    /// <summary>
+    /// After a restart, a conversation delete waiting for one adoption keeps waiting when a second slot of the same
+    /// conversation is admitted meanwhile (after a stop-only release took the first out) and only the first then
+    /// resolves: it looks again before it commits, so at its timeout it is abandoned with 503 and deletes nothing.
+    /// </summary>
+    [Fact]
+    public async Task A_conversation_delete_keeps_waiting_for_a_slot_admitted_during_its_wait()
+    {
+        var root = FakeGatewayWebAppFactory.NewRoot();
+        var gateway = new OwnedSandboxGateway { DescribeSessions = true };
+        try
+        {
+            var (workspaceId, threads, sessions) = await RecordSandboxesThenStopAsync(root, gateway, "PRs/r-7");
+            var (a, session) = (threads[0], sessions[0]);
+            var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+            await using var second = await StartAsync(
+                root: root,
+                workspaceId: workspaceId,
+                gateway: gateway,
+                timeProvider: clock,
+                configureServices: services =>
+                {
+                    HostLogCapture.Install(services);
+                    _ = services.AddSingleton<TimeProvider>(clock);
+                }
+            );
+            var workspace = await second
+                .Services.GetRequiredService<LmStreaming.Sample.Persistence.IWorkspaceStore>()
+                .GetAsync(second.WorkspaceId);
+            var ownRef = Program.BuildWorkspaceRef(second.WorkspaceId, workspace) with
+            {
+                OwnerThreadId = a,
+                WorkingDir = ConversationDedicatedSandbox.ResolveWorkingDir("PRs/r-7", workspace?.WorkingDir),
+            };
+            var firstProbe = gateway.HoldProbes();
+            TaskCompletionSource? secondProbe = null;
+            try
+            {
+                var adopt1 = second.Registry.GetOrCreateSessionAsync(ownRef);
+                await gateway.WaitForProbeStartedAsync();
+                var waiting = second.Logs.WaitForAsync(DeleteWaitsForSlotsTemplate, "OwnerThreadId", a, Patience);
+                var delete = second.Client.DeleteAsync($"/api/conversations/{a}");
+                _ = await waiting;
+
+                // A stop-only release takes the first slot out, so a second is admitted while the delete waits.
+                var release = second.Registry.ReleaseOwnedSessionsAsync(a);
+                secondProbe = gateway.HoldProbes();
+                var adopt2 = second.Registry.GetOrCreateSessionAsync(ownRef);
+                await gateway.WaitForProbeStartedAsync();
+
+                var waitingAgain = second.Logs.WaitForAsync(DeleteWaitsForSlotsTemplate, "OwnerThreadId", a, Patience);
+                firstProbe.SetResult();
+                (await adopt1.WaitAsync(Patience)).SessionId.Should().Be(session);
+                _ = await waitingAgain;
+                delete.IsCompleted.Should().BeFalse("the delete still waits for the second slot");
+
+                var abandoned = second.Logs.WaitForAsync(DeleteAbandonedTemplate, "OwnerThreadId", a, Patience);
+                using (var timedOut = await AdvanceUntilAsync(clock, delete, TimeSpan.FromSeconds(31)))
+                {
+                    timedOut.StatusCode.Should().Be(HttpStatusCode.ServiceUnavailable);
+                }
+
+                _ = await abandoned;
+                (await second.Store.LoadMetadataAsync(a)).Should().NotBeNull("the conversation is kept");
+
+                // Only the stop-only release deletes: the sandbox it took out, once.
+                secondProbe.SetResult();
+                _ = await Record.ExceptionAsync(() => adopt2.WaitAsync(Patience));
+                await release.WaitAsync(Patience);
+                second.LogGateway();
+                gateway.Deletes.Should().Equal(session);
+            }
+            finally
+            {
+                _ = firstProbe.TrySetResult();
+                _ = secondProbe?.TrySetResult();
+            }
+        }
+        finally
+        {
+            DetachedStoreTeardown.Purge(root);
+        }
+    }
+
+    /// <summary>
     /// After a restart, two slots that adopted the same recorded sandbox (the second while the first, already taken
     /// out by a release, was still adopting) and that one release then deletes together get one DELETE, and both are
     /// forgotten.
