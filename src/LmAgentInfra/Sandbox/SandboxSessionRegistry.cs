@@ -2061,15 +2061,11 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
         SandboxException? lastFailure = null;
 
         // A released dedicated sandbox whose DELETE is not confirmed yet still mounts the workspace.
-        foreach (var (retiring, key) in _retiringSessions.Where(entry => Matches(entry.Value)).ToList())
-        {
-            ct.ThrowIfCancellationRequested();
-            if (await TryDeleteRetiringAsync(retiring, key).ConfigureAwait(false) is { } refused)
-            {
-                failures++;
-                lastFailure = refused;
-            }
-        }
+        (failures, lastFailure) = await DeleteRetiringAsync(
+                [.. _retiringSessions.Where(entry => Matches(entry.Value))],
+                ct
+            )
+            .ConfigureAwait(false);
 
         foreach (var entry in entries)
         {

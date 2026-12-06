@@ -1912,6 +1912,70 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
     }
 
     /// <summary>
+    /// After a restart, two slots that adopted the same recorded sandbox (the second while the first, already taken
+    /// out by a release, was still adopting) and that one release then deletes together get one DELETE, and both are
+    /// forgotten.
+    /// </summary>
+    [Fact]
+    public async Task Two_released_slots_that_adopted_one_sandbox_send_it_one_delete()
+    {
+        var root = FakeGatewayWebAppFactory.NewRoot();
+        var gateway = new OwnedSandboxGateway { DescribeSessions = true };
+        try
+        {
+            var (workspaceId, threads, sessions) = await RecordSandboxesThenStopAsync(root, gateway, "PRs/r-7");
+            var (a, session) = (threads[0], sessions[0]);
+            await using var second = await StartAsync(root: root, workspaceId: workspaceId, gateway: gateway);
+            var workspace = await second
+                .Services.GetRequiredService<LmStreaming.Sample.Persistence.IWorkspaceStore>()
+                .GetAsync(second.WorkspaceId);
+            var ownRef = Program.BuildWorkspaceRef(second.WorkspaceId, workspace) with
+            {
+                OwnerThreadId = a,
+                WorkingDir = ConversationDedicatedSandbox.ResolveWorkingDir("PRs/r-7", workspace?.WorkingDir),
+            };
+            var probes = gateway.HoldProbes();
+            TaskCompletionSource? loads = null;
+            try
+            {
+                var adopt1 = second.Registry.GetOrCreateSessionAsync(ownRef);
+                await gateway.WaitForProbeStartedAsync();
+
+                // A conversation delete still reading its records holds the owner's later releases back, so both slots
+                // are out by the time the first release runs.
+                loads = second.Records.HoldLoads(once: true);
+                var deletion = second.Registry.StartDeletingOwnedSessions(a, callerCredential: null);
+                await second.Records.WaitForLoadStartedAsync();
+                var release1 = second.Registry.ReleaseOwnedSessionsAsync(a);
+                var adopt2 = second.Registry.GetOrCreateSessionAsync(ownRef);
+                await gateway.WaitForProbeStartedAsync();
+                var release2 = second.Registry.ReleaseOwnedSessionsAsync(a);
+                deletion.TryAbandon().Should().BeTrue();
+
+                probes.SetResult();
+                (await adopt1.WaitAsync(Patience)).SessionId.Should().Be(session);
+                (await adopt2.WaitAsync(Patience)).SessionId.Should().Be(session, "it adopted the same record");
+                await release1.WaitAsync(Patience);
+                await release2.WaitAsync(Patience);
+                second.LogGateway();
+                gateway.DeleteAttempts.Should().Be(1, "both slots name one sandbox");
+                gateway.Deletes.Should().Equal(session);
+                gateway.Creates.Should().ContainSingle("both slots adopted the recorded sandbox");
+                second.Registry.TryGetSessionById(session, out _).Should().BeFalse();
+            }
+            finally
+            {
+                _ = loads?.TrySetResult();
+                _ = probes.TrySetResult();
+            }
+        }
+        finally
+        {
+            DetachedStoreTeardown.Purge(root);
+        }
+    }
+
+    /// <summary>
     /// A first host over <paramref name="root"/> and <paramref name="gateway"/>: provisions one conversation per
     /// directory and builds its agent, so each records its own sandbox, then stops without deleting any.
     /// </summary>

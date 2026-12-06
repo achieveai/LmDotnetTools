@@ -56,7 +56,10 @@ public sealed partial class SandboxSessionRegistry
 
         private readonly TaskCompletionSource _read = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        /// <summary>Canceled when the delete is abandoned, which ends a records read still running.</summary>
+        /// <summary>
+        /// Canceled when the delete is abandoned: the delete stops waiting for its records read and for the owner's
+        /// slots still resolving. A store read that observes the token ends too; one that does not runs on, unawaited.
+        /// </summary>
         private readonly CancellationTokenSource _abandoned = new();
         private int _state;
         private Action? _onAbandoned;
@@ -64,7 +67,7 @@ public sealed partial class SandboxSessionRegistry
         /// <summary>
         /// Completes once the records are read and the delete is committed: delete the conversation then, as its
         /// records go with it. Faults when they could not be read. Canceled when the delete was abandoned first,
-        /// including when the read then failed, or ended because the abandonment canceled it.
+        /// including when the read then failed, or was still running when the abandonment ended the wait for it.
         /// </summary>
         public Task Read => _read.Task;
 
@@ -76,7 +79,7 @@ public sealed partial class SandboxSessionRegistry
 
         internal SandboxCredential? CallerCredential { get; }
 
-        /// <summary>Canceled once the delete is abandoned: the records read stops at once.</summary>
+        /// <summary>Canceled once the delete is abandoned: its waits end at once (see <see cref="_abandoned"/>).</summary>
         internal CancellationToken AbandonedToken => _abandoned.Token;
 
         /// <summary>Whether the delete was abandoned before it committed.</summary>
@@ -440,22 +443,12 @@ public sealed partial class SandboxSessionRegistry
             return;
         }
 
-        var failures = 0;
-        SandboxException? lastFailure = null;
-        foreach (var (retiring, key) in _retiringSessions.ToList())
-        {
-            if (!string.Equals(key.OwnerThreadId, threadId, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            if (await TryDeleteRetiringAsync(retiring, key).ConfigureAwait(false) is { } refused)
-            {
-                failures++;
-                lastFailure = refused;
-            }
-        }
-
+        var (failures, lastFailure) = await DeleteRetiringAsync([
+                .. _retiringSessions.Where(entry =>
+                    string.Equals(entry.Value.OwnerThreadId, threadId, StringComparison.Ordinal)
+                ),
+            ])
+            .ConfigureAwait(false);
         if (lastFailure is not null)
         {
             throw ReleaseFailure(failures, $"of thread '{threadId}'", lastFailure);
@@ -837,18 +830,87 @@ public sealed partial class SandboxSessionRegistry
         (string WorkspaceId, string AppId, bool ReadOnlyEgress, string? OwnerThreadId) key
     )
     {
-        SandboxSession session;
-        try
+        var (_, lastFailure) = await DeleteRetiringAsync([new(retiring, key)]).ConfigureAwait(false);
+        return lastFailure;
+    }
+
+    /// <summary>
+    /// Deletes the retiring sessions of <paramref name="batch"/> and forgets each the gateway confirms gone, with one
+    /// DELETE per sandbox: slots that resolved to the same sandbox (two adoptions of one record, say) go together. A
+    /// refused sandbox stays tracked, every slot of it.
+    /// </summary>
+    /// <returns>How many sandboxes the gateway refused, and the last refusal.</returns>
+    private async Task<(int Failures, SandboxException? LastFailure)> DeleteRetiringAsync(
+        IEnumerable<
+            KeyValuePair<
+                Lazy<Task<SandboxSession>>,
+                (string WorkspaceId, string AppId, bool ReadOnlyEgress, string? OwnerThreadId)
+            >
+        > batch,
+        CancellationToken ct = default
+    )
+    {
+        var bySandbox = new Dictionary<
+            string,
+            List<(
+                Lazy<Task<SandboxSession>> Slot,
+                (string WorkspaceId, string AppId, bool ReadOnlyEgress, string? OwnerThreadId) Key,
+                SandboxSession Session
+            )>
+        >(StringComparer.Ordinal);
+        foreach (var (retiring, key) in batch)
         {
-            // Usually complete. A create still in flight is awaited, then deleted: skipped, it would live on untracked.
-            session = await retiring.Value.ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            SandboxSession session;
+            try
+            {
+                // Usually complete. A create still in flight is awaited, then deleted: skipped, it would live on
+                // untracked.
+                session = await retiring.Value.ConfigureAwait(false);
+            }
+            catch
+            {
+                // A create that failed left no sandbox.
+                _ = _retiringSessions.TryRemove(retiring, out _);
+                continue;
+            }
+
+            if (!bySandbox.TryGetValue(session.SessionId, out var slots))
+            {
+                bySandbox[session.SessionId] = slots = [];
+            }
+
+            slots.Add((retiring, key, session));
         }
-        catch
+
+        var failures = 0;
+        SandboxException? lastFailure = null;
+        foreach (var slots in bySandbox.Values)
         {
-            // A create that failed left no sandbox.
-            _ = _retiringSessions.TryRemove(retiring, out _);
-            return null;
+            ct.ThrowIfCancellationRequested();
+            if (await TryDeleteRetiringSandboxAsync(slots).ConfigureAwait(false) is { } refused)
+            {
+                failures++;
+                lastFailure = refused;
+            }
         }
+
+        return (failures, lastFailure);
+    }
+
+    /// <summary>
+    /// Sends one DELETE for the sandbox every slot of <paramref name="slots"/> resolved to, and forgets them once the
+    /// gateway confirms. Returns the refusal, leaving them tracked, when the gateway refuses.
+    /// </summary>
+    private async Task<SandboxException?> TryDeleteRetiringSandboxAsync(
+        IReadOnlyList<(
+            Lazy<Task<SandboxSession>> Slot,
+            (string WorkspaceId, string AppId, bool ReadOnlyEgress, string? OwnerThreadId) Key,
+            SandboxSession Session
+        )> slots
+    )
+    {
+        var (_, key, session) = slots[0];
 
         // Pinned for the DELETE: a liveness eviction of this session meanwhile (a refresh that read its 404) drops
         // the session's own refcount, and the last one disposes the client, cancelling the DELETE in flight.
@@ -878,16 +940,26 @@ public sealed partial class SandboxSessionRegistry
             DecrementSessionRefAndMaybeDispose(credential);
         }
 
-        // Only the caller that forgets it also clears its state: a workspace release may have deleted it meanwhile.
-        if (_retiringSessions.TryRemove(retiring, out _))
+        // Only the caller that forgets a slot also clears its state: a workspace release may have deleted it meanwhile.
+        // Each distinct session object once: the reverse map drops only the entry that still points at it.
+        var evicted = new HashSet<SandboxSession>(ReferenceEqualityComparer.Instance);
+        foreach (var (slot, slotKey, slotSession) in slots)
         {
-            _logger.LogInformation(
-                "Released sandbox session {SessionId} of owner {OwnerThreadId}",
-                session.SessionId,
-                key.OwnerThreadId
-            );
-            _ = _replacedSessions.TryRemove(key, out _);
-            await EvictSessionStateAsync(session).ConfigureAwait(false);
+            if (!_retiringSessions.TryRemove(slot, out _))
+            {
+                continue;
+            }
+
+            _ = _replacedSessions.TryRemove(slotKey, out _);
+            if (evicted.Add(slotSession))
+            {
+                _logger.LogInformation(
+                    "Released sandbox session {SessionId} of owner {OwnerThreadId}",
+                    slotSession.SessionId,
+                    slotKey.OwnerThreadId
+                );
+                await EvictSessionStateAsync(slotSession).ConfigureAwait(false);
+            }
         }
 
         return null;
