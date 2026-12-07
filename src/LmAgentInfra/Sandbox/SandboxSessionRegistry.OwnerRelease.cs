@@ -219,10 +219,19 @@ public sealed partial class SandboxSessionRegistry
             CancellationToken.None,
             deletion
         );
+        var completion = FinishDeletionAsync(release, deletion);
+        // Observed here: a delete whose records read failed reports that through Read, and its caller (a 503) never
+        // waits on Completion.
+        _ = completion.ContinueWith(
+            task => _ = task.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default
+        );
         // An abandoned delete stops holding back the owner's record writes at once: the kept conversation's next
         // sandbox must be recorded, even while this delete still waits behind an earlier release.
         deletion.Start(
-            FinishDeletionAsync(release, deletion),
+            completion,
             () => _ = _ownersBeingDeleted.TryRemove(new KeyValuePair<string, Task>(threadId, release))
         );
         return deletion;
