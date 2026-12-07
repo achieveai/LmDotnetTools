@@ -1880,10 +1880,11 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
             _ = await abandoned;
 
             delete.IsCompleted.Should().BeFalse("the route's warning is held");
-            FluentActions
-                .Invoking(() => fixture.BuildAgent(a))
+            // On its own task and bounded, so a build that waits on the held route fails here rather than hanging.
+            await FluentActions
+                .Awaiting(() => Task.Run(() => fixture.BuildAgent(a)).WaitAsync(Patience))
                 .Should()
-                .NotThrow("an abandoned delete releases its hold before it logs");
+                .NotThrowAsync("an abandoned delete releases its hold before it logs");
             fixture.Pool.HasAgent(a).Should().BeTrue();
         }
         finally
