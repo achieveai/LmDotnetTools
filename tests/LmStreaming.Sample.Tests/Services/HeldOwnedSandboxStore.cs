@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using LmStreaming.Sample.Services;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -12,6 +13,10 @@ namespace LmStreaming.Sample.Tests.Services;
 internal sealed class HeldOwnedSandboxStore(IOwnedSandboxStore inner) : IOwnedSandboxStore
 {
     private static readonly TimeSpan S_patience = TimeSpan.FromSeconds(10);
+
+    /// <summary>How long a read held by <see cref="LoadHold.BlocksCaller"/> blocks its thread at most: a test that never
+    /// releases it fails instead of pinning a thread.</summary>
+    private static readonly TimeSpan S_blockedReadBound = TimeSpan.FromSeconds(60);
 
     private readonly object _gate = new();
     private readonly List<string> _writes = [];
@@ -108,7 +113,22 @@ internal sealed class HeldOwnedSandboxStore(IOwnedSandboxStore inner) : IOwnedSa
                         TaskContinuationOptions.ExecuteSynchronously,
                         TaskScheduler.Default
                     );
-                    released.Wait();
+                    if (!released.Wait(S_blockedReadBound))
+                    {
+                        throw new TimeoutException("A read held by BlocksCaller was never released.");
+                    }
+
+                    // Fails as the gate does, as an awaited hold would.
+                    if (hold.Task.Exception is { } failed)
+                    {
+                        ExceptionDispatchInfo.Throw(failed.InnerException ?? failed);
+                    }
+
+                    if (hold.Task.IsCanceled)
+                    {
+                        throw new OperationCanceledException("The held read's gate was cancelled.");
+                    }
+
                     break;
                 default:
                     throw new ArgumentOutOfRangeException(nameof(_loadHoldMode), _loadHoldMode, null);

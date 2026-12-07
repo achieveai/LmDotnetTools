@@ -545,7 +545,7 @@ public sealed partial class SandboxSessionRegistry
             // wait at once.
             try
             {
-                await Task.WhenAll(unresolved.Select(ObserveSlotAsync))
+                await Task.WhenAll(unresolved.Select(slot => ObserveSlotAsync(slot, deletion.AbandonedToken)))
                     .WaitAsync(deletion.AbandonedToken)
                     .ConfigureAwait(false);
             }
@@ -578,16 +578,20 @@ public sealed partial class SandboxSessionRegistry
         ];
     }
 
-    /// <summary>Completes once <paramref name="slot"/> resolves, either way.</summary>
-    private static async Task ObserveSlotAsync(Lazy<Task<SandboxSession>> slot)
+    /// <summary>
+    /// Completes once <paramref name="slot"/> resolves, either way, or once <paramref name="abandoned"/> is cancelled:
+    /// an abandoned delete leaves nothing waiting on a stalled create.
+    /// </summary>
+    private static async Task ObserveSlotAsync(Lazy<Task<SandboxSession>> slot, CancellationToken abandoned)
     {
         try
         {
-            _ = await slot.Value.ConfigureAwait(false);
+            _ = await slot.Value.WaitAsync(abandoned).ConfigureAwait(false);
         }
         catch
         {
-            // A create that failed left no sandbox: a record that names it is tracked for the delete as usual.
+            // A create that failed left no sandbox: a record that names it is tracked for the delete as usual. An
+            // abandonment is seen by the caller.
         }
     }
 
@@ -860,6 +864,9 @@ public sealed partial class SandboxSessionRegistry
         var outcomes = new Dictionary<string, SandboxException?>(StringComparer.Ordinal);
         // Each distinct session object is evicted once: two adoptions of one record are two objects for one id.
         var evicted = new HashSet<SandboxSession>(ReferenceEqualityComparer.Instance);
+        // Run off this loop and awaited at the end: a cleanup stalled on its record write (a store open held by an
+        // adoption, say) holds back no other sandbox's DELETE.
+        var evictions = new List<Task>();
         var failures = 0;
         SandboxException? lastFailure = null;
         while (waiting.Count > 0)
@@ -910,13 +917,20 @@ public sealed partial class SandboxSessionRegistry
                         session.SessionId,
                         key.OwnerThreadId
                     );
-                    await EvictSessionStateAsync(session).ConfigureAwait(false);
+                    evictions.Add(Task.Run(() => EvictSessionStateAsync(session), CancellationToken.None));
                 }
             }
         }
 
+        await Task.WhenAll(evictions).ConfigureAwait(false);
         return (failures, lastFailure);
     }
+
+    /// <summary>How many slots of <paramref name="ownerThreadId"/> are retiring: out of use, awaiting a DELETE.</summary>
+    internal int RetiringSlotCountForTest(string ownerThreadId) =>
+        _retiringSessions.Count(entry =>
+            string.Equals(entry.Value.OwnerThreadId, ownerThreadId, StringComparison.Ordinal)
+        );
 
     /// <summary>
     /// Sends the DELETE of <paramref name="session"/> for a retiring slot. Returns the refusal when the gateway refuses

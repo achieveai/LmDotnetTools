@@ -15,11 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is deleted once, and looks again before it commits; a delete still waiting when its 30-second wait ends is abandoned
   (503) and keeps the conversation and its records, even while an adoption is stuck in synchronous I/O: a sandbox's
   create or adoption now starts on the thread pool, so it blocks none of its readers. The 503's message now names a
-  sandbox still being created or adopted as a cause. In an owner release, a conversation delete and a workspace
-  release, slots that resolved to the same sandbox get one DELETE between them, and a sandbox ready to delete no
-  longer waits for another slot still being created or adopted. A delete abandoned at its 30-second wait (503) or by
-  its caller now stops waiting for its records read at once, even a read that ignores cancellation, so a hung read no
-  longer delays the owner's later delete or retire; a failure that read reports later is logged with its owner.
+  sandbox still being created or adopted as a cause. In an owner release, a conversation delete and a backup restore's
+  workspace release, slots that resolved to the same sandbox get one DELETE between them, and a sandbox ready to
+  delete no longer waits for another slot still being created or adopted, or for the previous one's cleanup. A
+  workspace purge still sends one DELETE per slot. A delete abandoned at its 30-second wait (503) or by its caller now
+  stops waiting for its records read at once, even a read that ignores cancellation, so a hung read no longer delays
+  the owner's later delete or retire; a failure that read reports later is logged with its owner.
 - **Sandbox: unreadable charsets in the REST replies listed below now map to `Protocol` (#1026).** A Content-Type
   charset the runtime cannot decode (unknown, such as `x-bogus`, which throws `InvalidOperationException`; or disabled,
   such as UTF-7, which throws `NotSupportedException`) now gives `SandboxException` `Protocol` ("malformed") with the

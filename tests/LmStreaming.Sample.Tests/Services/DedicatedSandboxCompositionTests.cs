@@ -2045,7 +2045,7 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
                 if (refused)
                 {
                     gateway.DeleteAttempts.Should().Be(2, "each release's batch sends one DELETE for both slots");
-                    second.Registry.TryGetSessionById(session, out _).Should().BeTrue("both slots stay tracked");
+                    second.Registry.RetiringSlotCountForTest(a).Should().Be(2, "both slots stay tracked");
                     gateway.FailDeletes = false;
                     await second.Registry.ReleaseWorkspaceSessionsAsync(second.WorkspaceId, AppId).WaitAsync(Patience);
                 }
@@ -2055,6 +2055,7 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
                 gateway.Deletes.Should().Equal(session);
                 gateway.Creates.Should().ContainSingle("both slots adopted the recorded sandbox");
                 second.Registry.TryGetSessionById(session, out _).Should().BeFalse();
+                second.Registry.RetiringSlotCountForTest(a).Should().Be(0, "both slots are forgotten");
             }
             finally
             {
@@ -2120,6 +2121,47 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
         finally
         {
             DetachedStoreTeardown.Purge(root);
+        }
+    }
+
+    /// <summary>
+    /// A release whose batch holds two ready sandboxes (one left by a refused release, one current) sends the second's
+    /// DELETE while the first's local cleanup, its record write, is still held.
+    /// </summary>
+    [Fact]
+    public async Task A_release_sends_each_ready_delete_without_waiting_for_the_previous_cleanup()
+    {
+        await using var fixture = await StartAsync(gateway: new OwnedSandboxGateway { DescribeSessions = true });
+        var a = await fixture.ProvisionAsync("PRs/r-7");
+        var ownRef = await OwnWorkspaceRefAsync(fixture, a, "PRs/r-7");
+        var first = await fixture.Registry.GetOrCreateSessionAsync(ownRef).WaitAsync(Patience);
+        fixture.Gateway.FailDeletes = true;
+        _ = await Record.ExceptionAsync(() => fixture.Registry.ReleaseOwnedSessionsAsync(a).WaitAsync(Patience));
+        await fixture.Gateway.WaitForDeleteStartedAsync();
+        fixture.Gateway.FailDeletes = false;
+        // Gone on the gateway's side, so the next lookup creates a sandbox rather than adopting this one again.
+        fixture.Gateway.Forget(first.SessionId);
+        var next = await fixture.Registry.GetOrCreateSessionAsync(ownRef).WaitAsync(Patience);
+        next.SessionId.Should().NotBe(first.SessionId);
+
+        var writes = fixture.Records.HoldWrites();
+        try
+        {
+            var release = fixture.Registry.ReleaseOwnedSessionsAsync(a);
+            await fixture.Records.WaitForWriteStartedAsync();
+            await fixture.Gateway.WaitForDeleteStartedAsync();
+            await fixture.Gateway.WaitForDeleteStartedAsync();
+            release.IsCompleted.Should().BeFalse("the first sandbox's cleanup is still held");
+
+            writes.SetResult();
+            await release.WaitAsync(Patience);
+            fixture.LogGateway();
+            fixture.Gateway.Deletes.Should().BeEquivalentTo([first.SessionId, next.SessionId]);
+            fixture.Registry.RetiringSlotCountForTest(a).Should().Be(0);
+        }
+        finally
+        {
+            _ = writes.TrySetResult();
         }
     }
 
