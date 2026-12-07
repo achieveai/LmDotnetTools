@@ -26,6 +26,7 @@ internal sealed class OwnedSandboxGateway : HttpMessageHandler
     private readonly SemaphoreSlim _deletesStarted = new(0);
     private TaskCompletionSource? _deleteGate;
     private int _deleteAttempts;
+    private (int FromAttempt, Exception Fault)? _deleteFault;
     private readonly Dictionary<string, Dictionary<string, string>> _env = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _probesStarted = new(0);
     private TaskCompletionSource? _probeGate;
@@ -95,6 +96,18 @@ internal sealed class OwnedSandboxGateway : HttpMessageHandler
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Volatile.Write(ref _deleteGate, gate);
         return gate;
+    }
+
+    /// <summary>
+    /// Every DELETE from attempt <paramref name="fromAttempt"/> on (counting from 1) throws <paramref name="fault"/>
+    /// once it has reached the gateway and passed any hold: a transport failure, not a refusal.
+    /// </summary>
+    public void FaultDeletesFrom(int fromAttempt, Exception fault)
+    {
+        lock (_gate)
+        {
+            _deleteFault = (fromAttempt, fault);
+        }
     }
 
     /// <summary>The gateway forgets <paramref name="sessionId"/> (an idle eviction): its probes answer 404.</summary>
@@ -180,9 +193,11 @@ internal sealed class OwnedSandboxGateway : HttpMessageHandler
         var path = request.RequestUri?.AbsolutePath ?? string.Empty;
         if (request.Method == HttpMethod.Delete && path.Contains("/sandboxes/", StringComparison.Ordinal))
         {
-            _ = Interlocked.Increment(ref _deleteAttempts);
+            var attempt = Interlocked.Increment(ref _deleteAttempts);
+            (int FromAttempt, Exception Fault)? deleteFault;
             lock (_gate)
             {
+                deleteFault = _deleteFault;
                 _deleteApps.Add(
                     (
                         path[(path.LastIndexOf('/') + 1)..],
@@ -200,6 +215,11 @@ internal sealed class OwnedSandboxGateway : HttpMessageHandler
             if (Volatile.Read(ref _deleteGate) is { } gate)
             {
                 await gate.Task.WaitAsync(cancellationToken);
+            }
+
+            if (deleteFault is { } fault && attempt >= fault.FromAttempt)
+            {
+                throw fault.Fault;
             }
 
             if (FailDeletes)

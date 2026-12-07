@@ -867,7 +867,7 @@ public sealed partial class SandboxSessionRegistry
         var evicted = new HashSet<SandboxSession>(ReferenceEqualityComparer.Instance);
         // Run off this loop and awaited at the end: a cleanup stalled on its record write (a store open held by an
         // adoption, say) holds back no other sandbox's DELETE.
-        var evictions = new List<Task>();
+        var evictions = new List<(string SessionId, Task Eviction)>();
         var failures = 0;
         SandboxException? lastFailure = null;
         var completed = false;
@@ -911,20 +911,9 @@ public sealed partial class SandboxSessionRegistry
                     }
                 }
 
-                // Only the caller that forgets a slot also clears its state: a workspace release may have deleted it
-                // meanwhile.
-                if (refused is null && _retiringSessions.TryRemove(retiring, out _))
+                if (refused is null)
                 {
-                    _ = _replacedSessions.TryRemove(key, out _);
-                    if (evicted.Add(session))
-                    {
-                        _logger.LogInformation(
-                            "Released sandbox session {SessionId} of owner {OwnerThreadId}",
-                            session.SessionId,
-                            key.OwnerThreadId
-                        );
-                        evictions.Add(Task.Run(() => EvictSessionStateAsync(session), CancellationToken.None));
-                    }
+                    StartForgettingDeletedSlot(retiring, key, session, evicted, evictions);
                 }
             }
 
@@ -941,15 +930,48 @@ public sealed partial class SandboxSessionRegistry
     }
 
     /// <summary>
-    /// Waits for every eviction in <paramref name="evictions"/>, under no token. Each fault is logged; the first is
-    /// rethrown when <paramref name="rethrowFirstFault"/> (a normal exit), else only logged, so the exception already
-    /// leaving (a cancellation) is the one the caller sees.
+    /// Forgets <paramref name="retiring"/>, whose sandbox the gateway confirmed gone, and starts clearing the local
+    /// state of <paramref name="session"/> once, off the caller's loop. Only the caller that forgets a slot clears its
+    /// state: a workspace release may have deleted it meanwhile.
     /// </summary>
-    private async Task JoinEvictionsAsync(List<Task> evictions, bool rethrowFirstFault)
+    private void StartForgettingDeletedSlot(
+        Lazy<Task<SandboxSession>> retiring,
+        (string WorkspaceId, string AppId, bool ReadOnlyEgress, string? OwnerThreadId) key,
+        SandboxSession session,
+        HashSet<SandboxSession> evicted,
+        List<(string SessionId, Task Eviction)> evictions
+    )
+    {
+        if (!_retiringSessions.TryRemove(retiring, out _))
+        {
+            return;
+        }
+
+        _ = _replacedSessions.TryRemove(key, out _);
+        if (!evicted.Add(session))
+        {
+            return;
+        }
+
+        _logger.LogInformation(
+            "Released sandbox session {SessionId} of owner {OwnerThreadId}",
+            session.SessionId,
+            key.OwnerThreadId
+        );
+        evictions.Add((session.SessionId, Task.Run(() => EvictSessionStateAsync(session), CancellationToken.None)));
+    }
+
+    /// <summary>
+    /// Waits, under no token, for every cleanup in <paramref name="evictions"/> to finish, on a normal and an
+    /// exceptional exit alike. On a normal exit (<paramref name="rethrowFirstFault"/>) the first cleanup fault is
+    /// rethrown and any later one logged. On an exceptional exit (a cancellation or a DELETE fault) every cleanup
+    /// fault is logged, so the exception already leaving is the one the caller sees.
+    /// </summary>
+    private async Task JoinEvictionsAsync(List<(string SessionId, Task Eviction)> evictions, bool rethrowFirstFault)
     {
         try
         {
-            await Task.WhenAll(evictions).ConfigureAwait(false);
+            await Task.WhenAll(evictions.Select(entry => entry.Eviction)).ConfigureAwait(false);
             return;
         }
         catch
@@ -957,18 +979,23 @@ public sealed partial class SandboxSessionRegistry
             // Every fault is read below, not only the first WhenAll rethrows.
         }
 
+        // EvictSessionStateAsync is async, so a fault holds exactly the exception it threw.
         var faults = evictions
-            .Where(eviction => eviction.IsFaulted)
-            .Select(eviction => eviction.Exception!.GetBaseException())
+            .Where(entry => entry.Eviction.IsFaulted)
+            .Select(entry => (entry.SessionId, Fault: entry.Eviction.Exception!.InnerExceptions[0]))
             .ToList();
         for (var i = rethrowFirstFault ? 1 : 0; i < faults.Count; i++)
         {
-            _logger.LogWarning(faults[i], "Clearing the local state of a released sandbox session failed");
+            _logger.LogWarning(
+                faults[i].Fault,
+                "Clearing the local state of released sandbox session {SessionId} failed",
+                faults[i].SessionId
+            );
         }
 
         if (rethrowFirstFault && faults.Count > 0)
         {
-            ExceptionDispatchInfo.Throw(faults[0]);
+            ExceptionDispatchInfo.Throw(faults[0].Fault);
         }
     }
 

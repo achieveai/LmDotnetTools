@@ -2127,10 +2127,15 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
 
     /// <summary>
     /// A release whose batch holds two ready sandboxes (one left by a refused release, one current) sends the second's
-    /// DELETE while the first's local cleanup, its record write, is still held.
+    /// DELETE while the first's local cleanup, its record write, is still held. When that second DELETE faults (a
+    /// transport failure, not a refusal), the release still waits for the held cleanup and then throws that fault.
     /// </summary>
-    [Fact]
-    public async Task A_release_sends_each_ready_delete_without_waiting_for_the_previous_cleanup()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_release_sends_each_ready_delete_without_waiting_for_the_previous_cleanup(
+        bool secondDeleteFaults
+    )
     {
         await using var fixture = await StartAsync(gateway: new OwnedSandboxGateway { DescribeSessions = true });
         var a = await fixture.ProvisionAsync("PRs/r-7");
@@ -2145,6 +2150,13 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
         var next = await fixture.Registry.GetOrCreateSessionAsync(ownRef).WaitAsync(Patience);
         next.SessionId.Should().NotBe(first.SessionId);
 
+        // Attempt 1 was the refused release; this release's first DELETE is attempt 2 and its second attempt 3.
+        var fault = new InvalidOperationException("the second delete's connection broke");
+        if (secondDeleteFaults)
+        {
+            fixture.Gateway.FaultDeletesFrom(3, fault);
+        }
+
         // Held on the writer's thread, as a SQLite open blocks it: a cleanup started inline would stall the batch.
         var writes = fixture.Records.HoldWrites(blocksCaller: true);
         try
@@ -2153,13 +2165,32 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
             await fixture.Records.WaitForWriteStartedAsync();
             await fixture.Gateway.WaitForDeleteStartedAsync();
             await fixture.Gateway.WaitForDeleteStartedAsync();
-            release.IsCompleted.Should().BeFalse("the first sandbox's cleanup is still held");
+            if (secondDeleteFaults)
+            {
+                (await Task.WhenAny(release, Task.Delay(TimeSpan.FromMilliseconds(500))))
+                    .Should()
+                    .NotBeSameAs(release, "the first sandbox's cleanup is still held");
+            }
+            else
+            {
+                release.IsCompleted.Should().BeFalse("the first sandbox's cleanup is still held");
+            }
 
             writes.SetResult();
-            await release.WaitAsync(Patience);
+            var thrown = await Record.ExceptionAsync(() => release.WaitAsync(Patience));
             fixture.LogGateway();
-            fixture.Gateway.Deletes.Should().BeEquivalentTo([first.SessionId, next.SessionId]);
-            fixture.Registry.RetiringSlotCountForTest(a).Should().Be(0);
+            fixture.Gateway.Deletes.Should().HaveCount(secondDeleteFaults ? 1 : 2);
+            fixture.Gateway.Deletes.Should().BeSubsetOf([first.SessionId, next.SessionId]);
+            if (secondDeleteFaults)
+            {
+                thrown.Should().BeSameAs(fault);
+                fixture.Registry.RetiringSlotCountForTest(a).Should().Be(1, "the faulted sandbox stays tracked");
+            }
+            else
+            {
+                thrown.Should().BeNull();
+                fixture.Registry.RetiringSlotCountForTest(a).Should().Be(0);
+            }
         }
         finally
         {
