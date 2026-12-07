@@ -2071,7 +2071,7 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
 
     /// <summary>
     /// After a restart, a release whose batch holds a sandbox ready to delete and another slot of the conversation
-    /// still adopting deletes the ready one at once, without waiting for the adoption.
+    /// still being created (its records read held) deletes the ready one at once, without waiting for that slot.
     /// </summary>
     [Fact]
     public async Task A_released_sandbox_is_deleted_without_waiting_for_a_slot_still_adopting()
@@ -2086,26 +2086,27 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
             var ownRef = await OwnWorkspaceRefAsync(second, a, "PRs/r-7");
             (await second.Registry.GetOrCreateSessionAsync(ownRef).WaitAsync(Patience)).SessionId.Should().Be(session);
             var loads = second.Records.HoldLoads(once: true);
-            TaskCompletionSource? probes = null;
+            TaskCompletionSource? secondRead = null;
             try
             {
                 // A conversation delete still reading its records holds the owner's releases back, so both slots are
-                // out by the time the first release runs: the adopted one, and a second still adopting.
+                // out by the time the first release runs: the adopted one, and a second still being created.
                 var deletion = second.Registry.StartDeletingOwnedSessions(a, callerCredential: null);
                 await second.Records.WaitForLoadStartedAsync();
                 var release1 = second.Registry.ReleaseOwnedSessionsAsync(a);
-                probes = gateway.HoldProbes();
+                // The second lookup's records read is held, so its slot cannot resolve.
+                secondRead = second.Records.HoldLoads(once: true);
                 var adopt2 = second.Registry.GetOrCreateSessionAsync(ownRef);
-                await gateway.WaitForProbeStartedAsync();
+                await second.Records.WaitForLoadStartedAsync();
                 var release2 = second.Registry.ReleaseOwnedSessionsAsync(a);
                 deletion.TryAbandon().Should().BeTrue();
 
                 (await gateway.NextDeleteAsync())
                     .Should()
-                    .Be(session, "the ready sandbox's DELETE does not wait for the adoption");
-                adopt2.IsCompleted.Should().BeFalse("the second slot is still adopting");
+                    .Be(session, "the ready sandbox's DELETE does not wait for the other slot");
+                adopt2.IsCompleted.Should().BeFalse("the second slot's records read is still held");
 
-                probes.SetResult();
+                secondRead.SetResult();
                 _ = await Record.ExceptionAsync(() => adopt2.WaitAsync(Patience));
                 await release1.WaitAsync(Patience);
                 await release2.WaitAsync(Patience);
@@ -2115,7 +2116,7 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
             finally
             {
                 _ = loads.TrySetResult();
-                _ = probes?.TrySetResult();
+                _ = secondRead?.TrySetResult();
             }
         }
         finally
@@ -2144,7 +2145,8 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
         var next = await fixture.Registry.GetOrCreateSessionAsync(ownRef).WaitAsync(Patience);
         next.SessionId.Should().NotBe(first.SessionId);
 
-        var writes = fixture.Records.HoldWrites();
+        // Held on the writer's thread, as a SQLite open blocks it: a cleanup started inline would stall the batch.
+        var writes = fixture.Records.HoldWrites(blocksCaller: true);
         try
         {
             var release = fixture.Registry.ReleaseOwnedSessionsAsync(a);
@@ -2162,6 +2164,80 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
         finally
         {
             _ = writes.TrySetResult();
+        }
+    }
+
+    /// <summary>
+    /// After a restart, a workspace release cancelled while it waits for a slot still being created does not return
+    /// before the cleanup it already started: a ready sandbox's DELETE went, its record write is held, and the
+    /// cancelled release finishes only once that write is released.
+    /// </summary>
+    [Fact]
+    public async Task A_cancelled_workspace_release_waits_for_the_cleanup_it_started()
+    {
+        var root = FakeGatewayWebAppFactory.NewRoot();
+        var gateway = new OwnedSandboxGateway { DescribeSessions = true };
+        try
+        {
+            var (workspaceId, threads, sessions) = await RecordSandboxesThenStopAsync(
+                root,
+                gateway,
+                "PRs/r-7",
+                "PRs/r-8"
+            );
+            var (a, b) = (threads[0], threads[1]);
+            await using var second = await RestartAsync(root, workspaceId, gateway);
+            var refA = await OwnWorkspaceRefAsync(second, a, "PRs/r-7");
+            var refB = await OwnWorkspaceRefAsync(second, b, "PRs/r-8");
+
+            // A's sandbox is ready and left tracked by a refused release.
+            (await second.Registry.GetOrCreateSessionAsync(refA).WaitAsync(Patience))
+                .SessionId.Should()
+                .Be(sessions[0]);
+            gateway.FailDeletes = true;
+            _ = await Record.ExceptionAsync(() => second.Registry.ReleaseOwnedSessionsAsync(a).WaitAsync(Patience));
+            await gateway.WaitForDeleteStartedAsync();
+            gateway.FailDeletes = false;
+
+            // B's slot is still adopting (its records read held) when a release takes it out.
+            var loads = second.Records.HoldLoads(once: true);
+            TaskCompletionSource? writes = null;
+            try
+            {
+                var adoptB = second.Registry.GetOrCreateSessionAsync(refB);
+                await second.Records.WaitForLoadStartedAsync();
+                var releaseB = second.Registry.ReleaseOwnedSessionsAsync(b);
+
+                writes = second.Records.HoldWrites(blocksCaller: true);
+                using var cancel = new CancellationTokenSource();
+                var release = second.Registry.ReleaseWorkspaceSessionsAsync(second.WorkspaceId, AppId, cancel.Token);
+                (await gateway.NextDeleteAsync()).Should().Be(sessions[0], "A's sandbox is ready");
+                await second.Records.WaitForWriteStartedAsync();
+                await cancel.CancelAsync();
+
+                (await Task.WhenAny(release, Task.Delay(TimeSpan.FromMilliseconds(500))))
+                    .Should()
+                    .NotBeSameAs(release, "the cleanup the release started is still held");
+                writes.SetResult();
+                (await Record.ExceptionAsync(() => release.WaitAsync(Patience)))
+                    .Should()
+                    .BeAssignableTo<OperationCanceledException>();
+
+                loads.SetResult();
+                _ = await Record.ExceptionAsync(() => adoptB.WaitAsync(Patience));
+                await releaseB.WaitAsync(Patience);
+                second.LogGateway();
+                second.Registry.RetiringSlotCountForTest(a).Should().Be(0);
+            }
+            finally
+            {
+                _ = loads.TrySetResult();
+                _ = writes?.TrySetResult();
+            }
+        }
+        finally
+        {
+            DetachedStoreTeardown.Purge(root);
         }
     }
 

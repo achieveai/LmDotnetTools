@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.ExceptionServices;
 using AchieveAi.LmDotnetTools.Sandbox;
 
 namespace AchieveAi.LmDotnetTools.LmAgentInfra.Sandbox;
@@ -869,61 +870,106 @@ public sealed partial class SandboxSessionRegistry
         var evictions = new List<Task>();
         var failures = 0;
         SandboxException? lastFailure = null;
-        while (waiting.Count > 0)
+        var completed = false;
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            // A slot's factory publishes its task at once (see GetOrAddSlot), so reading each value blocks nothing.
-            var next = waiting.FindIndex(entry => entry.Key.Value.IsCompleted);
-            if (next < 0)
+            while (waiting.Count > 0)
             {
-                _ = await Task.WhenAny(waiting.Select(entry => entry.Key.Value)).WaitAsync(ct).ConfigureAwait(false);
-                continue;
-            }
-
-            var (retiring, key) = waiting[next];
-            waiting.RemoveAt(next);
-            SandboxSession session;
-            try
-            {
-                session = await retiring.Value.ConfigureAwait(false);
-            }
-            catch
-            {
-                // A create that failed left no sandbox.
-                _ = _retiringSessions.TryRemove(retiring, out _);
-                continue;
-            }
-
-            if (!outcomes.TryGetValue(session.SessionId, out var refused))
-            {
-                refused = await TryDeleteRetiringSandboxAsync(session, key.OwnerThreadId).ConfigureAwait(false);
-                outcomes[session.SessionId] = refused;
-                if (refused is not null)
+                ct.ThrowIfCancellationRequested();
+                // A slot's factory publishes its task at once (see GetOrAddSlot), so reading each value blocks nothing.
+                var next = waiting.FindIndex(entry => entry.Key.Value.IsCompleted);
+                if (next < 0)
                 {
-                    failures++;
-                    lastFailure = refused;
+                    _ = await Task.WhenAny(waiting.Select(entry => entry.Key.Value))
+                        .WaitAsync(ct)
+                        .ConfigureAwait(false);
+                    continue;
+                }
+
+                var (retiring, key) = waiting[next];
+                waiting.RemoveAt(next);
+                SandboxSession session;
+                try
+                {
+                    session = await retiring.Value.ConfigureAwait(false);
+                }
+                catch
+                {
+                    // A create that failed left no sandbox.
+                    _ = _retiringSessions.TryRemove(retiring, out _);
+                    continue;
+                }
+
+                if (!outcomes.TryGetValue(session.SessionId, out var refused))
+                {
+                    refused = await TryDeleteRetiringSandboxAsync(session, key.OwnerThreadId).ConfigureAwait(false);
+                    outcomes[session.SessionId] = refused;
+                    if (refused is not null)
+                    {
+                        failures++;
+                        lastFailure = refused;
+                    }
+                }
+
+                // Only the caller that forgets a slot also clears its state: a workspace release may have deleted it
+                // meanwhile.
+                if (refused is null && _retiringSessions.TryRemove(retiring, out _))
+                {
+                    _ = _replacedSessions.TryRemove(key, out _);
+                    if (evicted.Add(session))
+                    {
+                        _logger.LogInformation(
+                            "Released sandbox session {SessionId} of owner {OwnerThreadId}",
+                            session.SessionId,
+                            key.OwnerThreadId
+                        );
+                        evictions.Add(Task.Run(() => EvictSessionStateAsync(session), CancellationToken.None));
+                    }
                 }
             }
 
-            // Only the caller that forgets a slot also clears its state: a workspace release may have deleted it
-            // meanwhile.
-            if (refused is null && _retiringSessions.TryRemove(retiring, out _))
-            {
-                _ = _replacedSessions.TryRemove(key, out _);
-                if (evicted.Add(session))
-                {
-                    _logger.LogInformation(
-                        "Released sandbox session {SessionId} of owner {OwnerThreadId}",
-                        session.SessionId,
-                        key.OwnerThreadId
-                    );
-                    evictions.Add(Task.Run(() => EvictSessionStateAsync(session), CancellationToken.None));
-                }
-            }
+            completed = true;
+        }
+        finally
+        {
+            // Every cleanup started here finishes before this returns, a cancelled exit included: its slot is already
+            // forgotten, so a retry would not join it.
+            await JoinEvictionsAsync(evictions, rethrowFirstFault: completed).ConfigureAwait(false);
         }
 
-        await Task.WhenAll(evictions).ConfigureAwait(false);
         return (failures, lastFailure);
+    }
+
+    /// <summary>
+    /// Waits for every eviction in <paramref name="evictions"/>, under no token. Each fault is logged; the first is
+    /// rethrown when <paramref name="rethrowFirstFault"/> (a normal exit), else only logged, so the exception already
+    /// leaving (a cancellation) is the one the caller sees.
+    /// </summary>
+    private async Task JoinEvictionsAsync(List<Task> evictions, bool rethrowFirstFault)
+    {
+        try
+        {
+            await Task.WhenAll(evictions).ConfigureAwait(false);
+            return;
+        }
+        catch
+        {
+            // Every fault is read below, not only the first WhenAll rethrows.
+        }
+
+        var faults = evictions
+            .Where(eviction => eviction.IsFaulted)
+            .Select(eviction => eviction.Exception!.GetBaseException())
+            .ToList();
+        for (var i = rethrowFirstFault ? 1 : 0; i < faults.Count; i++)
+        {
+            _logger.LogWarning(faults[i], "Clearing the local state of a released sandbox session failed");
+        }
+
+        if (rethrowFirstFault && faults.Count > 0)
+        {
+            ExceptionDispatchInfo.Throw(faults[0]);
+        }
     }
 
     /// <summary>How many slots of <paramref name="ownerThreadId"/> are retiring: out of use, awaiting a DELETE.</summary>
