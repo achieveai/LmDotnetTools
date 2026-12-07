@@ -1503,10 +1503,12 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
     /// <para>
     /// <paramref name="retire"/> evicts a session that still exists on the gateway (an owner release that retires it):
     /// its webhook secret stays for a command it still runs, and so does its owner's record of it. Otherwise the
-    /// session is gone, and an owned one is dropped from its owner's records too.
+    /// session is gone, and an owned one is dropped from its owner's records too. Its webhook secret is removed
+    /// as well unless <paramref name="removeSecret"/> is <see langword="false"/>: the caller then removes it itself
+    /// (<see cref="RemoveSessionSecretAsync"/>) once this completes.
     /// </para>
     /// </remarks>
-    private async Task EvictSessionStateAsync(SandboxSession session, bool retire = false)
+    private async Task EvictSessionStateAsync(SandboxSession session, bool retire = false, bool removeSecret = true)
     {
         // Reverse map removal is exact: only drops the entry when it still points at this session, so a
         // concurrent recreation's mapping is never clobbered.
@@ -1537,7 +1539,19 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
         }
 
         await ForgetOwnedRecordAsync(session).ConfigureAwait(false);
-        // The in-memory eviction above is COMMITTED: the session is now unreachable through every
+        if (removeSecret)
+        {
+            await RemoveSessionSecretAsync(session).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Removes the persisted webhook secret of <paramref name="session"/>, which the gateway no longer has. Call only
+    /// once its in-memory eviction (<see cref="EvictSessionStateAsync"/>) is done.
+    /// </summary>
+    private async Task RemoveSessionSecretAsync(SandboxSession session)
+    {
+        // The in-memory eviction is COMMITTED: the session is now unreachable through every
         // per-session collection. The persisted webhook secret is the last authenticator that could
         // still validate a callback for this dead session, so its removal MUST run to completion under
         // CancellationToken.None — never the caller's cancellable token. Cancelling between the

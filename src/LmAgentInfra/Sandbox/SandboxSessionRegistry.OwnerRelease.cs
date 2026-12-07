@@ -86,6 +86,15 @@ public sealed partial class SandboxSessionRegistry
         /// <summary>Whether the delete was abandoned before it committed.</summary>
         internal bool IsAbandoned => Volatile.Read(ref _state) == Abandoned;
 
+        /// <summary>The slots this delete claimed from a retire queued behind it (see ClaimPendingRetires).</summary>
+        internal HashSet<Lazy<Task<SandboxSession>>> Claimed { get; } = new(ReferenceEqualityComparer.Instance);
+
+        /// <summary>
+        /// The webhook secret removals of the claimed slots this delete deleted. They run off the owner's release
+        /// queue, and <see cref="Completion"/> waits for them.
+        /// </summary>
+        internal List<(string SessionId, Task Eviction)> SecretRemovals { get; } = [];
+
         internal OwnedSessionsDeletion(SandboxCredential? callerCredential) => CallerCredential = callerCredential;
 
         /// <summary>
@@ -213,10 +222,27 @@ public sealed partial class SandboxSessionRegistry
         // An abandoned delete stops holding back the owner's record writes at once: the kept conversation's next
         // sandbox must be recorded, even while this delete still waits behind an earlier release.
         deletion.Start(
-            release,
+            FinishDeletionAsync(release, deletion),
             () => _ = _ownersBeingDeleted.TryRemove(new KeyValuePair<string, Task>(threadId, release))
         );
         return deletion;
+    }
+
+    /// <summary>
+    /// The delete's completion: its release, which settles the owner's release queue, then the secret removals that
+    /// release started off that queue (<see cref="OwnedSessionsDeletion.SecretRemovals"/>).
+    /// </summary>
+    private async Task FinishDeletionAsync(Task release, OwnedSessionsDeletion deletion)
+    {
+        try
+        {
+            await release.ConfigureAwait(false);
+        }
+        finally
+        {
+            await JoinEvictionsAsync(deletion.SecretRemovals, rethrowFirstFault: release.IsCompletedSuccessfully)
+                .ConfigureAwait(false);
+        }
     }
 
     /// <summary>
@@ -375,10 +401,10 @@ public sealed partial class SandboxSessionRegistry
 
     /// <summary>
     /// Moves the sessions of <paramref name="threadId"/> that a retire queued behind its committing delete took out,
-    /// and has not reached, into <see cref="_retiringSessions"/>: the delete deletes them, and that retire skips them.
-    /// Call under <see cref="_ownerReleaseLock"/>.
+    /// and has not reached, into <see cref="_retiringSessions"/> and <paramref name="claimed"/>: the delete deletes them,
+    /// and that retire skips them. Call under <see cref="_ownerReleaseLock"/>.
     /// </summary>
-    private void ClaimPendingRetires(string threadId)
+    private void ClaimPendingRetires(string threadId, HashSet<Lazy<Task<SandboxSession>>> claimed)
     {
         foreach (var (slot, key) in _pendingRetires)
         {
@@ -388,6 +414,7 @@ public sealed partial class SandboxSessionRegistry
             )
             {
                 _retiringSessions[slot] = key;
+                _ = claimed.Add(slot);
             }
         }
     }
@@ -444,11 +471,14 @@ public sealed partial class SandboxSessionRegistry
             return;
         }
 
-        var (failures, lastFailure) = await DeleteRetiringAsync([
-                .. _retiringSessions.Where(entry =>
-                    string.Equals(entry.Value.OwnerThreadId, threadId, StringComparison.Ordinal)
-                ),
-            ])
+        var (failures, lastFailure) = await DeleteRetiringAsync(
+                [
+                    .. _retiringSessions.Where(entry =>
+                        string.Equals(entry.Value.OwnerThreadId, threadId, StringComparison.Ordinal)
+                    ),
+                ],
+                deletion: deletion
+            )
             .ConfigureAwait(false);
         if (lastFailure is not null)
         {
@@ -529,7 +559,7 @@ public sealed partial class SandboxSessionRegistry
                     }
 
                     TakeOutOwnerSessions(threadId, retired: null);
-                    ClaimPendingRetires(threadId);
+                    ClaimPendingRetires(threadId, deletion.Claimed);
                     TrackPersistedForDelete(threadId, records, deletion.CallerCredential);
                     break;
                 }
@@ -847,7 +877,9 @@ public sealed partial class SandboxSessionRegistry
     /// DELETE per sandbox: a slot that resolves to a sandbox this batch already sent a DELETE for (two adoptions of one
     /// record, say) takes that outcome without another. A refused sandbox stays tracked, every slot of it. Resolved
     /// slots go first, and one still being created or adopted is taken when it resolves, so it holds back no other
-    /// sandbox's DELETE.
+    /// sandbox's DELETE. A slot <paramref name="deletion"/> claimed from a queued retire has its webhook secret removed
+    /// off this batch: the retire it was claimed from would not have touched the store (see
+    /// <see cref="StartForgettingDeletedSlot"/>).
     /// </summary>
     /// <returns>How many sandboxes the gateway refused, and the last refusal.</returns>
     private async Task<(int Failures, SandboxException? LastFailure)> DeleteRetiringAsync(
@@ -857,7 +889,8 @@ public sealed partial class SandboxSessionRegistry
                 (string WorkspaceId, string AppId, bool ReadOnlyEgress, string? OwnerThreadId)
             >
         > batch,
-        CancellationToken ct = default
+        CancellationToken ct = default,
+        OwnedSessionsDeletion? deletion = null
     )
     {
         var waiting = batch.ToList();
@@ -900,20 +933,22 @@ public sealed partial class SandboxSessionRegistry
                     continue;
                 }
 
-                if (!outcomes.TryGetValue(session.SessionId, out var refused))
+                var firstForSandbox = !outcomes.TryGetValue(session.SessionId, out var refused);
+                if (firstForSandbox)
                 {
                     refused = await TryDeleteRetiringSandboxAsync(session, key.OwnerThreadId).ConfigureAwait(false);
                     outcomes[session.SessionId] = refused;
-                    if (refused is not null)
-                    {
-                        failures++;
-                        lastFailure = refused;
-                    }
+                }
+
+                if (firstForSandbox && refused is not null)
+                {
+                    failures++;
+                    lastFailure = refused;
                 }
 
                 if (refused is null)
                 {
-                    StartForgettingDeletedSlot(retiring, key, session, evicted, evictions);
+                    StartForgettingDeletedSlot(retiring, key, session, evicted, evictions, deletion);
                 }
             }
 
@@ -934,12 +969,18 @@ public sealed partial class SandboxSessionRegistry
     /// state of <paramref name="session"/> once, off the caller's loop. Only the caller that forgets a slot clears its
     /// state: a workspace release may have deleted it meanwhile.
     /// </summary>
+    /// <remarks>
+    /// A slot <paramref name="deletion"/> claimed from a queued retire has its webhook secret removed after that, into
+    /// <see cref="OwnedSessionsDeletion.SecretRemovals"/> rather than <paramref name="evictions"/>: the retire would
+    /// have left the store alone, so a stalled store holds back the delete itself but not the owner's later releases.
+    /// </remarks>
     private void StartForgettingDeletedSlot(
         Lazy<Task<SandboxSession>> retiring,
         (string WorkspaceId, string AppId, bool ReadOnlyEgress, string? OwnerThreadId) key,
         SandboxSession session,
         HashSet<SandboxSession> evicted,
-        List<(string SessionId, Task Eviction)> evictions
+        List<(string SessionId, Task Eviction)> evictions,
+        OwnedSessionsDeletion? deletion
     )
     {
         if (!_retiringSessions.TryRemove(retiring, out _))
@@ -958,7 +999,23 @@ public sealed partial class SandboxSessionRegistry
             session.SessionId,
             key.OwnerThreadId
         );
-        evictions.Add((session.SessionId, Task.Run(() => EvictSessionStateAsync(session), CancellationToken.None)));
+        var claimed = deletion?.Claimed.Contains(retiring) == true;
+        var eviction = Task.Run(() => EvictSessionStateAsync(session, removeSecret: !claimed), CancellationToken.None);
+        evictions.Add((session.SessionId, eviction));
+        if (claimed)
+        {
+            deletion!.SecretRemovals.Add((session.SessionId, RemoveSecretAfterEvictionAsync(session, eviction)));
+        }
+    }
+
+    /// <summary>
+    /// Removes the webhook secret of <paramref name="session"/> once <paramref name="eviction"/> ends, either way: the
+    /// session is unreachable by then, and its secret must not outlive it.
+    /// </summary>
+    private async Task RemoveSecretAfterEvictionAsync(SandboxSession session, Task eviction)
+    {
+        await eviction.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        await RemoveSessionSecretAsync(session).ConfigureAwait(false);
     }
 
     /// <summary>

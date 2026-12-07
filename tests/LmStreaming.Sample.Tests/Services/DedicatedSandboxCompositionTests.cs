@@ -1579,6 +1579,55 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
     }
 
     /// <summary>
+    /// A conversation delete that claims the sandbox a queued retire took out removes that sandbox's webhook secret off
+    /// the owner's release queue: while the secret store is stalled, the retire and a later release of the owner finish,
+    /// and only the delete itself waits. Once the store frees up, the delete finishes and the secret is gone.
+    /// </summary>
+    [Fact]
+    public async Task A_claimed_sandboxes_secret_removal_holds_back_the_delete_but_no_later_release_of_its_owner()
+    {
+        await using var fixture = await StartAsync();
+        var a = await fixture.ProvisionAsync("PRs/r-7");
+        _ = fixture.BuildAgent(a);
+        var session = fixture.Gateway.Creates.Single().SessionId;
+        var secrets = fixture.Services.GetRequiredService<SessionSecretStore>();
+        (await secrets.ExistsAsync(session)).Should().BeTrue();
+        var loads = fixture.Records.HoldLoads(once: true);
+        var held = false;
+        try
+        {
+            var deletion = fixture.Registry.StartDeletingOwnedSessions(a, callerCredential: null);
+            await fixture.Records.WaitForLoadStartedAsync();
+            var retire = fixture.Registry.RetireOwnedSessionsAsync(a);
+            await secrets.HoldForTestAsync();
+            held = true;
+            loads.SetResult();
+            await deletion.Read.WaitAsync(Patience);
+            (await fixture.Gateway.NextDeleteAsync()).Should().Be(session, "the delete claimed the retire's sandbox");
+
+            await retire.WaitAsync(Patience);
+            await fixture.Registry.ReleaseOwnedSessionsAsync(a).WaitAsync(Patience);
+            fixture.Registry.TryGetSessionById(session, out _).Should().BeFalse();
+            (await Task.WhenAny(deletion.Completion, Task.Delay(TimeSpan.FromMilliseconds(500))))
+                .Should()
+                .NotBeSameAs(deletion.Completion, "the claimed sandbox's secret removal is still held");
+
+            secrets.EndHoldForTest();
+            held = false;
+            await deletion.Completion.WaitAsync(Patience);
+            (await secrets.ExistsAsync(session)).Should().BeFalse("the deleted sandbox's secret goes with it");
+        }
+        finally
+        {
+            _ = loads.TrySetResult();
+            if (held)
+            {
+                secrets.EndHoldForTest();
+            }
+        }
+    }
+
+    /// <summary>
     /// A conversation delete that commits while another conversation's retire is queued (behind that conversation's
     /// own pending delete) claims only its own owner's sandboxes: the other sandbox is retired by its own retire,
     /// with no DELETE.
@@ -2165,29 +2214,26 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
             await fixture.Records.WaitForWriteStartedAsync();
             await fixture.Gateway.WaitForDeleteStartedAsync();
             await fixture.Gateway.WaitForDeleteStartedAsync();
-            if (secondDeleteFaults)
-            {
-                (await Task.WhenAny(release, Task.Delay(TimeSpan.FromMilliseconds(500))))
-                    .Should()
-                    .NotBeSameAs(release, "the first sandbox's cleanup is still held");
-            }
-            else
-            {
-                release.IsCompleted.Should().BeFalse("the first sandbox's cleanup is still held");
-            }
+            (await Task.WhenAny(release, Task.Delay(TimeSpan.FromMilliseconds(500))))
+                .Should()
+                .NotBeSameAs(release, "the first sandbox's cleanup is still held");
 
             writes.SetResult();
             var thrown = await Record.ExceptionAsync(() => release.WaitAsync(Patience));
             fixture.LogGateway();
-            fixture.Gateway.Deletes.Should().HaveCount(secondDeleteFaults ? 1 : 2);
-            fixture.Gateway.Deletes.Should().BeSubsetOf([first.SessionId, next.SessionId]);
             if (secondDeleteFaults)
             {
+                fixture
+                    .Gateway.Deletes.Should()
+                    .ContainSingle()
+                    .Which.Should()
+                    .BeOneOf(first.SessionId, next.SessionId);
                 thrown.Should().BeSameAs(fault);
                 fixture.Registry.RetiringSlotCountForTest(a).Should().Be(1, "the faulted sandbox stays tracked");
             }
             else
             {
+                fixture.Gateway.Deletes.Should().BeEquivalentTo([first.SessionId, next.SessionId]);
                 thrown.Should().BeNull();
                 fixture.Registry.RetiringSlotCountForTest(a).Should().Be(0);
             }

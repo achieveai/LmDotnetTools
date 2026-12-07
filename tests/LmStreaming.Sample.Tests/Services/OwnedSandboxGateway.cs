@@ -87,7 +87,7 @@ internal sealed class OwnedSandboxGateway : HttpMessageHandler
         }
     }
 
-    /// <summary>Every DELETE that reached the gateway, answered, refused or still held.</summary>
+    /// <summary>Every DELETE that reached the gateway: answered, refused, thrown or still held.</summary>
     public int DeleteAttempts => Volatile.Read(ref _deleteAttempts);
 
     /// <summary>Holds every DELETE until the returned gate is completed.</summary>
