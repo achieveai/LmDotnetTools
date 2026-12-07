@@ -2793,7 +2793,8 @@ public class ConversationsController(
 
     /// <summary>
     /// How long a conversation delete waits to read its sandbox records, which waits for a release of the
-    /// conversation already running. Past it the delete answers 503 and keeps the conversation.
+    /// conversation already running, and for its sandboxes still being created or adopted. Past it the delete answers
+    /// 503 and keeps the conversation.
     /// </summary>
     private static readonly TimeSpan S_ownedSandboxReadTimeout = TimeSpan.FromSeconds(30);
 
@@ -2831,7 +2832,8 @@ public class ConversationsController(
     /// <see langword="null"/> once the delete has committed and the conversation may go. Otherwise the answer, and the
     /// conversation must be kept: 409 when an agent of the conversation is pooled again, such as one a send rebuilt
     /// while the old one was disposed (it holds the sandbox); 503 when the conversation's sandbox records could not
-    /// be read in time (they go with the conversation, so keeping it lets a retry delete every one).
+    /// be read in time, or one of its sandboxes was still being created or adopted (the records go with the
+    /// conversation, so keeping it lets a retry delete every one).
     /// </returns>
     /// <remarks>
     /// A delete that times out or whose caller goes away is abandoned before it can delete anything, so the kept

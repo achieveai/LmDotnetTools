@@ -99,8 +99,16 @@ internal sealed class HeldOwnedSandboxStore(IOwnedSandboxStore inner) : IOwnedSa
                     await hold.Task;
                     break;
                 case LoadHold.BlocksCaller:
-                    // On the caller's thread, before any task is returned.
-                    hold.Task.GetAwaiter().GetResult();
+                    // On the caller's thread, before any task is returned: a synchronous store open.
+                    // Not disposed: the gate's continuation may still be inside Set when Wait returns.
+                    var released = new ManualResetEventSlim();
+                    _ = hold.Task.ContinueWith(
+                        _ => released.Set(),
+                        CancellationToken.None,
+                        TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default
+                    );
+                    released.Wait();
                     break;
                 default:
                     throw new ArgumentOutOfRangeException(nameof(_loadHoldMode), _loadHoldMode, null);

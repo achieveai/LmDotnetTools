@@ -1076,10 +1076,13 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
         // Use CancellationToken.None inside the single-flight Lazy factory: the shared creation task
         // must not be poisoned by the first caller's request-scoped token being cancelled (e.g. that
         // caller disconnecting), which would otherwise fail it for all concurrent waiters.
+        // The creation starts on the thread pool, so the factory publishes its task at once: a create or
+        // adoption that blocks on synchronous I/O (a store open) blocks no reader of the slot, such as a
+        // conversation delete waiting for it, and each such reader awaits the one shared task.
         _sessions.GetOrAdd(
             key,
             _ => new Lazy<Task<SandboxSession>>(
-                () => CreateSessionAsync(workspaceRef, CancellationToken.None, credential),
+                () => Task.Run(() => CreateSessionAsync(workspaceRef, CancellationToken.None, credential)),
                 LazyThreadSafetyMode.ExecutionAndPublication
             )
         );

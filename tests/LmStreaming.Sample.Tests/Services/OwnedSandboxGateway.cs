@@ -219,8 +219,11 @@ internal sealed class OwnedSandboxGateway : HttpMessageHandler
         var sandboxes = path.LastIndexOf("/sandboxes/", StringComparison.Ordinal);
         if (request.Method == HttpMethod.Get && sandboxes >= 0 && path.IndexOf('/', sandboxes + 11) < 0)
         {
+            // The gate is read before the arrival is signalled: a test that swaps in the next gate once it sees this
+            // probe arrive must not hold this probe on that one.
+            var probeGate = Volatile.Read(ref _probeGate);
             _ = _probesStarted.Release();
-            if (Volatile.Read(ref _probeGate) is { } probeGate)
+            if (probeGate is not null)
             {
                 await probeGate.Task.WaitAsync(cancellationToken);
             }
