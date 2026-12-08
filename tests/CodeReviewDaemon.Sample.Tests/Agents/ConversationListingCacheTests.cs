@@ -84,7 +84,7 @@ public class ConversationListingCacheTests
         (await client.FindConversationAsync(Prefix("Nova-17-"), "ws", "m", CancellationToken.None))
             .Should()
             .Be(new S2SConversationMatch("fresh", "p", true));
-        (await client.GetClientToolsDisabledAsync("t2", CancellationToken.None)).Should().BeNull();
+        (await client.FindConversationAsync(Prefix("Nova-18-"), "ws", "m", CancellationToken.None)).Should().BeNull();
 
         // A preview write shows in the copy too, and a later title-only write keeps it.
         await client.UpdateMetadataAsync(fresh, "Nova-17", "head cccccccc", CancellationToken.None);
@@ -140,6 +140,25 @@ public class ConversationListingCacheTests
     }
 
     [Fact]
+    public async Task A_thread_the_copy_lacks_is_asked_of_the_host_before_it_reads_as_missing()
+    {
+        // Another process bound t9 after this process fetched its copy, which still trusts its miss.
+        var listing = Listing;
+        var handler = new FakeHttpMessageHandler().On(
+            r => r.Method == HttpMethod.Get && r.RequestUri!.Query.Contains("offset=", StringComparison.Ordinal),
+            _ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(listing) }
+        );
+        using var http = new HttpClient(handler) { BaseAddress = new Uri("http://localhost/") };
+        var client = new LmStreamingS2SClient(http, null, null, null, NewCache());
+        _ = await client.FindConversationAsync(Prefix("Nova-17-"), "ws", "m", CancellationToken.None);
+
+        listing =
+            """[{"threadId":"t9","title":"Nova-19","workspace":"ws","mode":"m","provider":"p","lastUpdated":300,"clientToolsDisabled":true}]""";
+        (await client.GetClientToolsDisabledAsync("t9", CancellationToken.None)).Should().BeTrue();
+        handler.CountRequests("/api/conversations?").Should().Be(2);
+    }
+
+    [Fact]
     public async Task A_thread_listed_on_two_pages_is_one_row_that_a_write_updates_and_a_delete_removes()
     {
         // A conversation created between the two page reads pushed t onto the second page as well.
@@ -165,7 +184,6 @@ public class ConversationListingCacheTests
             .Be(new S2SConversationMatch("t", "p", false));
 
         _ = await client.DeleteConversationAsync("t", CancellationToken.None);
-        (await client.GetClientToolsDisabledAsync("t", CancellationToken.None)).Should().BeNull();
         (await client.FindConversationAsync(Prefix("Nova-5-"), "ws", "m", CancellationToken.None)).Should().BeNull();
         handler.CountRequests("/api/conversations?").Should().Be(2);
     }

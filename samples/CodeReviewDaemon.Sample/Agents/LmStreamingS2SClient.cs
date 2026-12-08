@@ -905,11 +905,53 @@ internal sealed class LmStreamingS2SClient
     /// Whether the listed conversation <paramref name="threadId"/> was provisioned headless, so it has no
     /// <c>AskUserQuestion</c> or <c>NotifyClient</c>. Null when the listing does not contain the thread. A host
     /// that predates the <c>clientToolsDisabled</c> field reports every conversation as not headless.
+    /// <para>
+    /// The caller replaces a thread reported missing, so a miss in the shared copy, which may predate the thread
+    /// (another process can bind one within the copy's miss age), is confirmed with the host.
+    /// </para>
     /// </summary>
     public async Task<bool?> GetClientToolsDisabledAsync(string threadId, CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(threadId);
-        return (await ListedConversationAsync(threadId, ct))?.ClientToolsDisabled;
+        var listed = await ListedConversationAsync(threadId, ct);
+        if (listed is null && _listing is not null)
+        {
+            listed = await CurrentConversationAsync(threadId, ct);
+        }
+        return listed?.ClientToolsDisabled;
+    }
+
+    /// <summary>
+    /// Whether the host still serves <paramref name="threadId"/>, asked through its recursive sub-agent tree
+    /// (<c>GET api/conversations/{threadId}/subagents?recursive=true</c>). That route answers 404
+    /// <c>unknown_thread</c> for a thread the host does not know; run-state and messages answer one as idle and
+    /// empty. The host answers a deleted thread and one hidden from this caller alike. A busy tree (503
+    /// <c>hierarchy_busy</c>) is reached only past authorization, so that thread is served. Any other failure
+    /// throws, a bare 404 (a host without the route) included.
+    /// </summary>
+    public async Task<bool> IsConversationServedAsync(string threadId, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(threadId);
+        using var response = await ExecuteAsync(
+            HttpMethod.Get,
+            $"api/conversations/{Uri.EscapeDataString(threadId)}/subagents?recursive=true",
+            body: null,
+            ct
+        );
+        if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.ServiceUnavailable)
+        {
+            var code = TryReadStringProperty(await response.Content.ReadAsStringAsync(ct), "code");
+            if (response.StatusCode == HttpStatusCode.NotFound && code == "unknown_thread")
+            {
+                return false;
+            }
+            if (response.StatusCode == HttpStatusCode.ServiceUnavailable && code == "hierarchy_busy")
+            {
+                return true;
+            }
+        }
+        _ = response.EnsureSuccessStatusCode();
+        return true;
     }
 
     /// <summary>

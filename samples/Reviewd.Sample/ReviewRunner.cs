@@ -1038,9 +1038,10 @@ internal static class ReviewRunner
         // Such a thread is passed over for a new headless conversation, but kept here so a run still going on
         // it keeps the PR ineligible. Its binding is replaced only once this review claims the slot.
         string? questionThread = null;
-        // A conversation the host no longer lists aged out of its store (or is older than the listing window), so
-        // there is nothing to continue: the review starts a new one rather than failing on every retry. A run still
-        // going on it defers the review below, and its binding is replaced only once this review claims the slot.
+        // A conversation the host no longer lists was deleted by host retention, is hidden from this caller, or is
+        // older than the listing window, so it is not continued: the review starts a new one rather than failing on
+        // every retry. A run still going on it defers the review below, and its binding is replaced only once this
+        // review claims the slot.
         string? goneThread = null;
         if (thread is not null && !resume && !cleanupOnly)
         {
@@ -1057,12 +1058,19 @@ internal static class ReviewRunner
                 thread = null;
             }
         }
+        // A deleted thread and one hidden from this caller answer alike, and neither can run or be read here, so
+        // either is replaced. One past the listing window is still served and is checked below. Any other failure
+        // stops the review before the claim, so the binding stays.
+        var goneServed = goneThread is not null && await client.IsConversationServedAsync(goneThread, ct);
         // Durable, cross-run reuse: when this pending db has no local binding (a fresh/next batch), the host itself
         // remembers the PR's conversation via its title "{repo}-{pr}" (or the older "{repo}-{pr}-{head8}"). Reuse that
         // conversation instead of refusing or provisioning a blank one. Provider is reconciled (switched if needed) on
         // the reuse path below, so a different model is not a blocker.
         // A shadow run skips it: it always provisions a fresh read-only conversation (below).
-        if (thread is null && !resume && !cleanupOnly && !shadow)
+        // The title names the repository by its short name only, so a match can be another repository's conversation
+        // for the same PR number. Continuing it would move that conversation's sandbox and write into its history, so
+        // a lost binding starts a new conversation instead.
+        if (thread is null && goneThread is null && !resume && !cleanupOnly && !shadow)
         {
             var match = await client.FindConversationAsync(
                 (title, _) => IsLiveConversationTitle(title, repo.RepoName, pr),
@@ -1118,11 +1126,12 @@ internal static class ReviewRunner
         var reusedConversation = thread is not null && !resume && !cleanupOnly;
         // The reaper resets a review that stopped before its publication was verified, and the PR is admitted again
         // (Kay9: review it again rather than skip it until a new push). The retry continues the reset's own
-        // conversation, or, when that one predates headless provisioning and was passed over, a new headless one.
+        // conversation, or, when that one predates headless provisioning and was passed over, a new headless one. A
+        // reset conversation the host no longer lists is replaced like a passed-over one.
         var resetThread =
             resume || cleanupOnly || attempt is null
                 ? null
-                : new[] { thread, questionThread }.FirstOrDefault(candidate =>
+                : new[] { thread, questionThread, goneThread }.FirstOrDefault(candidate =>
                     candidate is not null
                     && PrSelection.IsResetForRetry(
                         JsonSerializer.SerializeToElement(attempt),
@@ -1158,40 +1167,42 @@ internal static class ReviewRunner
             && !shadow
             && successful is null
             && current["HeadSha"]?.GetValue<string>() is { Length: >= 8 } liveHead
-            && await client.FindConversationAsync(
+        )
+        {
+            var stamped = await client.FindConversationAsync(
                 (title, preview) => IsStampedFor(title, preview, repo.RepoName, pr, liveHead),
                 workspace,
                 mode,
                 ct
+            );
+            // A lost conversation past the listing window is never found by its stamp, but may hold this head's review.
+            foreach (
+                var candidate in new[] { stamped?.ThreadId, goneServed ? goneThread : null }.OfType<string>().Distinct()
             )
-                is { } headMatch
-        )
-        {
-            var transcript = await client.GetConversationTranscriptAsync(headMatch.ThreadId, ct);
-            // Our own reset review of this head is the one exception: it is told to post only what is missing. That is
-            // any conversation the reset attempt names, as a retry's own may never have been stamped for this head.
-            if (
-                ReviewedHead(transcript, liveHead)
-                && !(
-                    retryOfReset
-                    && PrSelection.IsResetForRetry(
-                        JsonSerializer.SerializeToElement(attempt),
-                        headMatch.ThreadId,
-                        liveHead
+            {
+                var transcript = await client.GetConversationTranscriptAsync(candidate, ct);
+                // Our own reset review of this head is the one exception: it is told to post only what is missing.
+                // That is any conversation the reset attempt names, as a retry's own may never have been stamped for
+                // this head.
+                if (
+                    ReviewedHead(transcript, liveHead)
+                    && !(
+                        retryOfReset
+                        && PrSelection.IsResetForRetry(JsonSerializer.SerializeToElement(attempt), candidate, liveHead)
                     )
                 )
-            )
-            {
-                throw new ReviewNotAdmittedException("PR head was already reviewed by another run; skipped.");
-            }
-            // A conversation with no output (never sent, or sent and never answered) holds no earlier review, so the
-            // prompt must not claim one.
-            if (
-                headMatch.ThreadId == thread
-                && transcript.All(entry => entry.Role.Equals("User", StringComparison.OrdinalIgnoreCase))
-            )
-            {
-                reusedConversation = false;
+                {
+                    throw new ReviewNotAdmittedException("PR head was already reviewed by another run; skipped.");
+                }
+                // A conversation with no output (never sent, or sent and never answered) holds no earlier review, so
+                // the prompt must not claim one.
+                if (
+                    candidate == thread
+                    && transcript.All(entry => entry.Role.Equals("User", StringComparison.OrdinalIgnoreCase))
+                )
+                {
+                    reusedConversation = false;
+                }
             }
         }
         if (
@@ -1210,14 +1221,14 @@ internal static class ReviewRunner
         // A conversation still running is not a verdict on the PR, so it defers the review rather than refusing
         // it. The continued thread counts only without a receipt: after one, the reuse path waits on it before
         // sending. A passed-over thread is never waited on, so its live tree defers the review whatever the
-        // receipt says.
+        // receipt says. Nor is a lost thread the host still serves, so its whole tree defers the review too.
         if (
             !resume
             && !cleanupOnly
             && (
                 (successful is null && thread is not null && (await client.GetRunStateAsync(thread, ct)).IsInProgress)
                 || (questionThread is not null && await TreeInFlightAsync(client, questionThread, now(), abandoned, ct))
-                || (goneThread is not null && (await client.GetRunStateAsync(goneThread, ct)).IsInProgress)
+                || (goneServed && await TreeInFlightAsync(client, goneThread!, now(), abandoned, ct))
             )
         )
         {

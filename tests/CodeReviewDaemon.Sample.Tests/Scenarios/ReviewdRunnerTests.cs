@@ -8640,80 +8640,376 @@ public sealed class ReviewdRunnerTests
         );
     }
 
-    // A host that aged a PR's conversation out of its store no longer lists it. The next review starts a new headless
-    // conversation and moves the binding to it, instead of failing every retry with "Reused conversation metadata was
-    // not found". A run still going on the lost conversation defers the review, as one on a continued thread does.
+    // A host that deleted a PR's conversation (retention), or hides it from this caller, no longer lists it and answers
+    // it as unknown. The next review starts a new headless conversation and moves the binding to it, instead of failing
+    // every retry with "Reused conversation metadata was not found". One it still serves past the listing window is
+    // checked as a listed one is: a run on its tree defers the review, and its review of this head refuses it. Any other
+    // failure to ask stops the review before the claim, and the binding stays.
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Runner_starts_a_new_conversation_when_the_host_no_longer_lists_the_bound_one(bool stillRunning)
+    [InlineData("deleted")]
+    [InlineData("bare-404")]
+    [InlineData("served-idle")]
+    [InlineData("running-root")]
+    [InlineData("running-child")]
+    [InlineData("same-head")]
+    public async Task Runner_starts_a_new_conversation_when_the_host_no_longer_lists_the_bound_one(string prior)
     {
-        var key = $"reviewd/pr-thread/{PrCommands.ParseRepo("org/project/Nova").NormalizedKey}/17";
-        SqliteKvStore? bindings = null;
+        var repo = PrCommands.ParseRepo("org/project/Nova");
+        var key = $"reviewd/pr-thread/{repo.NormalizedKey}/17";
+        SqliteKvStore? store = null;
         await PassedOverThreadAsync(
             handler =>
-                handler
-                    .OnJson(HttpMethod.Get, "/api/conversations?", "[]")
-                    .OnJson(
+            {
+                handler.OnJson(HttpMethod.Get, "/api/conversations?", "[]");
+                if (prior is "deleted" or "bare-404")
+                {
+                    handler.On(
+                        IsPriorRead,
+                        _ =>
+                            prior == "deleted"
+                                ? UnknownThread("prior")
+                                : new HttpResponseMessage(HttpStatusCode.NotFound)
+                    );
+                    return;
+                }
+                if (prior == "running-root")
+                {
+                    handler.OnJson(
                         HttpMethod.Get,
                         "/api/conversations/prior/run-state",
-                        new JsonObject { ["isInProgress"] = stillRunning, ["currentRunId"] = null }.ToJsonString()
-                    ),
-            async store =>
+                        """{"isInProgress":true,"currentRunId":null}"""
+                    );
+                }
+                if (prior == "running-child")
+                {
+                    handler.OnJson(
+                        HttpMethod.Get,
+                        "/api/conversations/prior/subagents",
+                        """{"schemaVersion":1,"nodes":[{"agentId":"child","threadId":"child-thread","parentThreadId":"prior","depth":1,"template":"publisher","status":"running"}]}"""
+                    );
+                }
+                handler.OnJson(
+                    HttpMethod.Get,
+                    "/api/conversations/prior/messages",
+                    Transcript(("User", ReviewPrompt(prior == "same-head" ? 'a' : '9')), ("Assistant", "Done."))
+                );
+            },
+            async seeded =>
             {
-                bindings = store;
-                await store.SetAsync(key, "prior");
+                store = seeded;
+                await seeded.SetAsync(key, "prior");
             },
             async (run, handler) =>
             {
-                if (stillRunning)
+                var review = FluentActions.Awaiting(() => run(null));
+                if (prior is "deleted" or "served-idle")
                 {
-                    await FluentActions
-                        .Awaiting(() => run(null))
+                    (await review.Should().ThrowAsync<InvalidOperationException>())
+                        .Which.Message.Should()
+                        .Contain("Errored");
+                    JsonNode.Parse(
+                        handler
+                            .Requests.Should()
+                            .ContainSingle(r =>
+                                r.Method == HttpMethod.Post && r.Uri.AbsolutePath == "/api/conversations"
+                            )
+                            .Subject.Body!
+                    )!["disableClientTools"]!
+                        .GetValue<bool>()
                         .Should()
-                        .ThrowAsync<ReviewRunner.ReviewDeferredException>();
+                        .BeTrue();
+                    handler
+                        .Requests.Where(r =>
+                            r.Method == HttpMethod.Post
+                            && r.Uri.AbsolutePath.EndsWith("/messages", StringComparison.Ordinal)
+                        )
+                        .Select(r => r.Uri.AbsolutePath)
+                        .Should()
+                        .Equal("/api/conversations/fresh/messages");
                     handler
                         .Requests.Should()
-                        .OnlyContain(r => r.Method == HttpMethod.Get, "nothing is claimed or sent");
-                    (await bindings!.GetAsync<string>(key)).Should().Be("prior");
+                        .NotContain(r =>
+                            r.Method != HttpMethod.Get
+                            && r.Uri.AbsolutePath.StartsWith("/api/conversations/prior", StringComparison.Ordinal)
+                        );
+                    (await store!.GetAsync<string>(key))
+                        .Should()
+                        .Be("fresh", "the next run must find the new conversation, not the lost one");
                     return;
                 }
 
-                (await FluentActions.Awaiting(() => run(null)).Should().ThrowAsync<InvalidOperationException>())
-                    .Which.Message.Should()
-                    .Contain("Errored");
-                JsonNode.Parse(
-                    handler
-                        .Requests.Should()
-                        .ContainSingle(r => r.Method == HttpMethod.Post && r.Uri.AbsolutePath == "/api/conversations")
-                        .Subject.Body!
-                )!["disableClientTools"]!
-                    .GetValue<bool>()
+                if (prior == "bare-404")
+                {
+                    _ = await review.Should().ThrowAsync<HttpRequestException>();
+                }
+                else if (prior == "same-head")
+                {
+                    _ = await review
+                        .Should()
+                        .ThrowAsync<ReviewRunner.ReviewNotAdmittedException>()
+                        .WithMessage("PR head was already reviewed by another run; skipped.");
+                }
+                else
+                {
+                    _ = await review.Should().ThrowAsync<ReviewRunner.ReviewDeferredException>();
+                }
+                handler.Requests.Should().OnlyContain(r => r.Method == HttpMethod.Get, "nothing is claimed or sent");
+                (await store!.GetAsync<string>(key)).Should().Be("prior");
+                (await store.GetAsync<JsonObject>($"reviewd/review-attempt/{repo.NormalizedKey}/17")).Should().BeNull();
+                (await store.GetAsync<JsonObject>(SlotRelease.OwnerKey("workspace", repo.NormalizedKey, 2)))
                     .Should()
-                    .BeTrue();
-                handler
-                    .Requests.Where(r => r.Uri.AbsolutePath.EndsWith("/messages", StringComparison.Ordinal))
-                    .Select(r => r.Uri.AbsolutePath)
-                    .Should()
-                    .Equal("/api/conversations/fresh/messages");
-                (await bindings!.GetAsync<string>(key))
-                    .Should()
-                    .Be("fresh", "the next run must find the new conversation, not the lost one");
+                    .BeNull();
             }
         );
     }
 
+    // The listing copy trusts a miss for its miss age, but another process can bind a conversation within it. A bound
+    // conversation the copy lacks is asked of the host, and found there it is continued: no duplicate is provisioned and
+    // the binding stays.
+    [Fact]
+    public async Task Runner_continues_a_bound_conversation_newer_than_the_shared_listing_copy()
+    {
+        var key = $"reviewd/pr-thread/{PrCommands.ParseRepo("org/project/Nova").NormalizedKey}/17";
+        var listing = new ConversationListingCache(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(10));
+        _ = await listing.RowsAsync(
+            _ => Task.FromResult<IReadOnlyList<ConversationListingCache.Row>>([]),
+            null,
+            CancellationToken.None
+        );
+        SqliteKvStore? store = null;
+        await PassedOverThreadAsync(
+            handler =>
+                handler
+                    .OnJson(
+                        HttpMethod.Get,
+                        "/api/conversations?",
+                        """[{"threadId":"prior","title":"Nova-17","preview":"head 99999999","workspace":"workspace","mode":"workspace-agent","provider":"test","lastUpdated":1,"clientToolsDisabled":true}]"""
+                    )
+                    .OnJson(
+                        HttpMethod.Get,
+                        "/api/conversations/prior/messages",
+                        Transcript(("User", ReviewPrompt('9')), ("Assistant", "Done."))
+                    )
+                    .On(
+                        request => request.RequestUri!.AbsolutePath.EndsWith("/unfreeze", StringComparison.Ordinal),
+                        _ => new HttpResponseMessage(HttpStatusCode.Conflict)
+                        {
+                            Content = new StringContent("""{"error":"not_freezable","threadId":"prior"}"""),
+                        }
+                    ),
+            async seeded =>
+            {
+                store = seeded;
+                await seeded.SetAsync(key, "prior");
+            },
+            async (run, handler) =>
+            {
+                (await FluentActions.Awaiting(() => run(null)).Should().ThrowAsync<InvalidOperationException>())
+                    .Which.Message.Should()
+                    .Contain("Errored");
+                handler
+                    .Requests.Should()
+                    .NotContain(r => r.Method == HttpMethod.Post && r.Uri.AbsolutePath == "/api/conversations");
+                handler
+                    .Requests.Where(r =>
+                        r.Method == HttpMethod.Post
+                        && r.Uri.AbsolutePath.EndsWith("/messages", StringComparison.Ordinal)
+                    )
+                    .Select(r => r.Uri.AbsolutePath)
+                    .Should()
+                    .Equal("/api/conversations/prior/messages");
+                (await store!.GetAsync<string>(key)).Should().Be("prior");
+            },
+            listing
+        );
+    }
+
+    // The title names the repository by its short name only, so another repository's conversation for the same PR
+    // number matches it. A lost binding is never recovered by title: the review starts a new conversation, and the
+    // other repository's conversation and binding are untouched.
+    [Fact]
+    public async Task Runner_replaces_a_lost_conversation_rather_than_adopt_another_repositorys_titled_one()
+    {
+        var key = $"reviewd/pr-thread/{PrCommands.ParseRepo("org/project/Nova").NormalizedKey}/17";
+        var otherKey = $"reviewd/pr-thread/{PrCommands.ParseRepo("other/Nova").NormalizedKey}/17";
+        SqliteKvStore? store = null;
+        await PassedOverThreadAsync(
+            handler =>
+                handler
+                    .OnJson(
+                        HttpMethod.Get,
+                        "/api/conversations?",
+                        """[{"threadId":"other","title":"Nova-17","preview":"head 12345678","workspace":"workspace","mode":"workspace-agent","provider":"test","lastUpdated":5,"clientToolsDisabled":true}]"""
+                    )
+                    .On(IsPriorRead, _ => UnknownThread("prior")),
+            async seeded =>
+            {
+                store = seeded;
+                await seeded.SetAsync(key, "prior");
+                await seeded.SetAsync(otherKey, "other");
+            },
+            async (run, handler) =>
+            {
+                (await FluentActions.Awaiting(() => run(null)).Should().ThrowAsync<InvalidOperationException>())
+                    .Which.Message.Should()
+                    .Contain("Errored");
+                handler
+                    .Requests.Should()
+                    .ContainSingle(r => r.Method == HttpMethod.Post && r.Uri.AbsolutePath == "/api/conversations");
+                handler
+                    .Requests.Where(r =>
+                        r.Method == HttpMethod.Post
+                        && r.Uri.AbsolutePath.EndsWith("/messages", StringComparison.Ordinal)
+                    )
+                    .Select(r => r.Uri.AbsolutePath)
+                    .Should()
+                    .Equal("/api/conversations/fresh/messages");
+                handler
+                    .Requests.Should()
+                    .NotContain(r =>
+                        r.Uri.AbsolutePath.StartsWith("/api/conversations/other", StringComparison.Ordinal)
+                    );
+                (await store!.GetAsync<string>(key)).Should().Be("fresh");
+                (await store.GetAsync<string>(otherKey)).Should().Be("other");
+            }
+        );
+    }
+
+    // A reset retry whose conversation the host deleted runs in a new one, and a refusal at prepare comes before that one
+    // exists. The refused attempt names the deleted conversation, so it still reads as a reset retry and pick offers the
+    // head again without a new push. The listed conversation titled for the PR is not adopted.
+    [Fact]
+    public async Task A_reset_retry_of_a_deleted_conversation_refused_before_review_is_picked_again()
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"reviewd-reset-gone-{Guid.NewGuid():N}.db");
+        var selection = database + ".selection.json";
+        var repo = PrCommands.ParseRepo("org/project/Nova");
+        var attemptKey = $"reviewd/review-attempt/{repo.NormalizedKey}/17";
+        var head = new string('a', 40);
+        SqliteKvStore? store = null;
+        try
+        {
+            await PassedOverThreadAsync(
+                handler =>
+                    handler
+                        .OnJson(
+                            HttpMethod.Get,
+                            "/api/conversations?",
+                            """[{"threadId":"replacement","title":"Nova-17","workspace":"workspace","mode":"workspace-agent","provider":"test","lastUpdated":2,"clientToolsDisabled":true}]"""
+                        )
+                        .On(IsPriorRead, _ => UnknownThread("prior")),
+                async seeded =>
+                {
+                    store = seeded;
+                    await seeded.SetAsync(
+                        $"reviewd/pr-snapshot/{repo.NormalizedKey}",
+                        new JsonObject
+                        {
+                            ["17"] = new JsonObject
+                            {
+                                ["PrId"] = 17,
+                                ["Lifecycle"] = "Open",
+                                ["IsDraft"] = false,
+                                ["HeadSha"] = head,
+                            },
+                        }
+                    );
+                    await seeded.SetAsync(
+                        attemptKey,
+                        new JsonObject
+                        {
+                            ["repository"] = repo.DisplayName,
+                            ["prId"] = "17",
+                            ["slot"] = 2,
+                            ["workspaceId"] = "workspace",
+                            ["stage"] = "failed-released",
+                            ["stageBeforeReclaim"] = "review-running",
+                            ["resetCount"] = 1,
+                            ["cleanupState"] = "released",
+                            ["claimToken"] = "reset-claim",
+                            ["reviewInputId"] = "earlier-input",
+                            ["threadId"] = "prior",
+                            ["headSha"] = head,
+                        }
+                    );
+                    await seeded.SetAsync($"reviewd/pr-thread/{repo.NormalizedKey}/17", "prior");
+                },
+                async (run, handler) =>
+                {
+                    await FluentActions
+                        .Awaiting(() => run(null))
+                        .Should()
+                        .ThrowAsync<ReviewRunner.SlotUnavailableException>()
+                        .WithMessage("Native slot is not idle*");
+                    var refused = (await store!.GetAsync<JsonObject>(attemptKey))!;
+                    refused["admissionRefused"].Should().NotBeNull("prepare refused the retry before it reviewed");
+                    PrSelection
+                        .IsResetForRetry(System.Text.Json.JsonSerializer.SerializeToElement(refused), "prior", head)
+                        .Should()
+                        .BeTrue();
+                    await PrSelection.RunAsync(
+                        CliOptions.Parse([
+                            "pr",
+                            "pick",
+                            "--repo",
+                            repo.DisplayName,
+                            "--db",
+                            database,
+                            "--selection-out",
+                            selection,
+                        ]),
+                        CancellationToken.None,
+                        DateTimeOffset.UtcNow
+                    );
+                    JsonNode.Parse(await File.ReadAllTextAsync(selection))!["repositories"]!
+                        .AsObject()
+                        .Should()
+                        .ContainKey(repo.DisplayName, "the PR is offered again without a new push");
+                    handler
+                        .Requests.Should()
+                        .NotContain(r =>
+                            r.Uri.AbsolutePath.StartsWith("/api/conversations/replacement", StringComparison.Ordinal)
+                        );
+                },
+                prepareRefusal: new ReviewRunner.SlotNotIdleException("Native slot retains an owner."),
+                database: database
+            );
+        }
+        finally
+        {
+            File.Delete(selection);
+        }
+    }
+
+    // Every read of the thread "prior".
+    private static bool IsPriorRead(HttpRequestMessage request) =>
+        request.Method == HttpMethod.Get
+        && request.RequestUri!.AbsolutePath.StartsWith("/api/conversations/prior", StringComparison.Ordinal);
+
+    // The host's answer for a thread it deleted, or hides from this caller.
+    private static HttpResponseMessage UnknownThread(string threadId) =>
+        new(HttpStatusCode.NotFound)
+        {
+            Content = new StringContent(
+                $$"""{"error":"Conversation '{{threadId}}' not found.","code":"unknown_thread"}"""
+            ),
+        };
+
     // PR 17 on slot 2 whose only conversation is the legacy thread "prior", which a review passes over. A test registers
     // the prior thread's own routes first (the first matching route wins) and seeds the store; the shared routes then
     // let an admitted review start in "fresh", whose scripted input fails as Errored. `act` runs the review with the
-    // read log it is given.
+    // read log it is given. A test may give the client a listing copy, have prepare refuse, or name the database it
+    // reads itself.
     private static async Task PassedOverThreadAsync(
         Action<FakeHttpMessageHandler> priorRoutes,
         Func<SqliteKvStore, Task> seed,
-        Func<Func<AbandonedChildProbe.ReadLog?, Task>, FakeHttpMessageHandler, Task> act
+        Func<Func<AbandonedChildProbe.ReadLog?, Task>, FakeHttpMessageHandler, Task> act,
+        ConversationListingCache? listing = null,
+        Exception? prepareRefusal = null,
+        string? database = null
     )
     {
-        var database = Path.Combine(Path.GetTempPath(), $"reviewd-legacy-child-{Guid.NewGuid():N}.db");
+        database ??= Path.Combine(Path.GetTempPath(), $"reviewd-legacy-child-{Guid.NewGuid():N}.db");
         var repo = PrCommands.ParseRepo("org/project/Nova");
         var handler = new FakeHttpMessageHandler();
         priorRoutes(handler);
@@ -8740,9 +9036,9 @@ public sealed class ReviewdRunnerTests
             .OnJson(HttpMethod.Get, "/run-state", """{"isInProgress":false,"currentRunId":null}""")
             .OnJson(HttpMethod.Get, "/subagents?", """{"schemaVersion":1,"nodes":[]}""");
         using var http = new HttpClient(handler) { BaseAddress = new Uri("http://localhost/") };
-        var client = new LmStreamingS2SClient(http, null, null, null);
+        var client = new LmStreamingS2SClient(http, null, null, null, listing);
         using var config = new ReviewdConfig(new ConfigurationBuilder().Build());
-        static Task<JsonObject> Sandbox(string phase, JsonObject args, string operation, CancellationToken token) =>
+        Task<JsonObject> Sandbox(string phase, JsonObject args, string operation, CancellationToken token) =>
             Task.FromResult(
                 phase switch
                 {
@@ -8753,6 +9049,7 @@ public sealed class ReviewdRunnerTests
                         ["isDraft"] = false,
                         ["headSha"] = new string('a', 40),
                     },
+                    "prepare" when prepareRefusal is not null => throw prepareRefusal,
                     "prepare" => new JsonObject
                     {
                         ["mergeSha"] = new string('b', 40),
