@@ -5519,6 +5519,217 @@ public sealed class ReviewdRunnerTests
         }
     }
 
+    [Theory]
+    [InlineData(null)]
+    // A conversation titled for a head, as rounds were before the head left the title, is continued, not replaced.
+    [InlineData("Nova-17-99999999")]
+    public async Task Every_round_of_a_pr_continues_one_conversation_under_one_title_whichever_db_runs_it(
+        string? earlierTitle
+    )
+    {
+        // Each round runs from a fresh db, as a new batch does, so only the host knows the PR's conversation.
+        var databases = new List<string>();
+        var repo = PrCommands.ParseRepo("org/project/Nova");
+        var titles = new Dictionary<string, string>();
+        var previews = new Dictionary<string, string>();
+        var prompts = new List<string>();
+        var stamped = new List<string>();
+        var provisions = 0;
+        if (earlierTitle is not null)
+        {
+            titles["thread"] = earlierTitle;
+            prompts.Add(ReviewPrompt('9'));
+        }
+        var handler = new FakeHttpMessageHandler()
+            .OnJson(
+                HttpMethod.Get,
+                "/capabilities",
+                """{"messageIdempotency":true,"spawnSuppression":true,"rootReasoningEffort":true,"conversationWorkingDirectory":true,"dedicatedSandbox":true}"""
+            )
+            .OnAsync(IsSandboxRelease, EchoSandboxReleaseAsync)
+            .On(
+                request =>
+                    request.Method == HttpMethod.Post && request.RequestUri!.AbsolutePath == "/api/conversations",
+                _ =>
+                {
+                    provisions++;
+                    titles["thread"] = "New conversation";
+                    return Json("""{"threadId":"thread","dedicatedSandboxAccepted":true}""");
+                }
+            )
+            .On(
+                request =>
+                    request.Method == HttpMethod.Get
+                    && request.RequestUri!.PathAndQuery.StartsWith("/api/conversations?", StringComparison.Ordinal),
+                _ =>
+                    Json(
+                        new JsonArray(
+                            titles
+                                .Select(row =>
+                                    (JsonNode)
+                                        new JsonObject
+                                        {
+                                            ["threadId"] = row.Key,
+                                            ["title"] = row.Value,
+                                            ["preview"] = previews.GetValueOrDefault(row.Key),
+                                            ["workspace"] = "workspace",
+                                            ["mode"] = "workspace-agent",
+                                            ["provider"] = "test",
+                                            ["lastUpdated"] = 1,
+                                            ["clientToolsDisabled"] = true,
+                                        }
+                                )
+                                .ToArray()
+                        ).ToJsonString()
+                    )
+            )
+            .OnAsync(
+                request => request.Method == HttpMethod.Put,
+                async request =>
+                {
+                    var metadata = JsonNode.Parse(await request.Content!.ReadAsStringAsync())!;
+                    titles["thread"] = metadata["title"]!.GetValue<string>();
+                    previews["thread"] = metadata["preview"]!.GetValue<string>();
+                    stamped.Add($"{titles["thread"]} ({previews["thread"]})");
+                    return Json("{}");
+                }
+            )
+            // The host's transcript: every prompt sent, each answered.
+            .On(
+                request =>
+                    request.Method == HttpMethod.Get
+                    && request.RequestUri!.AbsolutePath == "/api/conversations/thread/messages",
+                _ =>
+                    Json(
+                        Transcript([
+                            .. prompts.SelectMany(prompt => new[] { ("User", prompt), ("Assistant", "Done.") }),
+                        ])
+                    )
+            )
+            .OnAsync(
+                request =>
+                    request.Method == HttpMethod.Post
+                    && request.RequestUri!.AbsolutePath.EndsWith("/messages", StringComparison.Ordinal),
+                async request =>
+                {
+                    prompts.Add(
+                        JsonNode.Parse(await request.Content!.ReadAsStringAsync())!["text"]!.GetValue<string>()
+                    );
+                    return Json($$"""{"inputId":"input{{prompts.Count}}","idempotencyKeyHonored":true}""");
+                }
+            )
+            .OnJson(HttpMethod.Post, "/unfreeze", """{"threadId":"thread","frozen":false}""")
+            .OnJson(HttpMethod.Get, "/status?", """{"status":"Completed","runId":"run","response":{"text":"done"}}""")
+            .OnJson(HttpMethod.Get, "/run-state", """{"isInProgress":false,"currentRunId":null}""")
+            .OnJson(HttpMethod.Get, "/subagents?", """{"schemaVersion":1,"nodes":[]}""");
+        using var http = new HttpClient(handler) { BaseAddress = new Uri("http://localhost/") };
+        using var config = new ReviewdConfig(new ConfigurationBuilder().Build());
+        static Task<JsonObject> Sandbox(string phase, JsonObject args, string operation, CancellationToken token) =>
+            Task.FromResult(
+                phase switch
+                {
+                    "prepare" => new JsonObject
+                    {
+                        ["mergeSha"] = new string('b', 40),
+                        ["contextPath"] = "context",
+                        ["reviewDirectory"] = "reviews",
+                        ["baselineComments"] = new JsonArray(),
+                    },
+                    "commit" => ScriptedReviewRun.Committed(),
+                    "cleanup" => new JsonObject
+                    {
+                        ["claimToken"] = args["claimToken"]!.DeepClone(),
+                        ["cleanBaselineVerified"] = true,
+                        ["evidencePreserved"] = true,
+                    },
+                    _ => new JsonObject { ["ok"] = true },
+                }
+            );
+        async Task<string> RoundAsync(char head)
+        {
+            var database = Path.Combine(Path.GetTempPath(), $"reviewd-rounds-{Guid.NewGuid():N}.db");
+            databases.Add(database);
+            using (var connection = PrThreadBindings.Connection(database))
+            {
+                await new SqliteKvStore(connection).SetAsync(
+                    $"reviewd/pr-snapshot/{repo.NormalizedKey}",
+                    new JsonObject
+                    {
+                        ["17"] = new JsonObject
+                        {
+                            ["Lifecycle"] = "Open",
+                            ["IsDraft"] = false,
+                            ["HeadSha"] = new string(head, 40),
+                        },
+                    }
+                );
+            }
+            var sent = prompts.Count;
+            await ReviewRunner.RunAsync(
+                CliOptions.Parse([
+                    "review",
+                    "run",
+                    "--repo",
+                    repo.DisplayName,
+                    "--pr",
+                    "17",
+                    "--slot",
+                    "2",
+                    "--db",
+                    database,
+                    "--session",
+                    "session",
+                    "--workspace",
+                    "workspace",
+                    "--provider",
+                    "test",
+                    "--execute",
+                ]),
+                config,
+                new LmStreamingS2SClient(http, null, null, null),
+                Sandbox,
+                CancellationToken.None,
+                _ => Task.CompletedTask
+            );
+            (await PrThreadBindings.GetAsync(database, repo, "17", CancellationToken.None)).Should().Be("thread");
+            return prompts[sent];
+        }
+        try
+        {
+            var first = await RoundAsync('a');
+            var second = await RoundAsync('c');
+
+            provisions.Should().Be(earlierTitle is null ? 1 : 0);
+            handler
+                .Requests.Where(r =>
+                    r.Method == HttpMethod.Post && r.Uri.AbsolutePath.EndsWith("/messages", StringComparison.Ordinal)
+                )
+                .Should()
+                .OnlyContain(r => r.Uri.AbsolutePath == "/api/conversations/thread/messages");
+            stamped.Should().Equal("Nova-17 (head aaaaaaaa)", "Nova-17 (head cccccccc)");
+            first.Should().Contain(new string('a', 40));
+            second
+                .Should()
+                .Contain(new string('c', 40))
+                .And.Contain("This conversation already reviewed an earlier revision");
+            // A third db admitting the head the second round reviewed finds that review in the PR's conversation.
+            var again = () => RoundAsync('c');
+            await again
+                .Should()
+                .ThrowAsync<InvalidOperationException>()
+                .WithMessage("PR head was already reviewed by another run; skipped.");
+            stamped.Should().HaveCount(2);
+        }
+        finally
+        {
+            foreach (var database in databases)
+            {
+                ReviewdSqlitePools.Clear(database);
+                File.Delete(database);
+            }
+        }
+    }
+
     // The persisted-message rows the host's GET api/conversations/{threadId}/messages returns.
     internal static string Transcript(params (string Role, string Text)[] messages) =>
         new JsonArray(
@@ -6814,7 +7025,7 @@ public sealed class ReviewdRunnerTests
                 .Should()
                 .BeEmpty("a fresh thread needs no move, and a finished review releases nothing");
             var metadata = handler.Requests.Single(r => r.Method == HttpMethod.Put);
-            JsonNode.Parse(metadata.Body!)!["title"]!.GetValue<string>().Should().Be("Nova-17-aaaaaaaa");
+            JsonNode.Parse(metadata.Body!)!["title"]!.GetValue<string>().Should().Be("Nova-17");
             handler
                 .Requests.Where(r => r.Uri.AbsolutePath.EndsWith("/messages", StringComparison.Ordinal))
                 .Should()
@@ -8246,6 +8457,17 @@ public sealed class ReviewdRunnerTests
                 provisions.Should().BeEmpty();
                 sends.Should().Equal("/api/conversations/prior/messages");
                 binding.Should().Be("prior");
+                // The conversation titled for an earlier head is continued, and takes the PR's one title.
+                JsonNode.Parse(
+                    handler
+                        .Requests.Single(r =>
+                            r.Method == HttpMethod.Put && r.Uri.AbsolutePath == "/api/conversations/prior/metadata"
+                        )
+                        .Body!
+                )!["title"]!
+                    .GetValue<string>()
+                    .Should()
+                    .Be("Nova-17");
             }
             else
             {
@@ -8545,7 +8767,7 @@ public sealed class ReviewdRunnerTests
             """
             [
               {"threadId":"headless","title":"Nova-17-aaaaaaaa","workspace":"ws","mode":"m","provider":"p","lastUpdated":100,"clientToolsDisabled":true},
-              {"threadId":"asks","title":"Nova-17-bbbbbbbb","workspace":"ws","mode":"m","provider":"p","lastUpdated":200,"clientToolsDisabled":false},
+              {"threadId":"asks","title":"Nova-17","workspace":"ws","mode":"m","provider":"p","lastUpdated":200,"clientToolsDisabled":false},
               {"threadId":"legacy","title":"Nova-17-cccccccc","workspace":"ws","mode":"m","provider":"p","lastUpdated":300}
             ]
             """
@@ -8553,7 +8775,12 @@ public sealed class ReviewdRunnerTests
         using var http = new HttpClient(handler) { BaseAddress = new Uri("http://localhost/") };
         var client = new LmStreamingS2SClient(http, null, null, null);
 
-        var match = await client.FindConversationByTitlePrefixAsync("Nova-17-", "ws", "m", CancellationToken.None);
+        var match = await client.FindConversationAsync(
+            (title, _) => ReviewRunner.IsLiveConversationTitle(title, "Nova", "17"),
+            "ws",
+            "m",
+            CancellationToken.None
+        );
 
         match.Should().Be(new S2SConversationMatch("headless", "p", true));
         (await client.GetClientToolsDisabledAsync("headless", CancellationToken.None)).Should().BeTrue();
@@ -8571,25 +8798,38 @@ public sealed class ReviewdRunnerTests
             """
             [
               {"threadId":"old","title":"Nova-17-aaaaaaaa","workspace":"ws","mode":"m","provider":"p1","lastUpdated":100},
-              {"threadId":"new","title":"Nova-17-bbbbbbbb","workspace":"ws","mode":"m","provider":"p2","lastUpdated":200},
-              {"threadId":"other-pr","title":"Nova-170-cccccccc","workspace":"ws","mode":"m","provider":"p1","lastUpdated":300},
-              {"threadId":"other-ws","title":"Nova-17-dddddddd","workspace":"ws2","mode":"m","provider":"p1","lastUpdated":400}
+              {"threadId":"new","title":"Nova-17","preview":"head bbbbbbbb","workspace":"ws","mode":"m","provider":"p2","lastUpdated":200},
+              {"threadId":"other-pr","title":"Nova-170","preview":"head bbbbbbbb","workspace":"ws","mode":"m","provider":"p1","lastUpdated":300},
+              {"threadId":"other-pr-old","title":"Nova-170-bbbbbbbb","workspace":"ws","mode":"m","provider":"p1","lastUpdated":300},
+              {"threadId":"other-repo","title":"Nova-17-5","workspace":"ws","mode":"m","provider":"p1","lastUpdated":300},
+              {"threadId":"nine-hex","title":"Nova-17-bbbbbbbbb","workspace":"ws","mode":"m","provider":"p1","lastUpdated":300},
+              {"threadId":"shadow","title":"shadow-Nova-17","preview":"head bbbbbbbb","workspace":"ws","mode":"m","provider":"p1","lastUpdated":300},
+              {"threadId":"other-ws","title":"Nova-17","preview":"head bbbbbbbb","workspace":"ws2","mode":"m","provider":"p1","lastUpdated":400}
             ]
             """
         );
         using var http = new HttpClient(handler) { BaseAddress = new Uri("http://localhost/") };
         var client = new LmStreamingS2SClient(http, null, null, null);
+        Task<S2SConversationMatch?> FindAsync(Func<string, string?, bool> matches) =>
+            client.FindConversationAsync(matches, "ws", "m", CancellationToken.None);
 
-        var match = await client.FindConversationByTitlePrefixAsync("Nova-17-", "ws", "m", CancellationToken.None);
+        // Newest lastUpdated among PR 17's conversations in the matching workspace/mode: "Nova-17", or
+        // "Nova-17-{head8}" as an older runner titled it. PR 170, repository Nova-17's PR 5, a longer suffix, a shadow
+        // review and a different workspace are not PR 17's.
+        var match = await FindAsync((title, _) => ReviewRunner.IsLiveConversationTitle(title, "Nova", "17"));
         match.Should().NotBeNull();
-        // Newest lastUpdated among the "Nova-17-" rows in the matching workspace/mode; the trailing dash
-        // keeps pr 17 from matching pr 170, and a different workspace is excluded.
         match!.ThreadId.Should().Be("new");
         match.Provider.Should().Be("p2");
+        (await FindAsync((title, _) => ReviewRunner.IsLiveConversationTitle(title, "Nova", "99"))).Should().BeNull();
 
-        (await client.FindConversationByTitlePrefixAsync("Nova-99-", "ws", "m", CancellationToken.None))
-            .Should()
-            .BeNull();
+        // The head a conversation was stamped for is in its preview, or in an older runner's title.
+        foreach (var (head, stamped) in new[] { ('b', "new"), ('a', "old"), ('c', null) })
+        {
+            var found = await FindAsync(
+                (title, preview) => ReviewRunner.IsStampedFor(title, preview, "Nova", "17", new string(head, 40))
+            );
+            (found?.ThreadId).Should().Be(stamped);
+        }
     }
 
     [Fact]
