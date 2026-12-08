@@ -53,6 +53,12 @@ public sealed class MultiTurnAgentPool : IAsyncDisposable, IAgentRunActivityProb
 
     private readonly ConcurrentDictionary<string, AgentEntry> _agents = new();
     private readonly ConcurrentDictionary<string, object> _creationLocks = new();
+
+    /// <summary>
+    /// Threads closed to new agents, with the number of holds on each (see
+    /// <see cref="TryHoldAdmissionWhileNotPooled"/>). Changed and read under the thread's creation lock.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, int> _admissionHolds = new();
     private readonly Func<AgentCreationContext, AgentCreationResult> _agentFactory;
     private readonly IProviderResolver? _providerRegistry;
     private readonly IConversationStore? _conversationStore;
@@ -750,6 +756,10 @@ public sealed class MultiTurnAgentPool : IAsyncDisposable, IAgentRunActivityProb
     /// If the agent doesn't exist, it's created and its RunAsync() is started.
     /// The provider id is resolved from persisted metadata (if any) or the registry default.
     /// </summary>
+    /// <exception cref="ConversationAdmissionClosedException">
+    /// Thrown, before the factory runs, when no agent is pooled and a conversation delete holds the thread closed
+    /// (see <see cref="TryHoldAdmissionWhileNotPooled"/>).
+    /// </exception>
     public IMultiTurnAgent GetOrCreateAgent(
         string threadId,
         AgentProfile mode,
@@ -805,6 +815,10 @@ public sealed class MultiTurnAgentPool : IAsyncDisposable, IAgentRunActivityProb
     /// Thrown when <paramref name="ownerUserId"/> differs from the user the thread's existing agent
     /// was created under.
     /// </exception>
+    /// <exception cref="ConversationAdmissionClosedException">
+    /// Thrown, before the factory runs, when no agent is pooled and a conversation delete holds the thread closed
+    /// (see <see cref="TryHoldAdmissionWhileNotPooled"/>).
+    /// </exception>
     public IMultiTurnAgent GetOrCreateAgent(
         string threadId,
         AgentProfile mode,
@@ -852,6 +866,7 @@ public sealed class MultiTurnAgentPool : IAsyncDisposable, IAgentRunActivityProb
         {
             if (!_agents.TryGetValue(threadId, out var existing))
             {
+                ThrowIfAdmissionHeld(threadId);
                 entry = CreateAgentEntry(
                     threadId,
                     mode,
@@ -2265,6 +2280,80 @@ public sealed class MultiTurnAgentPool : IAsyncDisposable, IAgentRunActivityProb
     }
 
     /// <summary>
+    /// Runs <paramref name="action"/> as <see cref="TryRunWhileNotPooled"/> does, then closes
+    /// <paramref name="threadId"/> to new agents until the returned hold is disposed: while it is held, every build
+    /// for the thread throws <see cref="ConversationAdmissionClosedException"/> and builds nothing. Returns
+    /// <see langword="null"/>, without running it, when an agent is pooled.
+    /// </summary>
+    /// <remarks>
+    /// For a conversation delete that must decide what to delete and then delete the conversation, with no agent built
+    /// in between: such an agent would take over what the delete is deleting, and lose its turn with the conversation.
+    /// Holds count, so two overlapping deletes each keep the thread closed until both release. Dispose the hold on every
+    /// path, including when the delete is abandoned: a hold never released keeps the conversation unusable on this host.
+    /// </remarks>
+    public IDisposable? TryHoldAdmissionWhileNotPooled(string threadId, Action action)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentException.ThrowIfNullOrEmpty(threadId);
+        ArgumentNullException.ThrowIfNull(action);
+
+        var lockObj = _creationLocks.GetOrAdd(threadId, static _ => new object());
+        lock (lockObj)
+        {
+            if (_agents.ContainsKey(threadId))
+            {
+                return null;
+            }
+
+            action();
+            _ = _admissionHolds.AddOrUpdate(threadId, 1, static (_, holds) => holds + 1);
+            return new AdmissionHold(this, threadId);
+        }
+    }
+
+    /// <summary>Refuses a build for a thread closed to new agents. Call under the thread's creation lock.</summary>
+    private void ThrowIfAdmissionHeld(string threadId)
+    {
+        if (_admissionHolds.ContainsKey(threadId))
+        {
+            throw new ConversationAdmissionClosedException(threadId);
+        }
+    }
+
+    private void ReleaseAdmission(string threadId)
+    {
+        var lockObj = _creationLocks.GetOrAdd(threadId, static _ => new object());
+        lock (lockObj)
+        {
+            if (_admissionHolds.TryGetValue(threadId, out var holds))
+            {
+                if (holds <= 1)
+                {
+                    _ = _admissionHolds.TryRemove(threadId, out _);
+                }
+                else
+                {
+                    _admissionHolds[threadId] = holds - 1;
+                }
+            }
+        }
+    }
+
+    /// <summary>One hold on a thread's admission; disposing it more than once releases it once.</summary>
+    private sealed class AdmissionHold(MultiTurnAgentPool pool, string threadId) : IDisposable
+    {
+        private int _released;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _released, 1) == 0)
+            {
+                pool.ReleaseAdmission(threadId);
+            }
+        }
+    }
+
+    /// <summary>
     /// Unloads every pooled conversation that has been idle for at least <paramref name="idleAfter"/>,
     /// so only conversations with work in hand stay in memory (#830). An unloaded conversation is
     /// rebuilt from the store by the next request for it, exactly as after a host restart.
@@ -2602,6 +2691,10 @@ public sealed class MultiTurnAgentPool : IAsyncDisposable, IAgentRunActivityProb
     /// Thrown when <paramref name="callerCredential"/>'s <c>AppId</c> differs from the app id the
     /// conversation is bound to.
     /// </exception>
+    /// <exception cref="ConversationAdmissionClosedException">
+    /// Thrown, before the factory runs, when no agent is pooled (the switch would build one from nothing) and a
+    /// conversation delete holds the thread closed (see <see cref="TryHoldAdmissionWhileNotPooled"/>).
+    /// </exception>
     public async Task<AgentSwitchResult> SwitchModeAsync(
         string threadId,
         AgentProfile mode,
@@ -2674,6 +2767,10 @@ public sealed class MultiTurnAgentPool : IAsyncDisposable, IAgentRunActivityProb
     /// <exception cref="SandboxCredentialConflictException">
     /// Thrown when <paramref name="callerCredential"/>'s <c>AppId</c> differs from the app id the
     /// conversation is bound to.
+    /// </exception>
+    /// <exception cref="ConversationAdmissionClosedException">
+    /// Thrown, before the factory runs, when no agent is pooled (the switch would build one from nothing) and a
+    /// conversation delete holds the thread closed (see <see cref="TryHoldAdmissionWhileNotPooled"/>).
     /// </exception>
     public async Task<AgentSwitchResult> SwitchProviderAsync(
         string threadId,
@@ -2833,6 +2930,12 @@ public sealed class MultiTurnAgentPool : IAsyncDisposable, IAgentRunActivityProb
             // With no existing entry (evicted, or the host restarted) the recreate binds to the caller,
             // exactly as a fresh create would; binding it to no app would refuse this caller's next send.
             _ = _agents.TryGetValue(threadId, out var existingEntry);
+            if (existingEntry is null)
+            {
+                // A recreate from nothing is a create, so a held admission refuses it as it refuses one.
+                ThrowIfAdmissionHeld(threadId);
+            }
+
             var frozenCredential = existingEntry is null ? callerCredential : existingEntry.CallerCredential;
 
             // Same reason the credential is peeked rather than taken from the request: a switch is
