@@ -33,6 +33,8 @@ internal sealed class FakeWebSocket : System.Net.WebSockets.WebSocket
 
     public WebSocketCloseStatus? LastCloseStatus { get; private set; }
 
+    public string? LastCloseDescription { get; private set; }
+
     public IReadOnlyList<string> SentFrames
     {
         get
@@ -133,6 +135,7 @@ internal sealed class FakeWebSocket : System.Net.WebSockets.WebSocket
     {
         CloseAsyncCalled = true;
         LastCloseStatus = closeStatus;
+        LastCloseDescription = statusDescription;
         _state = WebSocketState.Closed;
         _ = _activity.Release();
         return Task.CompletedTask;

@@ -71,9 +71,51 @@ internal static class ReviewRunner
 
     /// <summary>
     ///     Prefix of a review conversation's title. A shadow one is titled apart, so the live runner's title lookups
-    ///     ("{repo}-{pr}-") never reuse a read-only conversation or take a shadow review for a posted one.
+    ///     (<see cref="IsLiveConversationTitle"/>) never reuse a read-only conversation or take a shadow review for a
+    ///     posted one.
     /// </summary>
     internal static string TitlePrefix(bool shadow) => shadow ? "shadow-" : "";
+
+    /// <summary>
+    ///     The title of a PR's review conversation, "{repo}-{pr}". It names no head, so every round of the PR keeps one
+    ///     title on its one conversation.
+    /// </summary>
+    internal static string ConversationTitle(bool shadow, string repoName, string pr) =>
+        $"{TitlePrefix(shadow)}{repoName}-{pr}";
+
+    /// <summary>
+    ///     True for a live review conversation of this PR: titled "{repo}-{pr}", or "{repo}-{pr}-{head8}" as rounds
+    ///     were titled before the head left the title; such a conversation is continued and takes the current title
+    ///     on its next round. Only exactly eight hex digits may follow, so "Nova-17" never matches PR 170's
+    ///     "Nova-170", nor a repository "Nova-17"'s PR 5 ("Nova-17-5").
+    /// </summary>
+    internal static bool IsLiveConversationTitle(string title, string repoName, string pr)
+    {
+        var name = ConversationTitle(shadow: false, repoName, pr);
+        return title == name
+            || (
+                title.Length == name.Length + 9
+                && title.StartsWith(name + "-", StringComparison.Ordinal)
+                && title[(name.Length + 1)..].All(char.IsAsciiHexDigit)
+            );
+    }
+
+    /// <summary>
+    ///     The preview a round stamps with the title: the head it sends for review. The title names no head, so this
+    ///     says which head the PR's conversation was last sent, and the host lists it with the title.
+    /// </summary>
+    internal static string HeadPreview(string head) => $"head {head[..8]}";
+
+    /// <summary>
+    ///     True for a live review conversation of this PR last stamped for <paramref name="head"/>: titled "{repo}-{pr}"
+    ///     with that head's <see cref="HeadPreview"/>, or "{repo}-{pr}-{head8}" as rounds were titled before the head
+    ///     left the title.
+    /// </summary>
+    internal static bool IsStampedFor(string title, string? preview, string repoName, string pr, string head)
+    {
+        var name = ConversationTitle(shadow: false, repoName, pr);
+        return (title == name && preview == HeadPreview(head)) || title == $"{name}-{head[..8]}";
+    }
 
     /// <summary>The confirmation of a <c>--shadow</c> run: the live one's audit and verdict, against would_post.json.</summary>
     internal static string ShadowConfirmationPrompt(string directory) =>
@@ -1015,14 +1057,19 @@ internal static class ReviewRunner
                 thread = null;
             }
         }
-        // Durable, cross-run reuse: when this pending db has no local binding (a fresh/next batch),
-        // the host itself remembers the PR's conversation via its title "{repo}-{pr}-{sha}". Reuse
-        // that conversation instead of refusing or provisioning a blank one. Provider is reconciled
-        // (switched if needed) on the reuse path below, so a different model is not a blocker.
+        // Durable, cross-run reuse: when this pending db has no local binding (a fresh/next batch), the host itself
+        // remembers the PR's conversation via its title "{repo}-{pr}" (or the older "{repo}-{pr}-{head8}"). Reuse that
+        // conversation instead of refusing or provisioning a blank one. Provider is reconciled (switched if needed) on
+        // the reuse path below, so a different model is not a blocker.
         // A shadow run skips it: it always provisions a fresh read-only conversation (below).
         if (thread is null && !resume && !cleanupOnly && !shadow)
         {
-            var match = await client.FindConversationByTitlePrefixAsync($"{repo.RepoName}-{pr}-", workspace, mode, ct);
+            var match = await client.FindConversationAsync(
+                (title, _) => IsLiveConversationTitle(title, repo.RepoName, pr),
+                workspace,
+                mode,
+                ct
+            );
             if (match is { ClientToolsDisabled: false })
             {
                 questionThread ??= match.ThreadId;
@@ -1101,8 +1148,9 @@ internal static class ReviewRunner
         // receipt may live in whichever db ran it. Ask the host, not our bookkeeping.
         // The host is also the cross-db record of what was already admitted: a conversation holding this exact
         // head's review means this revision was reviewed from another db, and re-admitting it would post
-        // duplicate PR comments. The title alone is not that record. It is stamped before the review is sent,
-        // so an attempt that failed at the send leaves a conversation titled for this head that reviewed nothing.
+        // duplicate PR comments. The stamp alone is not that record. It is written before the review is sent, so an
+        // attempt that failed at the send leaves a conversation stamped for this head that reviewed nothing. The
+        // stamp is the head in the preview of the PR's conversation, or in the title of one an earlier runner named.
         // A shadow run posts nothing, so it has no duplicates to prevent: it reviews heads the live reviewer already did.
         if (
             !resume
@@ -1110,8 +1158,8 @@ internal static class ReviewRunner
             && !shadow
             && successful is null
             && current["HeadSha"]?.GetValue<string>() is { Length: >= 8 } liveHead
-            && await client.FindConversationByTitlePrefixAsync(
-                $"{repo.RepoName}-{pr}-{liveHead[..8]}",
+            && await client.FindConversationAsync(
+                (title, preview) => IsStampedFor(title, preview, repo.RepoName, pr, liveHead),
                 workspace,
                 mode,
                 ct
@@ -1121,7 +1169,7 @@ internal static class ReviewRunner
         {
             var transcript = await client.GetConversationTranscriptAsync(headMatch.ThreadId, ct);
             // Our own reset review of this head is the one exception: it is told to post only what is missing. That is
-            // any conversation the reset attempt names, as a retry's own may never have been titled for this head.
+            // any conversation the reset attempt names, as a retry's own may never have been stamped for this head.
             if (
                 ReviewedHead(transcript, liveHead)
                 && !(
@@ -1569,8 +1617,8 @@ internal static class ReviewRunner
             {
                 await client.UpdateMetadataAsync(
                     thread,
-                    $"{TitlePrefix(shadow)}{repo.RepoName}-{pr}-{revision[..8]}",
-                    null,
+                    ConversationTitle(shadow, repo.RepoName, pr),
+                    HeadPreview(revision),
                     ct
                 );
             }

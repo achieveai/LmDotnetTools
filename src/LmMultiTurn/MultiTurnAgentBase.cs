@@ -140,6 +140,15 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     // Row saves AddToHistory has issued that have not finished. Run completion waits for those already
     // issued, so a reader acting on the completion finds the run's transcript in the store. Locked on itself.
     private readonly HashSet<Task> _issuedSaves = [];
+
+    // The last row save PersistMessageAsync issued; each one starts only once this has finished, so the
+    // store receives a thread's rows in history order even when a slow save outlives a run. Guarded by
+    // _issuedSaves.
+    private Task _lastRowSave = Task.CompletedTask;
+
+    // A wait for issued saves that ran out of budget, kept until it finishes. Every row issued since is
+    // saved behind it, so waiting again while it is unfinished cannot succeed sooner.
+    private Task? _expiredSaveWait;
     private volatile bool _isDisposed;
 
     // The single teardown every DisposeAsync caller awaits. Assigned under _replayLock together with
@@ -664,8 +673,91 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     }
 
     /// <summary>
+    /// How long run completion, or a compaction reading the store, waits for issued row saves before it goes
+    /// ahead without them. A store that never answers would otherwise hold the run's terminal state and its
+    /// completion for good.
+    /// </summary>
+    internal TimeSpan IssuedSavesWaitBudget { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>The clock <see cref="IssuedSavesWaitBudget"/> is measured on. Tests replace it.</summary>
+    internal TimeProvider SaveWaitClock { get; set; } = TimeProvider.System;
+
+    /// <summary>
+    /// Test seam, null outside tests: runs when run completion starts waiting for issued row saves, before
+    /// anything about the run's end is visible.
+    /// </summary>
+    internal Action? WaitingForIssuedSavesForTest { get; set; }
+
+    /// <summary>
+    /// Test seam, null outside tests: runs when the wait for issued row saves has just run out of budget,
+    /// before anything acts on that.
+    /// </summary>
+    internal Action? SaveWaitExpiredForTest { get; set; }
+
+    /// <summary>
+    /// Test seam, null outside tests: awaited with the completion message just before it is published,
+    /// after the run's terminal ledger and lifecycle writes.
+    /// </summary>
+    internal Func<RunCompletedMessage, Task>? PublishingRunCompletionForTest { get; set; }
+
+    /// <summary>
+    /// Test seam: the last wait for issued row saves that ran out of budget, or a completed task if none did.
+    /// Its rows can be visible in the store a moment before it completes, and until then completions skip waiting.
+    /// </summary>
+    internal Task ExpiredSaveWaitForTest => Volatile.Read(ref _expiredSaveWait) ?? Task.CompletedTask;
+
+    /// <summary>
+    /// Waits for the row saves issued so far, for at most <see cref="IssuedSavesWaitBudget"/>, and reports
+    /// whether they all finished. Past the budget the saves carry on in the background. While a wait that
+    /// ran out is still unfinished this does not wait again: every row issued since is saved behind it.
+    /// Cancellation, including one that lands as the budget runs out, is thrown.
+    /// </summary>
+    internal async Task<bool> WaitForIssuedSavesWithinBudgetAsync(string? runId, CancellationToken ct)
+    {
+        if (Volatile.Read(ref _expiredSaveWait) is { IsCompleted: false })
+        {
+            // Not waiting must not let a stop through either: nothing may report a stopped run completed.
+            ct.ThrowIfCancellationRequested();
+            Logger.LogWarning(
+                "Run {RunId} on thread {ThreadId} goes ahead without waiting: message saves are still unfinished from a wait that ran out after {Budget}",
+                runId,
+                ThreadId,
+                IssuedSavesWaitBudget
+            );
+            return false;
+        }
+
+        var issued = WaitForIssuedSavesAsync();
+        try
+        {
+            await issued.WaitAsync(IssuedSavesWaitBudget, SaveWaitClock, ct).ConfigureAwait(false);
+            return true;
+        }
+        catch (TimeoutException)
+        {
+            SaveWaitExpiredForTest?.Invoke();
+            // A stop that lands as the budget runs out still stops the run: nothing may report it completed.
+            ct.ThrowIfCancellationRequested();
+            Volatile.Write(ref _expiredSaveWait, issued);
+            Logger.LogWarning(
+                "Run {RunId} on thread {ThreadId} goes ahead with message saves still unfinished after {Budget}",
+                runId,
+                ThreadId,
+                IssuedSavesWaitBudget
+            );
+            return false;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            Logger.LogWarning(ex, "Waiting for issued message saves failed for thread {ThreadId}", ThreadId);
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Completes once every row save issued so far has finished. Must not wait indefinitely on a store
-    /// that refuses writes, and should not fault; a failed save is reported where it happens.
+    /// that refuses writes, and should not fault; a failed save is reported where it happens. Callers bound
+    /// the wait by <see cref="IssuedSavesWaitBudget"/> in case a store never answers.
     /// </summary>
     protected virtual Task WaitForIssuedSavesAsync()
     {
@@ -1265,26 +1357,54 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
 
     /// <summary>
     /// Persists a message to the store. Called by AddToHistory when a store is configured.
-    /// Override to customize persistence behavior.
+    /// Override to customize persistence behavior. The base saves one row at a time, in the order they were
+    /// issued: run completion may stop waiting for a slow save, and a later row must not overtake it.
     /// </summary>
     /// <param name="message">The message to persist</param>
     /// <param name="runId">The current run ID</param>
     /// <param name="ct">Cancellation token</param>
-    protected virtual async Task PersistMessageAsync(IMessage message, string runId, CancellationToken ct)
+    protected virtual Task PersistMessageAsync(IMessage message, string runId, CancellationToken ct)
     {
         if (Store == null)
         {
-            return;
+            return Task.CompletedTask;
         }
 
+        var saved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task previous;
+        lock (_issuedSaves)
+        {
+            previous = _lastRowSave;
+            _lastRowSave = saved.Task;
+        }
+
+        return SaveAfterAsync(previous, message, runId, saved, ct);
+    }
+
+    private async Task SaveAfterAsync(
+        Task previous,
+        IMessage message,
+        string runId,
+        TaskCompletionSource saved,
+        CancellationToken ct
+    )
+    {
         try
         {
+            // Converted before the first await, so the row is stamped when it is issued, not when the save
+            // ahead of it finally lets it through.
             var persisted = MessagePersistenceConverter.ToPersistedMessage(message, ThreadId, runId);
-            await Store.AppendMessagesAsync(ThreadId, [persisted], ct);
+            // Never faults: every save completes its own source whatever happened to it.
+            await previous.ConfigureAwait(false);
+            await Store!.AppendMessagesAsync(ThreadId, [persisted], ct).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
             Logger.LogWarning(ex, "Failed to persist message");
+        }
+        finally
+        {
+            _ = saved.TrySetResult();
         }
     }
 
@@ -3685,16 +3805,15 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
         await FlushUsageAsync(forceWrite: false, ct: ct);
 
         // Same for the run's transcript rows, which AddToHistory saves without waiting: a reader that acts on
-        // the completion (a sub-agent roster saying the child finished, then a replay of its transcript) must
-        // find them in the store. Only saves already issued are waited for.
-        try
-        {
-            await WaitForIssuedSavesAsync().WaitAsync(ct);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
-        {
-            Logger.LogWarning(ex, "Waiting for issued message saves failed for thread {ThreadId}", ThreadId);
-        }
+        // the completion (a sub-agent roster saying the child finished, then a replay of its transcript) should
+        // find them in the store. This is best effort. Only saves already issued are waited for, and only for a
+        // bounded time: a store that never answers must not hold the run's end, whose callers may pass no token
+        // at all. Past the budget the rows are still on their way, in order, when the completion goes out.
+        WaitingForIssuedSavesForTest?.Invoke();
+        _ = await WaitForIssuedSavesWithinBudgetAsync(runId, ct);
+        // A stop that landed at any point of that wait, even while it was logging, still stops the run: the
+        // terminal writes and the publish below do not observe the token themselves.
+        ct.ThrowIfCancellationRequested();
 
         if (RunLedgerStore != null)
         {
@@ -3741,22 +3860,25 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
             _currentRunId = null;
         }
 
-        await PublishToAllAsync(
-            new RunCompletedMessage
-            {
-                CompletedRunId = runId,
-                WasForked = wasForked,
-                ForkedToRunId = forkedToRunId,
-                ThreadId = ThreadId,
-                GenerationId = generationId,
-                HasPendingMessages = pendingMessageCount > 0,
-                PendingMessageCount = pendingMessageCount,
-                IsError = isError,
-                ErrorMessage = errorMessage,
-                ErrorCode = isError ? errorCode : null,
-            },
-            ct
-        );
+        var completion = new RunCompletedMessage
+        {
+            CompletedRunId = runId,
+            WasForked = wasForked,
+            ForkedToRunId = forkedToRunId,
+            ThreadId = ThreadId,
+            GenerationId = generationId,
+            HasPendingMessages = pendingMessageCount > 0,
+            PendingMessageCount = pendingMessageCount,
+            IsError = isError,
+            ErrorMessage = errorMessage,
+            ErrorCode = isError ? errorCode : null,
+        };
+        if (PublishingRunCompletionForTest is { } publishing)
+        {
+            await publishing(completion);
+        }
+
+        await PublishToAllAsync(completion, ct);
 
         if (isError)
         {

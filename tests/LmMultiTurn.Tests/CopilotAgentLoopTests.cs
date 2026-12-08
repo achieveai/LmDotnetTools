@@ -6,8 +6,10 @@ using AchieveAi.LmDotnetTools.CopilotSdkProvider.Models;
 using AchieveAi.LmDotnetTools.LmCore.Core;
 using AchieveAi.LmDotnetTools.LmCore.Messages;
 using AchieveAi.LmDotnetTools.LmCore.Middleware;
+using AchieveAi.LmDotnetTools.LmLifecycle;
 using AchieveAi.LmDotnetTools.LmMultiTurn;
 using AchieveAi.LmDotnetTools.LmMultiTurn.ClientTools;
+using AchieveAi.LmDotnetTools.LmMultiTurn.Lifecycle;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Messages;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Persistence;
 using AchieveAi.LmDotnetTools.LmTestUtils.Logging;
@@ -286,6 +288,77 @@ public class CopilotAgentLoopTests : LoggingTestBase
     }
 
     [Fact]
+    public async Task A_failed_turn_on_a_store_that_never_finishes_a_save_still_reports_its_error_within_the_budget()
+    {
+        // The error path completes the run with no cancellation token at all, so only the save-wait budget
+        // keeps a store that never answers from holding the failed run's end for good.
+        var fakeClient = new FakeCopilotClient(
+            sessionId: "sess_hung_store",
+            events: [],
+            failWith: new InvalidOperationException("bridge crashed")
+        );
+        var inner = new InMemoryConversationStore();
+        var store = new AppendGateStore(inner, holds: _ => true);
+        var logger = new CapturingLogger<CopilotAgentLoop>();
+        await using var loop = new CopilotAgentLoop(
+            new CopilotSdkOptions(),
+            threadId: "thread-copilot-hung-store",
+            store: store,
+            clientFactory: (_, _) => fakeClient,
+            logger: logger,
+            persistRunLedger: true,
+            lifecycleServices: new MultiTurnLifecycleServices { LifecycleStore = inner }
+        );
+        var budget = TimeSpan.FromMilliseconds(200);
+        loop.IssuedSavesWaitBudget = budget;
+        var clock = new SaveWaitTestClock();
+        loop.SaveWaitClock = clock;
+        var probe = new RunCompletionProbe<(RunStatus? Ledger, string? Lifecycle)>(
+            loop,
+            async c =>
+                (
+                    (await inner.LoadRunLedgerAsync(c.CompletedRunId))?.Status,
+                    (await inner.LoadRunLifecycleAsync(c.CompletedRunId))?.Outcome
+                )
+        );
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        _ = loop.RunAsync(cts.Token);
+        try
+        {
+            var run = SaveWait.RunAsync(loop, "hello", cts.Token);
+            // Held until the configured budget runs out on the test's clock, and not a moment less.
+            await clock.RunOutAsync(budget, probe, publishedBefore: 0, cts.Token);
+            var completed = await run.WaitAsync(TimeSpan.FromSeconds(5), cts.Token);
+
+            store.FirstHeld.IsCompleted.Should().BeTrue("non-vacuity: the user row's save was still unfinished");
+            completed.IsError.Should().BeTrue();
+            completed.ErrorMessage.Should().Be("bridge crashed");
+            var published = probe.Published.Should().ContainSingle().Subject;
+            published
+                .Observed.Should()
+                .Be(
+                    (RunStatus.Errored, LifecycleRunOutcomes.Error),
+                    "the failed run's terminal state is written before its completion goes out"
+                );
+            logger
+                .WarningCount(SaveWait.Unfinished)
+                .Should()
+                .Be(1, "the failed run waited for the held save, then said so");
+
+            // The held save was not abandoned: once the store answers, the turn's input lands.
+            store.Release();
+            (await SaveWait.StoredTextsEventuallyAsync(inner, "thread-copilot-hung-store", 1, cts.Token))
+                .Should()
+                .Contain("hello");
+        }
+        finally
+        {
+            store.Release();
+            await cts.CancelAsync();
+        }
+    }
+
+    [Fact]
     public async Task RunCompletionWrite_KeepsAPropertyAnotherWriterSetBetweenItsReadAndItsWrite()
     {
         // The override records the Copilot session id after the base end-of-run write; a
@@ -457,11 +530,18 @@ public class CopilotAgentLoopTests : LoggingTestBase
     {
         private readonly string _sessionId;
         private readonly IReadOnlyList<CopilotTurnEventEnvelope> _events;
+        private readonly Exception? _failWith;
 
-        public FakeCopilotClient(string sessionId, IReadOnlyList<CopilotTurnEventEnvelope> events)
+        /// <summary>Replays <paramref name="events"/>, then throws <paramref name="failWith"/> if set, like a bridge crashing mid-turn.</summary>
+        public FakeCopilotClient(
+            string sessionId,
+            IReadOnlyList<CopilotTurnEventEnvelope> events,
+            Exception? failWith = null
+        )
         {
             _sessionId = sessionId;
             _events = events;
+            _failWith = failWith;
         }
 
         public CopilotBridgeInitOptions? LastStartOptions { get; private set; }
@@ -502,6 +582,11 @@ public class CopilotAgentLoopTests : LoggingTestBase
                 ct.ThrowIfCancellationRequested();
                 yield return item;
                 await Task.Yield();
+            }
+
+            if (_failWith is not null)
+            {
+                throw _failWith;
             }
         }
 
