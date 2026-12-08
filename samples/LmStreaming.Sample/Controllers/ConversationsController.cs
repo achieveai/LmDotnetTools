@@ -254,6 +254,15 @@ public class ConversationsController(
     /// <summary>Reason code for an attempt to write into a thread an agent owns.</summary>
     internal const string AgentOwnedThreadWriteCode = "agent_owned_thread";
 
+    /// <summary>
+    /// How long a REST turn waits for the conversation's current agent (build, refresh and env reconcile together)
+    /// before it answers <c>503 sandbox_unavailable</c>. Below Reviewd's 120s send timeout (<c>ReviewdConfig</c>)
+    /// with room for the rest of the request, so the caller always receives the 503 it retries on rather than
+    /// timing out first. Expiry ends this request only: an agent build already under way carries on and pools the
+    /// agent for the retry, which redoes the per-request refresh and env reconcile.
+    /// </summary>
+    internal static readonly TimeSpan AgentResolutionBudget = TimeSpan.FromSeconds(100);
+
     private async Task<bool> BuilderModeAvailableAsync(string workspaceId, CancellationToken ct) =>
         sandboxAppCatalog is not null
         && sandboxAppModeReadiness is not null
@@ -1588,6 +1597,13 @@ public class ConversationsController(
         // unit test constructing the controller without wiring ControllerContext) — treat that the
         // same as "no caller credential" rather than dereferencing a null Request.
         var callerCredential = TryBuildCallerCredential(HttpContext?.Request?.Headers);
+        var callerUserId = CallerUserId;
+
+        // One deadline over the whole wait below. A cold build makes several gateway calls, each bounded
+        // only by the registry's per-call budget, so their sum can outlast the caller's own HTTP timeout,
+        // and then it never sees the 503 it retries on. See AgentResolutionBudget.
+        using var deadline = new CancellationTokenSource(AgentResolutionBudget, timeProvider);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
 
         try
         {
@@ -1596,14 +1612,30 @@ public class ConversationsController(
             // caller_credential_conflict the pool raises a few lines below.
             await ReleaseAgentBoundToAnotherUserAsync(threadId, operation, callerCredential);
 
-            _ = agentPool.GetOrCreateAgent(
-                threadId,
-                mode,
-                requestedProviderId: null,
-                requestResponseDumpFileName: null,
-                callerCredential: callerCredential,
-                ownerUserId: CallerUserId
+            // GetOrCreateAgent is synchronous and runs the agent factory, which takes no token, so it runs
+            // off this request and only the WAIT for it is bounded. A fault before the deadline is rethrown
+            // here unchanged and reaches the catches below; past the deadline the build carries on and
+            // pools the agent, so the caller's retry finds it (or joins it on the pool's per-thread lock).
+            var build = Task.Run(() =>
+                agentPool.GetOrCreateAgent(
+                    threadId,
+                    mode,
+                    requestedProviderId: null,
+                    requestResponseDumpFileName: null,
+                    callerCredential: callerCredential,
+                    ownerUserId: callerUserId
+                )
             );
+            try
+            {
+                _ = await build.WaitAsync(linked.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                // Abandoned, by the deadline or by a request abort: a later fault is logged, not left unobserved.
+                ObserveAbandonedBuild(build, threadId, operation);
+                throw;
+            }
 
             // A pooled agent can outlive the sandbox session it was bound to — a workspace
             // plugin-selection change replaces the session underneath it. GetOrCreateAgent returns
@@ -1621,8 +1653,8 @@ public class ConversationsController(
             var refresh = await agentPool.EnsureCurrentAgentAsync(
                 threadId,
                 callerCredential,
-                ct,
-                ownerUserId: CallerUserId
+                linked.Token,
+                ownerUserId: callerUserId
             );
             if (refresh.Status == MultiTurnAgentPool.AgentRefreshStatus.RefreshDeferred)
             {
@@ -1660,10 +1692,36 @@ public class ConversationsController(
             // this controller without the applier. See SandboxEnvApplier.ApplyForActivationAsync.
             if (envApplier is not null)
             {
-                await envApplier.ApplyForActivationAsync(threadId, ct);
+                await envApplier.ApplyForActivationAsync(threadId, linked.Token);
             }
 
             return (refresh.Agent, null);
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
+            // Only OUR deadline: a real request abort (ct) still propagates as before, and so does a
+            // cancellation that is neither.
+            logger.LogWarning(
+                "{Operation} for thread {ThreadId} stopped waiting for its agent after {Budget}; an agent build "
+                    + "already under way carries on",
+                operation,
+                threadId,
+                AgentResolutionBudget
+            );
+            return (
+                null,
+                StatusCode(
+                    StatusCodes.Status503ServiceUnavailable,
+                    new
+                    {
+                        error = "sandbox_unavailable",
+                        code = "sandbox_unavailable",
+                        detail = $"The conversation's agent was not ready within {AgentResolutionBudget.TotalSeconds:0}s. "
+                            + "Retry shortly: an agent build already under way carries on without this request.",
+                        threadId,
+                    }
+                )
+            );
         }
         catch (ProviderUnavailableException ex)
         {
@@ -1729,6 +1787,24 @@ public class ConversationsController(
             return (null, DedicatedModeConflict(threadId, operation, ex));
         }
     }
+
+    /// <summary>
+    /// Logs a fault of an agent build no request is waiting for any more, so it is neither unobserved nor silent. A
+    /// build that completes needs nothing: it pooled the agent the caller's retry will use.
+    /// </summary>
+    private void ObserveAbandonedBuild(Task<IMultiTurnAgent> build, string threadId, string operation) =>
+        _ = build.ContinueWith(
+            faulted =>
+                logger.LogWarning(
+                    faulted.Exception?.GetBaseException(),
+                    "{Operation} for thread {ThreadId}: the agent build it stopped waiting for failed",
+                    operation,
+                    threadId
+                ),
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default
+        );
 
     /// <summary>
     /// Answers the agent factory's refusal to build a dedicated thread in a mode that serves Mini Apps. Provision, mode

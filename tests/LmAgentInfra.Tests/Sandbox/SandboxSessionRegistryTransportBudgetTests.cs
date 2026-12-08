@@ -19,10 +19,10 @@ namespace AchieveAi.LmDotnetTools.LmAgentInfra.Tests.Sandbox;
 /// timeout is therefore a BACKSTOP that should never be the deadline that fires.
 /// </para>
 /// <para>
-/// Left defaulted it is a second, uncoupled deadline. It cannot be reached under either shipped
-/// configuration — both hosts pass a 30-second shared client, so 30 s bounds every call twice over
-/// before 100 s is approached — but a deployment that configures a budget ABOVE 100 s gets it silently
-/// capped, and the cap surfaces as a bare <see cref="TaskCanceledException"/> rather than the SDK's
+/// Left defaulted it is a second, uncoupled deadline. A host whose shared client is configured below
+/// 100 s never reaches it, because its own budget fires first, but a deployment that configures a
+/// budget ABOVE 100 s gets it silently capped, and the cap surfaces as a bare
+/// <see cref="TaskCanceledException"/> rather than the SDK's
 /// <c>SandboxException(TransportTimeout)</c>, which is the exception carrying the operationId a caller
 /// needs to re-poll a command that has already run. These tests assert the two numbers cannot disagree.
 /// </para>

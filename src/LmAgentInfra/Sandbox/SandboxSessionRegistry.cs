@@ -788,6 +788,15 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
     /// </summary>
     private static readonly TimeSpan TransportBackstopMargin = TimeSpan.FromSeconds(30);
 
+    /// <summary>
+    /// The <see cref="SandboxClientOptions.TransportTimeout"/> every per-credential client gets: the budget of ONE
+    /// gateway call (create, version probe, destroy), enforced by the SDK through a linked token. Borrowed from the
+    /// shared client's configured timeout (default 100s) so behaviour matches the pre-SDK path, and 100s when that
+    /// timeout is infinite/unset. Internal so a host's composition test can read the value its registration produced.
+    /// </summary>
+    internal TimeSpan TransportBudget =>
+        _httpClient.Timeout > TimeSpan.Zero ? _httpClient.Timeout : TimeSpan.FromSeconds(100);
+
     /// <summary>Resolves (creating on first use) the per-credential client entry. Caller MUST hold <see cref="_clientsLock"/>.</summary>
     private SandboxClientEntry GetOrCreateClientEntryLocked(SandboxCredential credential)
     {
@@ -798,10 +807,7 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
         }
 
         var serverAddress = new Uri(_gateway.GatewayBaseUrl.TrimEnd('/') + "/", UriKind.Absolute);
-        // TransportTimeout is enforced per-call by the SDK via a linked token; borrow the shared client's
-        // timeout (default 100s) so behaviour matches the pre-SDK path, and fall back to 100s when the
-        // shared client's timeout is infinite/unset.
-        var transportTimeout = _httpClient.Timeout > TimeSpan.Zero ? _httpClient.Timeout : TimeSpan.FromSeconds(100);
+        var transportTimeout = TransportBudget;
         var options = new SandboxClientOptions(
             serverAddress,
             credential.AppId,

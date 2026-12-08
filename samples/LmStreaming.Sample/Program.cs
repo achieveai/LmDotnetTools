@@ -575,12 +575,13 @@ try
         sp.GetRequiredService<SandboxGatewayLifetime>(),
         sandboxOptions,
         sp.GetRequiredService<ILogger<SandboxSessionRegistry>>(),
-        // Bounds the gateway create/destroy calls; the create-POST runs sync-over-async on the
-        // WebSocket request thread, so it must stay finite. 30s was too short: with ~50 sandboxes on a
-        // loaded Docker host, creates took 10-30s and longer, and 146 of 351 Reviewd sends in 85 min
-        // hit the 30s cut-off as 503s. Each cut-off also left an orphan container and a retried create.
-        // 90s stays under Reviewd's 120s send timeout (ReviewdConfig), so the runner sees the outcome.
-        GatewayHttpClient(TimeSpan.FromSeconds(90)),
+        // Bounds EACH gateway call (version probe, create, destroy); the create-POST runs sync-over-async
+        // inside the agent factory, so it must stay finite. 30s was too short: with ~50 sandboxes on a
+        // loaded Docker host, creates took 10-30s and longer, and 146 of 351 Reviewd sends in 85 min hit
+        // the 30s cut-off. A cut-off create answers 503, and the runner's retry starts another create.
+        // A cold build makes several such calls, so this does not bound a caller's wait: the REST turn's
+        // own deadline (ConversationsController.AgentResolutionBudget) keeps a send under Reviewd's 120s.
+        GatewayHttpClient(SandboxSessionTransportBudget),
         authOptions,
         sp.GetRequiredService<SessionSecretStore>(),
         sp.GetRequiredService<PredefinedKeyRegistry>(),
@@ -3968,6 +3969,13 @@ finally
 
 public partial class Program
 {
+    /// <summary>
+    /// The sandbox registry's budget for ONE gateway call: its shared client's timeout, which the registry hands
+    /// the Sandbox SDK as the transport timeout of every create, version probe and destroy. A cold agent build
+    /// makes several such calls; <c>ConversationsController.AgentResolutionBudget</c> bounds the caller's wait.
+    /// </summary>
+    internal static readonly TimeSpan SandboxSessionTransportBudget = TimeSpan.FromSeconds(90);
+
     /// <summary>
     /// The request path with Bug#15's workspace grant replaced by <c>[grant]</c>, for the request log.
     /// Every other path is returned unchanged, character for character.
