@@ -11,8 +11,10 @@ using AchieveAi.LmDotnetTools.LmMultiTurn;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Lifecycle;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Messages;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Persistence;
+using AchieveAi.LmDotnetTools.LmTestUtils.Logging;
 using FluentAssertions;
 using LmMultiTurn.Tests.Lifecycle;
+using LmMultiTurn.Tests.Persistence;
 using Microsoft.Extensions.Logging;
 using Moq;
 using Xunit;
@@ -1159,111 +1161,441 @@ public class MultiTurnAgentLoopTests
             .Returns(Task.FromResult(ToAsyncEnumerable(messages)));
     }
 
+    /// <summary>The save-wait budget these tests configure.</summary>
+    private static readonly TimeSpan Budget = TimeSpan.FromMilliseconds(200);
+
+    private static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(5);
+
     [Fact]
     public async Task Run_completion_is_published_only_once_the_runs_rows_are_in_the_store()
     {
         // A sub-agent roster reports a child finished from its RunCompletedMessage, and the focus view then
         // replays the child's transcript from the store. A slow store write used to lose that race: the
-        // completion went out while every row was still being saved, and the replay came back empty.
-        const string ThreadId = "held-append-thread";
+        // completion went out while the answer was still being saved, and the replay came back without it.
+        const string ThreadId = "held-answer-thread";
         SetupMockAgentResponse([new TextMessage { Text = "answer", Role = Role.Assistant }]);
-        var store = new HeldAppendStore(new InMemoryConversationStore());
+        var store = new AppendGateStore(new InMemoryConversationStore(), holds: IsAnswer);
+        var logger = new CapturingLogger<MultiTurnAgentLoop>();
         await using var loop = new MultiTurnAgentLoop(
             _mockAgent.Object,
             new FunctionRegistry(),
             ThreadId,
-            store: store
+            store: store,
+            logger: logger
+        );
+        var probe = new RunCompletionProbe<IReadOnlyList<string>>(
+            loop,
+            _ => SaveWait.StoredTextsAsync(store, ThreadId)
+        );
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        _ = loop.RunAsync(cts.Token);
+        try
+        {
+            var run = SaveWait.RunAsync(loop, "hi", cts.Token);
+
+            // The run has reached its end while the answer's save is held open.
+            await store.FirstHeld.WaitAsync(cts.Token);
+            await probe.Waiting.WaitAsync(cts.Token);
+            // Unfixed, the completion is published at once; fixed, it is not while the row is held.
+            await Task.Delay(250, cts.Token);
+            probe.Published.Should().BeEmpty("the run must not report completion while its answer is unsaved");
+
+            store.Release();
+            var completed = await run.WaitAsync(cts.Token);
+
+            completed.IsError.Should().BeFalse();
+            probe
+                .Published.Should()
+                .ContainSingle()
+                .Which.Observed.Should()
+                .Equal(["hi", "answer"], "a reader acting on the completion must find the whole run saved");
+            logger.WarningCount(SaveWait.Unfinished).Should().Be(0, "a released save finishes well inside the budget");
+        }
+        finally
+        {
+            store.Release();
+            await cts.CancelAsync();
+        }
+    }
+
+    [Fact]
+    public async Task A_store_that_refuses_every_append_still_lets_the_run_complete_promptly()
+    {
+        // Each failed save is caught and logged where it happens, so completion has nothing left to wait for.
+        // Metadata writes go through untouched.
+        const string ThreadId = "refused-append-thread";
+        SetupMockAgentResponse([new TextMessage { Text = "answer", Role = Role.Assistant }]);
+        var store = new AppendGateStore(new InMemoryConversationStore(), refuse: true);
+        var logger = new CapturingLogger<MultiTurnAgentLoop>();
+        await using var loop = new MultiTurnAgentLoop(
+            _mockAgent.Object,
+            new FunctionRegistry(),
+            ThreadId,
+            store: store,
+            logger: logger
+        );
+        var probe = new RunCompletionProbe<IReadOnlyList<string>>(
+            loop,
+            _ => SaveWait.StoredTextsAsync(store, ThreadId)
         );
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         _ = loop.RunAsync(cts.Token);
 
-        var rowsAtCompletion = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var run = Task.Run(
-            async () =>
-            {
-                var input = new UserInput([new TextMessage { Text = "hi", Role = Role.User }]);
-                await foreach (var msg in loop.ExecuteRunAsync(input, cts.Token))
-                {
-                    if (msg is RunCompletedMessage)
-                    {
-                        var rows = await store.Inner.LoadMessagesAsync(ThreadId, cts.Token);
-                        _ = rowsAtCompletion.TrySetResult(rows.Count);
-                    }
-                }
-            },
-            cts.Token
-        );
+        // Well inside the 10 s save-wait budget, so a completion that only came by timing out fails here.
+        var completed = await SaveWait.RunAsync(loop, "hi", cts.Token).WaitAsync(Watchdog, cts.Token);
 
-        await store.FirstAppendHeld.WaitAsync(cts.Token);
-
-        // Unfixed, the completion follows within moments of the held write; fixed, it never comes while held.
-        _ = await Task.WhenAny(rowsAtCompletion.Task, Task.Delay(TimeSpan.FromMilliseconds(250), cts.Token));
-        var completedWhileHeld = rowsAtCompletion.Task.IsCompleted;
-        store.Release();
-        var rowsSeen = await rowsAtCompletion.Task.WaitAsync(cts.Token);
-        await run;
-
-        completedWhileHeld.Should().BeFalse("the run must not report completion while its rows are unsaved");
-        rowsSeen.Should().BeGreaterThan(0, "a subscriber that sees the completion must find the run's rows saved");
+        completed.IsError.Should().BeFalse(completed.ErrorMessage);
+        store.Refused.Should().BeGreaterThanOrEqualTo(2, "the user row and the answer were both refused");
+        probe.Published.Should().ContainSingle().Which.Observed.Should().BeEmpty();
+        logger
+            .WarningCount("Failed to persist message")
+            .Should()
+            .BeGreaterThanOrEqualTo(2, "each refused save is reported where it fails");
+        logger
+            .WarningCount(SaveWait.Unfinished)
+            .Should()
+            .Be(0, "a refused save fails at once; nothing is left pending");
         await cts.CancelAsync();
     }
 
-    /// <summary>Holds every <c>AppendMessagesAsync</c> open until released, like a store on a slow disk.</summary>
-    private sealed class HeldAppendStore(InMemoryConversationStore inner) : IConversationStore
+    [Fact]
+    public async Task A_save_that_never_finishes_holds_completion_only_for_the_budget_even_across_a_restart()
     {
-        private readonly TaskCompletionSource _held = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        const string ThreadId = "unanswered-append-thread";
+        SetupMockAgentResponse([new TextMessage { Text = "answer", Role = Role.Assistant }]);
+        var inner = new InMemoryConversationStore();
+        var store = new AppendGateStore(inner, holds: IsAnswer);
+        var logger = new CapturingLogger<MultiTurnAgentLoop>();
+        await using var loop = new MultiTurnAgentLoop(
+            _mockAgent.Object,
+            new FunctionRegistry(),
+            ThreadId,
+            store: store,
+            persistRunLedger: true,
+            lifecycleServices: new MultiTurnLifecycleServices { LifecycleStore = inner },
+            logger: logger
+        );
+        loop.IssuedSavesWaitBudget.Should().Be(TimeSpan.FromSeconds(10), "a new loop waits up to 10 s by default");
+        // Time moves only when the test says so: the deadline is checked exactly, with no wall-clock bound.
+        var clock = new SaveWaitTestClock();
+        loop.SaveWaitClock = clock;
+        var probe = new RunCompletionProbe<(RunStatus? Ledger, string? Lifecycle)>(
+            loop,
+            async c =>
+                (
+                    (await inner.LoadRunLedgerAsync(c.CompletedRunId))?.Status,
+                    (await inner.LoadRunLifecycleAsync(c.CompletedRunId))?.Outcome
+                )
+        );
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var running = loop.RunAsync(cts.Token);
+        try
+        {
+            var run = SaveWait.RunAsync(loop, "hi", cts.Token);
+            // Held until the default 10 s budget runs out, and not a moment less.
+            await clock.RunOutAsync(TimeSpan.FromSeconds(10), probe, publishedBefore: 0, cts.Token);
+            var first = await run.WaitAsync(Watchdog, cts.Token);
 
-        public InMemoryConversationStore Inner => inner;
+            first.IsError.Should().BeFalse(first.ErrorMessage);
+            var atFirst = probe.Published.Should().ContainSingle().Subject;
+            atFirst
+                .Observed.Should()
+                .Be(
+                    (RunStatus.Completed, LifecycleRunOutcomes.Completed),
+                    "the run's terminal state is written before its completion goes out"
+                );
+            logger
+                .WarningCount(SaveWait.Unfinished)
+                .Should()
+                .Be(1, "the run went ahead once the budget ran out, and said so");
 
-        public Task FirstAppendHeld => _held.Task;
+            // The same loop, stopped and started again, still owes the first run's answer. The next run's rows
+            // are saved behind it, so its completion does not wait the budget out a second time.
+            await loop.StopAsync(Watchdog);
+            try
+            {
+                await running;
+            }
+            catch (OperationCanceledException) { }
 
-        public void Release() => _release.TrySetResult();
+            running = loop.RunAsync(cts.Token);
+            var second = await SaveWait.RunAsync(loop, "again", cts.Token).WaitAsync(Watchdog, cts.Token);
 
-        public async Task AppendMessagesAsync(
-            string threadId,
-            IReadOnlyList<PersistedMessage> messages,
-            CancellationToken ct = default
+            second.IsError.Should().BeFalse(second.ErrorMessage);
+            probe.Published.Should().HaveCount(2);
+            probe.Published[1].Observed.Ledger.Should().Be(RunStatus.Completed);
+            // Outcomes, not wall time: the second run skipped the wait instead of running out a second budget.
+            logger.WarningCount(SaveWait.NotWaitingAgain).Should().Be(1, "the expired wait is not repeated");
+            logger.WarningCount(SaveWait.Unfinished).Should().Be(1, "no second budget ran out");
+
+            // The held saves were never abandoned: once the store answers, every row lands in history order,
+            // stamped when it was issued rather than when the held save let it through.
+            await Task.Delay(20, cts.Token);
+            var releasedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            store.Release();
+            (await SaveWait.StoredTextsEventuallyAsync(store, ThreadId, 4, cts.Token))
+                .Should()
+                .Equal(["hi", "answer", "again", "answer"]);
+            (await inner.LoadMessagesAsync(ThreadId, cts.Token))
+                .Should()
+                .OnlyContain(r => r.Timestamp < releasedAt, "a queued row keeps the time it was issued");
+        }
+        finally
+        {
+            store.Release();
+            await cts.CancelAsync();
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Stopping_a_run_while_it_waits_for_its_row_saves_never_reports_it_completed(
+        bool afterTheBudgetRanOut
+    )
+    {
+        const string ThreadId = "stopped-while-saving-thread";
+        SetupMockAgentResponse([new TextMessage { Text = "answer", Role = Role.Assistant }]);
+        var store = new AppendGateStore(new InMemoryConversationStore(), holds: IsAnswer);
+        var logger = new CapturingLogger<MultiTurnAgentLoop>();
+        await using var loop = new MultiTurnAgentLoop(
+            _mockAgent.Object,
+            new FunctionRegistry(),
+            ThreadId,
+            store: store,
+            logger: logger
+        );
+        var probe = new RunCompletionProbe<bool>(loop, _ => Task.FromResult(true));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var running = loop.RunAsync(cts.Token);
+        try
+        {
+            var stopping = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (afterTheBudgetRanOut)
+            {
+                // The stop lands just after the budget ran out, before completion acts on that.
+                loop.IssuedSavesWaitBudget = Budget;
+                loop.SaveWaitExpiredForTest = () => stopping.TrySetResult(loop.StopAsync(Watchdog));
+            }
+            else
+            {
+                loop.IssuedSavesWaitBudget = Watchdog;
+            }
+
+            // Only run completion publishes a successful RunCompletedMessage, and the probe sees each one it
+            // publishes, so the stream of this stopped run need not be read.
+            _ = Task.Run(() => SaveWait.RunAsync(loop, "hi", cts.Token), cts.Token);
+            await probe.Waiting.WaitAsync(cts.Token);
+            if (!afterTheBudgetRanOut)
+            {
+                _ = stopping.TrySetResult(loop.StopAsync(Watchdog));
+            }
+
+            var stop = await stopping.Task.WaitAsync(cts.Token);
+            await stop;
+            try
+            {
+                await running;
+            }
+            catch (OperationCanceledException) { }
+
+            loop.SaveWaitExpiredForTest = null;
+            probe.Published.Should().BeEmpty("a stopped run must not be reported completed");
+
+            // The answer is still held. Restarted, the next run waits out the budget, then completes.
+            loop.IssuedSavesWaitBudget = Budget;
+            running = loop.RunAsync(cts.Token);
+            var second = await SaveWait.RunAsync(loop, "again", cts.Token).WaitAsync(Watchdog, cts.Token);
+
+            second.IsError.Should().BeFalse(second.ErrorMessage);
+            probe.Published.Should().ContainSingle().Which.SinceWait.Should().BeGreaterThanOrEqualTo(Budget);
+            logger.WarningCount(SaveWait.Unfinished).Should().Be(1);
+
+            store.Release();
+            (await SaveWait.StoredTextsEventuallyAsync(store, ThreadId, 4, cts.Token))
+                .Should()
+                .Equal(["hi", "answer", "again", "answer"]);
+        }
+        finally
+        {
+            store.Release();
+            await cts.CancelAsync();
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Stopping_a_run_that_skips_the_wait_behind_an_expired_one_never_reports_it_completed(
+        bool duringTheSkipWarning
+    )
+    {
+        // Once a wait has run out, later completions skip waiting while it is still unfinished. A stop that
+        // lands there, before the skip or while it is being logged, must still stop the run.
+        const string ThreadId = "stopped-behind-expired-wait-thread";
+        SetupMockAgentResponse([new TextMessage { Text = "answer", Role = Role.Assistant }]);
+        var store = new AppendGateStore(new InMemoryConversationStore(), holds: IsAnswer);
+        var logger = new CapturingLogger<MultiTurnAgentLoop>();
+        Action<string>? onLog = null;
+        await using var loop = new MultiTurnAgentLoop(
+            _mockAgent.Object,
+            new FunctionRegistry(),
+            ThreadId,
+            store: store,
+            logger: new HookedLogger<MultiTurnAgentLoop>(logger, message => onLog?.Invoke(message))
+        );
+        loop.IssuedSavesWaitBudget = Budget;
+        var probe = new RunCompletionProbe<bool>(loop, _ => Task.FromResult(true));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var running = loop.RunAsync(cts.Token);
+        try
+        {
+            var first = await SaveWait.RunAsync(loop, "hi", cts.Token).WaitAsync(Watchdog, cts.Token);
+            first.IsError.Should().BeFalse(first.ErrorMessage);
+            probe.Published.Should().ContainSingle("the first run completed once its wait ran out");
+
+            // The next run's completion reaches its save wait with the first answer still held; the stop lands
+            // as it gets there, or while it logs that it skips the wait.
+            var stopping = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (duringTheSkipWarning)
+            {
+                onLog = message =>
+                {
+                    if (message.Contains(SaveWait.NotWaitingAgain, StringComparison.Ordinal))
+                    {
+                        _ = stopping.TrySetResult(loop.StopAsync(Watchdog));
+                    }
+                };
+            }
+            else
+            {
+                var probing = loop.WaitingForIssuedSavesForTest;
+                loop.WaitingForIssuedSavesForTest = () =>
+                {
+                    probing?.Invoke();
+                    _ = stopping.TrySetResult(loop.StopAsync(Watchdog));
+                };
+            }
+            _ = Task.Run(() => SaveWait.RunAsync(loop, "again", cts.Token), cts.Token);
+            await await stopping.Task.WaitAsync(cts.Token);
+            try
+            {
+                await running;
+            }
+            catch (OperationCanceledException) { }
+
+            probe.Published.Should().ContainSingle("a stopped run must not be reported completed");
+            logger
+                .WarningCount(SaveWait.NotWaitingAgain)
+                .Should()
+                .Be(duringTheSkipWarning ? 1 : 0, "a stop before the skip is seen before it is logged");
+
+            store.Release();
+            (await SaveWait.StoredTextsEventuallyAsync(store, ThreadId, 4, cts.Token))
+                .Should()
+                .Equal(["hi", "answer", "again", "answer"]);
+        }
+        finally
+        {
+            store.Release();
+            await cts.CancelAsync();
+        }
+    }
+
+    [Fact]
+    public async Task Once_an_expired_save_wait_finishes_the_next_completion_waits_for_its_rows_again()
+    {
+        const string ThreadId = "rewait-after-expiry-thread";
+        SetupMockAgentResponse([new TextMessage { Text = "answer", Role = Role.Assistant }]);
+        // Two gates: the inner one holds the first run's answer, the outer one the second run's.
+        var firstGate = new AppendGateStore(new InMemoryConversationStore(), holds: IsAnswer);
+        var holdSecond = false;
+        var secondGate = new AppendGateStore(firstGate, holds: row => Volatile.Read(ref holdSecond) && IsAnswer(row));
+        var logger = new CapturingLogger<MultiTurnAgentLoop>();
+        await using var loop = new MultiTurnAgentLoop(
+            _mockAgent.Object,
+            new FunctionRegistry(),
+            ThreadId,
+            store: secondGate,
+            logger: logger
+        );
+        var clock = new SaveWaitTestClock();
+        loop.SaveWaitClock = clock;
+        loop.IssuedSavesWaitBudget = Budget;
+        var probe = new RunCompletionProbe<IReadOnlyList<string>>(
+            loop,
+            _ => SaveWait.StoredTextsAsync(firstGate, ThreadId)
+        );
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        _ = loop.RunAsync(cts.Token);
+        try
+        {
+            var run = SaveWait.RunAsync(loop, "hi", cts.Token);
+            await clock.RunOutAsync(Budget, probe, publishedBefore: 0, cts.Token);
+            (await run.WaitAsync(Watchdog, cts.Token)).IsError.Should().BeFalse();
+            logger.WarningCount(SaveWait.Unfinished).Should().Be(1, "the first run's wait ran out");
+
+            // The store answers, so the wait that ran out finishes with the held answer saved.
+            firstGate.Release();
+            (await SaveWait.StoredTextsEventuallyAsync(firstGate, ThreadId, 2, cts.Token))
+                .Should()
+                .Equal(["hi", "answer"]);
+            // The rows show in the store a moment before the wait over them completes, and a completion that
+            // came in between would still skip its wait. Start the second run only once it has completed.
+            await loop.ExpiredSaveWaitForTest.WaitAsync(Watchdog, cts.Token);
+
+            // The second run's answer is held on its own gate. Its completion must start a fresh wait (a new
+            // timer) and publish only once that answer is saved; time never moves, so the wait cannot run out.
+            Volatile.Write(ref holdSecond, true);
+            run = SaveWait.RunAsync(loop, "again", cts.Token);
+            await secondGate.FirstHeld.WaitAsync(Watchdog, cts.Token);
+            await clock.NextTimerAsync(cts.Token).WaitAsync(Watchdog, cts.Token);
+            await Task.Delay(100, cts.Token);
+            probe.Published.Should().ContainSingle("the second completion waits while its answer is held");
+
+            secondGate.Release();
+            var second = await run.WaitAsync(Watchdog, cts.Token);
+
+            second.IsError.Should().BeFalse(second.ErrorMessage);
+            logger.WarningCount(SaveWait.NotWaitingAgain).Should().Be(0, "a wait that has finished is not skipped");
+            probe
+                .Published.Should()
+                .HaveCount(2)
+                .And.Subject.Last()
+                .Observed.Should()
+                .Equal(["hi", "answer", "again", "answer"], "the completion waited for its own rows again");
+        }
+        finally
+        {
+            firstGate.Release();
+            secondGate.Release();
+            await cts.CancelAsync();
+        }
+    }
+
+    /// <summary>Passes every entry to <paramref name="inner"/>, then hands its rendered message to <paramref name="onLog"/>.</summary>
+    private sealed class HookedLogger<T>(ILogger<T> inner, Action<string> onLog) : ILogger<T>
+    {
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => inner.BeginScope(state);
+
+        public bool IsEnabled(LogLevel logLevel) => inner.IsEnabled(logLevel);
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter
         )
         {
-            _ = _held.TrySetResult();
-            await _release.Task.WaitAsync(ct);
-            await inner.AppendMessagesAsync(threadId, messages, ct);
+            inner.Log(logLevel, eventId, state, exception, formatter);
+            onLog(formatter(state, exception));
         }
-
-        public Task<IReadOnlyList<PersistedMessage>> LoadMessagesAsync(
-            string threadId,
-            CancellationToken ct = default
-        ) => inner.LoadMessagesAsync(threadId, ct);
-
-        public Task ReplaceMessageAsync(
-            string threadId,
-            PersistedMessage replacement,
-            CancellationToken ct = default
-        ) => inner.ReplaceMessageAsync(threadId, replacement, ct);
-
-        public Task SaveMetadataAsync(string threadId, ThreadMetadata metadata, CancellationToken ct = default) =>
-            inner.SaveMetadataAsync(threadId, metadata, ct);
-
-        public Task<ThreadMetadata?> LoadMetadataAsync(string threadId, CancellationToken ct = default) =>
-            inner.LoadMetadataAsync(threadId, ct);
-
-        public Task UpdateMetadataAsync(
-            string threadId,
-            Func<ThreadMetadata?, ThreadMetadata> update,
-            CancellationToken ct = default
-        ) => inner.UpdateMetadataAsync(threadId, update, ct);
-
-        public Task DeleteThreadAsync(string threadId, CancellationToken ct = default) =>
-            inner.DeleteThreadAsync(threadId, ct);
-
-        public Task<IReadOnlyList<ThreadMetadata>> ListThreadsAsync(
-            int limit = 50,
-            int offset = 0,
-            ConversationListOptions? options = null,
-            CancellationToken ct = default
-        ) => inner.ListThreadsAsync(limit, offset, options, ct);
     }
+
+    private static bool IsAnswer(PersistedMessage row) =>
+        row.MessageJson.Contains("\"answer\"", StringComparison.Ordinal);
 
     private static async IAsyncEnumerable<IMessage> ToAsyncEnumerable(
         List<IMessage> messages,
