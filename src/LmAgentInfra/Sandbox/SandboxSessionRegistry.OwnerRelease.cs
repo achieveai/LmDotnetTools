@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.ExceptionServices;
 using AchieveAi.LmDotnetTools.Sandbox;
 
 namespace AchieveAi.LmDotnetTools.LmAgentInfra.Sandbox;
@@ -55,14 +56,19 @@ public sealed partial class SandboxSessionRegistry
         private const int Abandoned = 2;
 
         private readonly TaskCompletionSource _read = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>
+        /// Canceled when the delete is abandoned: the delete stops waiting for its records read and for the owner's
+        /// slots still resolving. A store read that observes the token ends too; one that does not runs on, unawaited.
+        /// </summary>
+        private readonly CancellationTokenSource _abandoned = new();
         private int _state;
         private Action? _onAbandoned;
 
-        internal OwnedSessionsDeletion(SandboxCredential? callerCredential) => CallerCredential = callerCredential;
-
         /// <summary>
         /// Completes once the records are read and the delete is committed: delete the conversation then, as its
-        /// records go with it. Faults when they could not be read; canceled when the delete was abandoned first.
+        /// records go with it. Faults when they could not be read. Canceled when the delete was abandoned first,
+        /// including when the read then failed, or was still running when the abandonment ended the wait for it.
         /// </summary>
         public Task Read => _read.Task;
 
@@ -73,6 +79,23 @@ public sealed partial class SandboxSessionRegistry
         public Task Completion { get; private set; } = Task.CompletedTask;
 
         internal SandboxCredential? CallerCredential { get; }
+
+        /// <summary>Canceled once the delete is abandoned: its waits end at once (see <see cref="_abandoned"/>).</summary>
+        internal CancellationToken AbandonedToken => _abandoned.Token;
+
+        /// <summary>Whether the delete was abandoned before it committed.</summary>
+        internal bool IsAbandoned => Volatile.Read(ref _state) == Abandoned;
+
+        /// <summary>The slots this delete claimed from a retire queued behind it (see ClaimPendingRetires).</summary>
+        internal HashSet<Lazy<Task<SandboxSession>>> Claimed { get; } = new(ReferenceEqualityComparer.Instance);
+
+        /// <summary>
+        /// The webhook secret removals of the claimed slots this delete deleted. They run off the owner's release
+        /// queue, and <see cref="Completion"/> waits for them.
+        /// </summary>
+        internal List<(string SessionId, Task Eviction)> SecretRemovals { get; } = [];
+
+        internal OwnedSessionsDeletion(SandboxCredential? callerCredential) => CallerCredential = callerCredential;
 
         /// <summary>
         /// Abandons the delete unless it already committed, for a caller that keeps the conversation (its records
@@ -92,6 +115,8 @@ public sealed partial class SandboxSessionRegistry
             if (state == Pending)
             {
                 Interlocked.Exchange(ref _onAbandoned, null)?.Invoke();
+                // Off this thread: the caller may be in an exception filter, and the read's continuation runs on.
+                _ = _abandoned.CancelAsync();
             }
 
             return true;
@@ -122,6 +147,16 @@ public sealed partial class SandboxSessionRegistry
         Lazy<Task<SandboxSession>>,
         (string WorkspaceId, string AppId, bool ReadOnlyEgress, string? OwnerThreadId)
     > _retiringSessions = new();
+
+    /// <summary>
+    /// Sessions a retire took out of their slots and has not reached yet, keyed as <see cref="_retiringSessions"/>. A
+    /// conversation delete that commits first claims its owner's (see <see cref="ClaimPendingRetires"/>): the retire
+    /// is queued behind that delete, so it would otherwise evict them only after the delete, which never saw them.
+    /// </summary>
+    private readonly ConcurrentDictionary<
+        Lazy<Task<SandboxSession>>,
+        (string WorkspaceId, string AppId, bool ReadOnlyEgress, string? OwnerThreadId)
+    > _pendingRetires = new();
 
     /// <summary>Guards <see cref="_ownerReleaseTails"/> and makes take-out plus enqueue one step.</summary>
     private readonly object _ownerReleaseLock = new();
@@ -184,13 +219,39 @@ public sealed partial class SandboxSessionRegistry
             CancellationToken.None,
             deletion
         );
+        var completion = FinishDeletionAsync(release, deletion);
+        // Observed here: a delete whose records read failed reports that through Read, and its caller (a 503) never
+        // waits on Completion.
+        _ = completion.ContinueWith(
+            task => _ = task.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default
+        );
         // An abandoned delete stops holding back the owner's record writes at once: the kept conversation's next
         // sandbox must be recorded, even while this delete still waits behind an earlier release.
         deletion.Start(
-            release,
+            completion,
             () => _ = _ownersBeingDeleted.TryRemove(new KeyValuePair<string, Task>(threadId, release))
         );
         return deletion;
+    }
+
+    /// <summary>
+    /// The delete's completion: its release, which settles the owner's release queue, then the secret removals that
+    /// release started off that queue (<see cref="OwnedSessionsDeletion.SecretRemovals"/>).
+    /// </summary>
+    private async Task FinishDeletionAsync(Task release, OwnedSessionsDeletion deletion)
+    {
+        try
+        {
+            await release.ConfigureAwait(false);
+        }
+        finally
+        {
+            await JoinEvictionsAsync(deletion.SecretRemovals, rethrowFirstFault: release.IsCompletedSuccessfully)
+                .ConfigureAwait(false);
+        }
     }
 
     /// <summary>
@@ -337,11 +398,32 @@ public sealed partial class SandboxSessionRegistry
                 if (retired is not null)
                 {
                     retired.Add((entry.Value, entry.Key));
+                    _pendingRetires[entry.Value] = entry.Key;
                 }
                 else
                 {
                     _retiringSessions[entry.Value] = entry.Key;
                 }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Moves the sessions of <paramref name="threadId"/> that a retire queued behind its committing delete took out,
+    /// and has not reached, into <see cref="_retiringSessions"/> and <paramref name="claimed"/>: the delete deletes them,
+    /// and that retire skips them. Call under <see cref="_ownerReleaseLock"/>.
+    /// </summary>
+    private void ClaimPendingRetires(string threadId, HashSet<Lazy<Task<SandboxSession>>> claimed)
+    {
+        foreach (var (slot, key) in _pendingRetires)
+        {
+            if (
+                string.Equals(key.OwnerThreadId, threadId, StringComparison.Ordinal)
+                && _pendingRetires.TryRemove(slot, out _)
+            )
+            {
+                _retiringSessions[slot] = key;
+                _ = claimed.Add(slot);
             }
         }
     }
@@ -398,22 +480,15 @@ public sealed partial class SandboxSessionRegistry
             return;
         }
 
-        var failures = 0;
-        SandboxException? lastFailure = null;
-        foreach (var (retiring, key) in _retiringSessions.ToList())
-        {
-            if (!string.Equals(key.OwnerThreadId, threadId, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            if (await TryDeleteRetiringAsync(retiring, key).ConfigureAwait(false) is { } refused)
-            {
-                failures++;
-                lastFailure = refused;
-            }
-        }
-
+        var (failures, lastFailure) = await DeleteRetiringAsync(
+                [
+                    .. _retiringSessions.Where(entry =>
+                        string.Equals(entry.Value.OwnerThreadId, threadId, StringComparison.Ordinal)
+                    ),
+                ],
+                deletion: deletion
+            )
+            .ConfigureAwait(false);
         if (lastFailure is not null)
         {
             throw ReleaseFailure(failures, $"of thread '{threadId}'", lastFailure);
@@ -450,37 +525,164 @@ public sealed partial class SandboxSessionRegistry
         IReadOnlyList<OwnedSandboxRecord> records;
         try
         {
-            records = _ownedSandboxes is null
-                ? []
-                : await _ownedSandboxes.LoadAsync(threadId, CancellationToken.None).ConfigureAwait(false);
+            records = await ReadRecordsForDeletionAsync(threadId, deletion).ConfigureAwait(false);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!deletion.IsAbandoned)
         {
             // Nothing is deleted: the caller keeps the conversation, and with it the records a retry reads.
             deletion.SetReadFailed(ex);
             throw;
         }
-
-        lock (_ownerReleaseLock)
+        catch (Exception ex)
         {
-            if (!deletion.TryCommit())
+            // Abandoned while reading: handled below, as an abandonment after the read is.
+            if (ex is not OperationCanceledException)
             {
-                _logger.LogInformation(
-                    "Not deleting the sandboxes of owner {OwnerThreadId}: the conversation delete was abandoned and "
-                        + "the conversation is kept",
-                    threadId
-                );
-                deletion.SetAbandonedSeen();
-                return false;
+                LogAbandonedRecordsReadFailure(threadId, ex);
             }
 
-            TakeOutOwnerSessions(threadId, retired: null);
-            TrackPersistedForDelete(threadId, records, deletion.CallerCredential);
+            records = [];
+        }
+
+        // Commits only once none of the owner's slots is still creating or adopting, all in one step under the lock:
+        // a slot that resolves to a recorded sandbox then names it, so its record is not tracked a second time, and no
+        // new slot of the owner falls between the check and the take-out. The wait comes before the commit, so an
+        // abandonment ends it and the conversation, with its records, is kept.
+        while (true)
+        {
+            List<Lazy<Task<SandboxSession>>> unresolved;
+            lock (_ownerReleaseLock)
+            {
+                unresolved = deletion.IsAbandoned ? [] : UnresolvedOwnerSlots(threadId);
+                if (unresolved.Count == 0)
+                {
+                    if (!deletion.TryCommit())
+                    {
+                        _logger.LogInformation(
+                            "Not deleting the sandboxes of owner {OwnerThreadId}: the conversation delete was abandoned "
+                                + "and the conversation is kept",
+                            threadId
+                        );
+                        deletion.SetAbandonedSeen();
+                        return false;
+                    }
+
+                    TakeOutOwnerSessions(threadId, retired: null);
+                    ClaimPendingRetires(threadId, deletion.Claimed);
+                    TrackPersistedForDelete(threadId, records, deletion.CallerCredential);
+                    break;
+                }
+            }
+
+            _logger.LogInformation(
+                "Deleting the sandboxes of owner {OwnerThreadId} once the {SlotCount} still being created or adopted "
+                    + "resolve",
+                threadId,
+                unresolved.Count
+            );
+            // A slot's factory publishes its creation task at once (see GetOrAddSlot), so reading the value blocks
+            // nothing here even while a create or adoption is stuck in synchronous I/O, and an abandonment ends the
+            // wait at once.
+            try
+            {
+                await Task.WhenAll(unresolved.Select(slot => ObserveSlotAsync(slot, deletion.AbandonedToken)))
+                    .WaitAsync(deletion.AbandonedToken)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (deletion.AbandonedToken.IsCancellationRequested)
+            {
+                // Abandoned while waiting: seen at the top of the loop.
+            }
         }
 
         deletion.SetRead();
         return true;
     }
+
+    /// <summary>
+    /// The slots of <paramref name="threadId"/> still creating or adopting: in use, taken out by a retire that has not
+    /// run yet, or being deleted. Call under <see cref="_ownerReleaseLock"/>.
+    /// </summary>
+    private List<Lazy<Task<SandboxSession>>> UnresolvedOwnerSlots(string threadId)
+    {
+        static bool Unresolved(Lazy<Task<SandboxSession>> slot) => !slot.IsValueCreated || !slot.Value.IsCompleted;
+
+        bool Owned((string WorkspaceId, string AppId, bool ReadOnlyEgress, string? OwnerThreadId) key) =>
+            string.Equals(key.OwnerThreadId, threadId, StringComparison.Ordinal);
+
+        return
+        [
+            .. _sessions.Where(entry => Owned(entry.Key) && Unresolved(entry.Value)).Select(entry => entry.Value),
+            .. _pendingRetires.Where(entry => Owned(entry.Value) && Unresolved(entry.Key)).Select(entry => entry.Key),
+            .. _retiringSessions.Where(entry => Owned(entry.Value) && Unresolved(entry.Key)).Select(entry => entry.Key),
+        ];
+    }
+
+    /// <summary>
+    /// Completes once <paramref name="slot"/> resolves, either way, or once <paramref name="abandoned"/> is cancelled:
+    /// an abandoned delete leaves nothing waiting on a stalled create.
+    /// </summary>
+    private static async Task ObserveSlotAsync(Lazy<Task<SandboxSession>> slot, CancellationToken abandoned)
+    {
+        try
+        {
+            _ = await slot.Value.WaitAsync(abandoned).ConfigureAwait(false);
+        }
+        catch
+        {
+            // A create that failed left no sandbox: a record that names it is tracked for the delete as usual. An
+            // abandonment is seen by the caller.
+        }
+    }
+
+    /// <summary>
+    /// Reads the owner's records for <paramref name="deletion"/>, off the owner's release queue: an abandonment ends
+    /// the wait at once, even for a store read that does not observe cancellation (a SQLite read runs synchronously
+    /// past its cancellation check), so a hung read holds back none of the owner's later releases.
+    /// </summary>
+    /// <exception cref="OperationCanceledException">The delete was abandoned first.</exception>
+    private async Task<IReadOnlyList<OwnedSandboxRecord>> ReadRecordsForDeletionAsync(
+        string threadId,
+        OwnedSessionsDeletion deletion
+    )
+    {
+        if (_ownedSandboxes is not { } store)
+        {
+            return [];
+        }
+
+        var abandoned = deletion.AbandonedToken;
+        var read = Task.Run(() => store.LoadAsync(threadId, abandoned), CancellationToken.None);
+        try
+        {
+            return await read.WaitAsync(abandoned).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (abandoned.IsCancellationRequested)
+        {
+            // The read may run on: observe how it ends, and log a failure, which nothing else would see.
+            _ = read.ContinueWith(
+                late =>
+                {
+                    if (late.Exception?.GetBaseException() is { } failure and not OperationCanceledException)
+                    {
+                        LogAbandonedRecordsReadFailure(threadId, failure);
+                    }
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default
+            );
+            throw;
+        }
+    }
+
+    private void LogAbandonedRecordsReadFailure(string threadId, Exception failure) =>
+        _logger.LogWarning(
+            failure,
+            "The sandbox records read of owner {OwnerThreadId} failed after its conversation delete was abandoned; "
+                + "nothing is deleted and the conversation is kept",
+            threadId
+        );
 
     /// <summary>
     /// Runs <paramref name="commit"/>, when there is one, then publishes <paramref name="movedToWorkingDir"/> as the
@@ -511,6 +713,8 @@ public sealed partial class SandboxSessionRegistry
     {
         await AwaitPreviousReleaseAsync(previous).ConfigureAwait(false);
 
+        // A conversation delete that committed meanwhile claimed the ones it found here, and deleted them.
+        retired = [.. retired.Where(entry => _pendingRetires.TryRemove(entry.Slot, out _))];
         var sessions =
             new List<(
                 SandboxSession Session,
@@ -673,19 +877,206 @@ public sealed partial class SandboxSessionRegistry
         (string WorkspaceId, string AppId, bool ReadOnlyEgress, string? OwnerThreadId) key
     )
     {
-        SandboxSession session;
+        var (_, lastFailure) = await DeleteRetiringAsync([new(retiring, key)]).ConfigureAwait(false);
+        return lastFailure;
+    }
+
+    /// <summary>
+    /// Deletes the retiring sessions of <paramref name="batch"/> and forgets each the gateway confirms gone, with one
+    /// DELETE per sandbox: a slot that resolves to a sandbox this batch already sent a DELETE for (two adoptions of one
+    /// record, say) takes that outcome without another. A refused sandbox stays tracked, every slot of it. Resolved
+    /// slots go first, and one still being created or adopted is taken when it resolves, so it holds back no other
+    /// sandbox's DELETE. A slot <paramref name="deletion"/> claimed from a queued retire has its webhook secret removed
+    /// off this batch: the retire it was claimed from would not have touched the store (see
+    /// <see cref="StartForgettingDeletedSlot"/>).
+    /// </summary>
+    /// <returns>How many sandboxes the gateway refused, and the last refusal.</returns>
+    private async Task<(int Failures, SandboxException? LastFailure)> DeleteRetiringAsync(
+        IEnumerable<
+            KeyValuePair<
+                Lazy<Task<SandboxSession>>,
+                (string WorkspaceId, string AppId, bool ReadOnlyEgress, string? OwnerThreadId)
+            >
+        > batch,
+        CancellationToken ct = default,
+        OwnedSessionsDeletion? deletion = null
+    )
+    {
+        var waiting = batch.ToList();
+        // Per sandbox id: null once the gateway confirmed it gone, else its refusal.
+        var outcomes = new Dictionary<string, SandboxException?>(StringComparer.Ordinal);
+        // Each distinct session object is evicted once: two adoptions of one record are two objects for one id.
+        var evicted = new HashSet<SandboxSession>(ReferenceEqualityComparer.Instance);
+        // Run off this loop and awaited at the end: a cleanup stalled on its record write (a store open held by an
+        // adoption, say) holds back no other sandbox's DELETE.
+        var evictions = new List<(string SessionId, Task Eviction)>();
+        var failures = 0;
+        SandboxException? lastFailure = null;
+        var completed = false;
         try
         {
-            // Usually complete. A create still in flight is awaited, then deleted: skipped, it would live on untracked.
-            session = await retiring.Value.ConfigureAwait(false);
+            while (waiting.Count > 0)
+            {
+                ct.ThrowIfCancellationRequested();
+                // A slot's factory publishes its task at once (see GetOrAddSlot), so reading each value blocks nothing.
+                var next = waiting.FindIndex(entry => entry.Key.Value.IsCompleted);
+                if (next < 0)
+                {
+                    _ = await Task.WhenAny(waiting.Select(entry => entry.Key.Value))
+                        .WaitAsync(ct)
+                        .ConfigureAwait(false);
+                    continue;
+                }
+
+                var (retiring, key) = waiting[next];
+                waiting.RemoveAt(next);
+                SandboxSession session;
+                try
+                {
+                    session = await retiring.Value.ConfigureAwait(false);
+                }
+                catch
+                {
+                    // A create that failed left no sandbox.
+                    _ = _retiringSessions.TryRemove(retiring, out _);
+                    continue;
+                }
+
+                var firstForSandbox = !outcomes.TryGetValue(session.SessionId, out var refused);
+                if (firstForSandbox)
+                {
+                    refused = await TryDeleteRetiringSandboxAsync(session, key.OwnerThreadId).ConfigureAwait(false);
+                    outcomes[session.SessionId] = refused;
+                }
+
+                if (firstForSandbox && refused is not null)
+                {
+                    failures++;
+                    lastFailure = refused;
+                }
+
+                if (refused is null)
+                {
+                    StartForgettingDeletedSlot(retiring, key, session, evicted, evictions, deletion);
+                }
+            }
+
+            completed = true;
+        }
+        finally
+        {
+            // Every cleanup started here finishes before this returns, a cancelled exit included: its slot is already
+            // forgotten, so a retry would not join it.
+            await JoinEvictionsAsync(evictions, rethrowFirstFault: completed).ConfigureAwait(false);
+        }
+
+        return (failures, lastFailure);
+    }
+
+    /// <summary>
+    /// Forgets <paramref name="retiring"/>, whose sandbox the gateway confirmed gone, and starts clearing the local
+    /// state of <paramref name="session"/> once, off the caller's loop. Only the caller that forgets a slot clears its
+    /// state: a workspace release may have deleted it meanwhile.
+    /// </summary>
+    /// <remarks>
+    /// A slot <paramref name="deletion"/> claimed from a queued retire has its webhook secret removed after that, into
+    /// <see cref="OwnedSessionsDeletion.SecretRemovals"/> rather than <paramref name="evictions"/>: the retire would
+    /// have left the store alone, so a stalled store holds back the delete itself but not the owner's later releases.
+    /// </remarks>
+    private void StartForgettingDeletedSlot(
+        Lazy<Task<SandboxSession>> retiring,
+        (string WorkspaceId, string AppId, bool ReadOnlyEgress, string? OwnerThreadId) key,
+        SandboxSession session,
+        HashSet<SandboxSession> evicted,
+        List<(string SessionId, Task Eviction)> evictions,
+        OwnedSessionsDeletion? deletion
+    )
+    {
+        if (!_retiringSessions.TryRemove(retiring, out _))
+        {
+            return;
+        }
+
+        _ = _replacedSessions.TryRemove(key, out _);
+        if (!evicted.Add(session))
+        {
+            return;
+        }
+
+        _logger.LogInformation(
+            "Released sandbox session {SessionId} of owner {OwnerThreadId}",
+            session.SessionId,
+            key.OwnerThreadId
+        );
+        var claimed = deletion?.Claimed.Contains(retiring) == true;
+        var eviction = Task.Run(() => EvictSessionStateAsync(session, removeSecret: !claimed), CancellationToken.None);
+        evictions.Add((session.SessionId, eviction));
+        if (claimed)
+        {
+            deletion!.SecretRemovals.Add((session.SessionId, RemoveSecretAfterEvictionAsync(session, eviction)));
+        }
+    }
+
+    /// <summary>
+    /// Removes the webhook secret of <paramref name="session"/> once <paramref name="eviction"/> ends, either way: the
+    /// session is unreachable by then, and its secret must not outlive it.
+    /// </summary>
+    private async Task RemoveSecretAfterEvictionAsync(SandboxSession session, Task eviction)
+    {
+        await eviction.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        await RemoveSessionSecretAsync(session).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Waits, under no token, for every cleanup in <paramref name="evictions"/> to finish, on a normal and an
+    /// exceptional exit alike. On a normal exit (<paramref name="rethrowFirstFault"/>) the first cleanup fault is
+    /// rethrown and any later one logged. On an exceptional exit (a cancellation or a DELETE fault) every cleanup
+    /// fault is logged, so the exception already leaving is the one the caller sees.
+    /// </summary>
+    private async Task JoinEvictionsAsync(List<(string SessionId, Task Eviction)> evictions, bool rethrowFirstFault)
+    {
+        try
+        {
+            await Task.WhenAll(evictions.Select(entry => entry.Eviction)).ConfigureAwait(false);
+            return;
         }
         catch
         {
-            // A create that failed left no sandbox.
-            _ = _retiringSessions.TryRemove(retiring, out _);
-            return null;
+            // Every fault is read below, not only the first WhenAll rethrows.
         }
 
+        // EvictSessionStateAsync is async, so a fault holds exactly the exception it threw.
+        var faults = evictions
+            .Where(entry => entry.Eviction.IsFaulted)
+            .Select(entry => (entry.SessionId, Fault: entry.Eviction.Exception!.InnerExceptions[0]))
+            .ToList();
+        for (var i = rethrowFirstFault ? 1 : 0; i < faults.Count; i++)
+        {
+            _logger.LogWarning(
+                faults[i].Fault,
+                "Clearing the local state of released sandbox session {SessionId} failed",
+                faults[i].SessionId
+            );
+        }
+
+        if (rethrowFirstFault && faults.Count > 0)
+        {
+            ExceptionDispatchInfo.Throw(faults[0].Fault);
+        }
+    }
+
+    /// <summary>How many slots of <paramref name="ownerThreadId"/> are retiring: out of use, awaiting a DELETE.</summary>
+    internal int RetiringSlotCountForTest(string ownerThreadId) =>
+        _retiringSessions.Count(entry =>
+            string.Equals(entry.Value.OwnerThreadId, ownerThreadId, StringComparison.Ordinal)
+        );
+
+    /// <summary>
+    /// Sends the DELETE of <paramref name="session"/> for a retiring slot. Returns the refusal when the gateway refuses
+    /// (a <c>404</c> counts as gone).
+    /// </summary>
+    private async Task<SandboxException?> TryDeleteRetiringSandboxAsync(SandboxSession session, string? ownerThreadId)
+    {
         // Pinned for the DELETE: a liveness eviction of this session meanwhile (a refresh that read its 404) drops
         // the session's own refcount, and the last one disposes the client, cancelling the DELETE in flight.
         var credential = CredentialFor(session.SessionId);
@@ -693,10 +1084,12 @@ public sealed partial class SandboxSessionRegistry
         try
         {
             await client.DeleteAsync(session.SessionId, CancellationToken.None).ConfigureAwait(false);
+            return null;
         }
         catch (SandboxException ex) when (ex.StatusCode == 404)
         {
             // Already gone (deleted elsewhere, expired, or purged).
+            return null;
         }
         catch (SandboxException ex)
         {
@@ -705,7 +1098,7 @@ public sealed partial class SandboxSessionRegistry
                     + "tracked for a retry",
                 ex.StatusCode,
                 session.SessionId,
-                key.OwnerThreadId
+                ownerThreadId
             );
             return ex;
         }
@@ -713,20 +1106,6 @@ public sealed partial class SandboxSessionRegistry
         {
             DecrementSessionRefAndMaybeDispose(credential);
         }
-
-        // Only the caller that forgets it also clears its state: a workspace release may have deleted it meanwhile.
-        if (_retiringSessions.TryRemove(retiring, out _))
-        {
-            _logger.LogInformation(
-                "Released sandbox session {SessionId} of owner {OwnerThreadId}",
-                session.SessionId,
-                key.OwnerThreadId
-            );
-            _ = _replacedSessions.TryRemove(key, out _);
-            await EvictSessionStateAsync(session).ConfigureAwait(false);
-        }
-
-        return null;
     }
 
     private async Task<SandboxSession> GetOrCreateAfterOwnerFenceAsync(

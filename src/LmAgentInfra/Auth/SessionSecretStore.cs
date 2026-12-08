@@ -177,6 +177,12 @@ public sealed class SessionSecretStore
         }
     }
 
+    /// <summary>Holds every operation of this store until <see cref="EndHoldForTest"/> (a stalled store).</summary>
+    internal Task HoldForTestAsync() => _gate.WaitAsync();
+
+    /// <summary>Ends the hold taken by <see cref="HoldForTestAsync"/>.</summary>
+    internal void EndHoldForTest() => _gate.Release();
+
     /// <summary>
     /// Maps a session id to its on-disk file path, deriving a safe, collision-resistant file name
     /// from the id.

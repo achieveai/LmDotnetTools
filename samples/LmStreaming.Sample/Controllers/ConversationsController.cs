@@ -2797,7 +2797,8 @@ public class ConversationsController(
 
     /// <summary>
     /// How long a conversation delete waits to read its sandbox records, which waits for a release of the
-    /// conversation already running. Past it the delete answers 503 and keeps the conversation.
+    /// conversation already running, and for its sandboxes still being created or adopted. Past it the delete answers
+    /// 503 and keeps the conversation.
     /// </summary>
     private static readonly TimeSpan S_ownedSandboxReadTimeout = TimeSpan.FromSeconds(30);
 
@@ -2834,7 +2835,8 @@ public class ConversationsController(
     /// <returns>
     /// <c>Kept</c>: the answer, and the conversation must be kept: 409 when an agent of the conversation is pooled again, such as
     /// one a send rebuilt while the old one was disposed (it holds the sandbox); 503 when the conversation's sandbox
-    /// records could not be read in time (they go with the conversation, so keeping it lets a retry delete every one).
+    /// records could not be read in time, or one of its sandboxes was still being created or adopted (the records go
+    /// with the conversation, so keeping it lets a retry delete every one).
     /// Otherwise <see langword="null"/>: the delete has committed and the conversation may go. <c>Admission</c> then
     /// keeps the conversation closed to new agents, from before its records were read, so no turn starts on it before
     /// it goes; dispose it once the conversation is deleted. Null without a sandbox registry.
@@ -2902,8 +2904,8 @@ public class ConversationsController(
 
                 logger.LogError(
                     ex,
-                    "Could not read the dedicated sandboxes of conversation {ThreadId}; the conversation is kept so a "
-                        + "retry deletes them",
+                    "Could not read the dedicated sandboxes of conversation {ThreadId}, or one was still being created "
+                        + "or adopted when the wait ended; the conversation is kept so a retry deletes them",
                     threadId
                 );
                 return (
@@ -2913,7 +2915,8 @@ public class ConversationsController(
                         {
                             error = "conversation_sandboxes_unreadable",
                             code = "conversation_sandboxes_unreadable",
-                            detail = "The conversation's sandboxes could not be read, so it was not deleted. Retry the delete.",
+                            detail = "The conversation's sandboxes could not be read, or one was still being created or "
+                                + "adopted, so it was not deleted. Retry the delete.",
                             threadId,
                         }
                     ),

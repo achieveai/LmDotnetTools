@@ -1076,10 +1076,13 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
         // Use CancellationToken.None inside the single-flight Lazy factory: the shared creation task
         // must not be poisoned by the first caller's request-scoped token being cancelled (e.g. that
         // caller disconnecting), which would otherwise fail it for all concurrent waiters.
+        // The creation starts on the thread pool, so the factory publishes its task at once: a create or
+        // adoption that blocks on synchronous I/O (a store open) blocks no reader of the slot, such as a
+        // conversation delete waiting for it, and each such reader awaits the one shared task.
         _sessions.GetOrAdd(
             key,
             _ => new Lazy<Task<SandboxSession>>(
-                () => CreateSessionAsync(workspaceRef, CancellationToken.None, credential),
+                () => Task.Run(() => CreateSessionAsync(workspaceRef, CancellationToken.None, credential)),
                 LazyThreadSafetyMode.ExecutionAndPublication
             )
         );
@@ -1500,10 +1503,12 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
     /// <para>
     /// <paramref name="retire"/> evicts a session that still exists on the gateway (an owner release that retires it):
     /// its webhook secret stays for a command it still runs, and so does its owner's record of it. Otherwise the
-    /// session is gone, and an owned one is dropped from its owner's records too.
+    /// session is gone, and an owned one is dropped from its owner's records too. Its webhook secret is removed
+    /// as well unless <paramref name="removeSecret"/> is <see langword="false"/>: the caller then removes it itself
+    /// (<see cref="RemoveSessionSecretAsync"/>) once this completes.
     /// </para>
     /// </remarks>
-    private async Task EvictSessionStateAsync(SandboxSession session, bool retire = false)
+    private async Task EvictSessionStateAsync(SandboxSession session, bool retire = false, bool removeSecret = true)
     {
         // Reverse map removal is exact: only drops the entry when it still points at this session, so a
         // concurrent recreation's mapping is never clobbered.
@@ -1534,7 +1539,19 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
         }
 
         await ForgetOwnedRecordAsync(session).ConfigureAwait(false);
-        // The in-memory eviction above is COMMITTED: the session is now unreachable through every
+        if (removeSecret)
+        {
+            await RemoveSessionSecretAsync(session).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Removes the persisted webhook secret of <paramref name="session"/>, which the gateway no longer has. Call only
+    /// once its in-memory eviction (<see cref="EvictSessionStateAsync"/>) is done.
+    /// </summary>
+    private async Task RemoveSessionSecretAsync(SandboxSession session)
+    {
+        // The in-memory eviction is COMMITTED: the session is now unreachable through every
         // per-session collection. The persisted webhook secret is the last authenticator that could
         // still validate a callback for this dead session, so its removal MUST run to completion under
         // CancellationToken.None — never the caller's cancellable token. Cancelling between the
@@ -2061,15 +2078,11 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
         SandboxException? lastFailure = null;
 
         // A released dedicated sandbox whose DELETE is not confirmed yet still mounts the workspace.
-        foreach (var (retiring, key) in _retiringSessions.Where(entry => Matches(entry.Value)).ToList())
-        {
-            ct.ThrowIfCancellationRequested();
-            if (await TryDeleteRetiringAsync(retiring, key).ConfigureAwait(false) is { } refused)
-            {
-                failures++;
-                lastFailure = refused;
-            }
-        }
+        (failures, lastFailure) = await DeleteRetiringAsync(
+                [.. _retiringSessions.Where(entry => Matches(entry.Value))],
+                ct
+            )
+            .ConfigureAwait(false);
 
         foreach (var entry in entries)
         {
