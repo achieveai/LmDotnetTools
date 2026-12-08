@@ -1324,6 +1324,290 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
         OwnSessionId(fixture, a).Should().Be(session);
     }
 
+    /// <summary>
+    /// A turn asked for while a conversation delete reads its sandbox records is refused with 409
+    /// conversation_delete_in_progress, over REST and over the socket, and builds no agent: none takes over the sandbox
+    /// the delete deletes, and no turn starts that the delete would erase. A delete that commits then deletes the
+    /// conversation with no agent pooled on it. One abandoned at its 30-second wait (503) keeps the conversation, and
+    /// its next turn runs on the same sandbox.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_turn_asked_for_while_a_conversation_delete_reads_its_records_is_refused_until_the_delete_answers(
+        bool abandoned
+    )
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        await using var fixture = await StartAsync(
+            timeProvider: clock,
+            configureServices: services =>
+            {
+                HostLogCapture.Install(services);
+                _ = services.AddSingleton<TimeProvider>(clock);
+            }
+        );
+        var a = await fixture.ProvisionAsync("PRs/r-7");
+        _ = fixture.BuildAgent(a);
+        var session = fixture.Gateway.Creates.Single().SessionId;
+        var loads = fixture.Records.HoldLoads();
+        try
+        {
+            var delete = fixture.Client.DeleteAsync($"/api/conversations/{a}");
+            await fixture.Records.WaitForLoadStartedAsync();
+
+            using (var refused = await fixture.SendAsync(a).WaitAsync(Patience))
+            {
+                await ShouldBeDeleteInProgressAsync(refused, a);
+            }
+
+            var (frames, closeStatus, closeDescription) = await fixture
+                .ConnectUntilClosedAsync(a, WorkspaceMode.Id)
+                .WaitAsync(Patience);
+            var frame = frames.Should().ContainSingle(sent => sent.Contains("conversation_delete_in_progress")).Which;
+            using (var sent = JsonDocument.Parse(frame))
+            {
+                sent.RootElement.GetProperty("$type").GetString().Should().Be("error");
+                sent.RootElement.GetProperty("code").GetString().Should().Be("conversation_delete_in_progress");
+            }
+
+            closeStatus.Should().Be(WebSocketCloseStatus.NormalClosure);
+            closeDescription.Should().Be("Conversation delete in progress", "the refusal's own close, not the route's");
+            fixture.Pool.HasAgent(a).Should().BeFalse("no agent is built while the delete reads its records");
+            delete.IsCompleted.Should().BeFalse("the delete is still reading");
+
+            if (abandoned)
+            {
+                using (var timedOut = await AdvanceUntilAsync(clock, delete, TimeSpan.FromSeconds(31)))
+                {
+                    timedOut.StatusCode.Should().Be(HttpStatusCode.ServiceUnavailable);
+                }
+
+                loads.SetResult();
+                using (var sent = await fixture.SendAsync(a).WaitAsync(Patience))
+                {
+                    sent.IsSuccessStatusCode.Should().BeTrue("an abandoned delete opens the conversation again");
+                }
+
+                fixture.Gateway.Creates.Should().ContainSingle("the kept conversation reuses its sandbox");
+                OwnSessionId(fixture, a).Should().Be(session);
+                return;
+            }
+
+            loads.SetResult();
+            using (var deleted = await delete.WaitAsync(Patience))
+            {
+                deleted.StatusCode.Should().Be(HttpStatusCode.NoContent);
+            }
+
+            // Observed, not driven: the route's own background delete reaches the gateway.
+            (await fixture.Gateway.NextDeleteAsync().WaitAsync(Patience))
+                .Should()
+                .Be(session);
+            fixture.LogGateway();
+            fixture.Pool.HasAgent(a).Should().BeFalse("no agent was built on the deleted conversation");
+            fixture.Gateway.Deletes.Should().Equal([session]);
+            fixture.Gateway.Creates.Should().ContainSingle("no turn recreated a sandbox for the deleted conversation");
+            (await fixture.Store.LoadMetadataAsync(a)).Should().BeNull();
+            using (var after = await fixture.SendAsync(a).WaitAsync(Patience))
+            {
+                after.StatusCode.Should().Be(HttpStatusCode.NotFound, "the conversation is gone");
+            }
+        }
+        finally
+        {
+            _ = loads.TrySetResult();
+        }
+    }
+
+    /// <summary>
+    /// The hold lasts past the commit: a send after the delete has committed its sandboxes, and before the conversation
+    /// store removes the thread, is refused with 409 conversation_delete_in_progress and builds no agent. The delete
+    /// then answers 204 and a later send 404.
+    /// </summary>
+    [Fact]
+    public async Task A_send_after_a_conversation_delete_commits_and_before_the_store_removes_it_is_refused()
+    {
+        ThreadDeleteHoldStore? store = null;
+        await using var fixture = await StartAsync(configureServices: services =>
+            store = ThreadDeleteHoldStore.Install(services)
+        );
+        var a = await fixture.ProvisionAsync("PRs/r-7");
+        _ = fixture.BuildAgent(a);
+        var session = fixture.Gateway.Creates.Single().SessionId;
+        var (storeDeleteEntered, releaseStoreDelete) = store!.HoldNextDelete(a);
+        try
+        {
+            var delete = fixture.Client.DeleteAsync($"/api/conversations/{a}");
+            await storeDeleteEntered.WaitAsync(Patience);
+
+            using (var refused = await fixture.SendAsync(a).WaitAsync(Patience))
+            {
+                await ShouldBeDeleteInProgressAsync(refused, a);
+            }
+
+            fixture.Pool.HasAgent(a).Should().BeFalse("no agent is built between the commit and the store delete");
+            delete.IsCompleted.Should().BeFalse("the store delete is held");
+
+            releaseStoreDelete.SetResult();
+            using (var deleted = await delete.WaitAsync(Patience))
+            {
+                deleted.StatusCode.Should().Be(HttpStatusCode.NoContent);
+            }
+
+            (await fixture.Gateway.NextDeleteAsync().WaitAsync(Patience)).Should().Be(session);
+            fixture.Pool.HasAgent(a).Should().BeFalse();
+            fixture.Gateway.Creates.Should().ContainSingle("no turn recreated a sandbox for the deleted conversation");
+            using (var after = await fixture.SendAsync(a).WaitAsync(Patience))
+            {
+                after.StatusCode.Should().Be(HttpStatusCode.NotFound, "the conversation is gone");
+            }
+        }
+        finally
+        {
+            _ = releaseStoreDelete.TrySetResult();
+        }
+    }
+
+    /// <summary>
+    /// The hold lasts through a fork parent's delete, which hides the conversation rather than removing it: a send while
+    /// the store writes the parent's delete marker is refused with 409 conversation_delete_in_progress and builds no
+    /// agent. The delete then answers 204, and a later send 404.
+    /// </summary>
+    [Fact]
+    public async Task A_send_while_a_fork_parents_delete_marker_is_written_is_refused()
+    {
+        ThreadDeleteHoldStore? store = null;
+        await using var fixture = await StartAsync(configureServices: services =>
+            store = ThreadDeleteHoldStore.Install(services)
+        );
+        var a = await fixture.ProvisionAsync("PRs/r-7");
+        await fixture.Store.AppendMessagesAsync(
+            a,
+            [
+                MessagePersistenceConverter.ToPersistedMessage(
+                    new TextMessage { Role = Role.User, Text = "review the PR" },
+                    a,
+                    "run-1"
+                ),
+            ]
+        );
+        _ = fixture.BuildAgent(a);
+        var session = fixture.Gateway.Creates.Single().SessionId;
+        using (
+            var forked = await fixture.Client.PostAsJsonAsync(
+                $"/api/conversations/{a}/fork",
+                new ForkConversationRequest { AfterRunId = "run-1" }
+            )
+        )
+        {
+            forked.StatusCode.Should().Be(HttpStatusCode.Created);
+        }
+
+        var (markerEntered, releaseMarker) = store!.HoldNextDeleteMarker(a);
+        try
+        {
+            var delete = fixture.Client.DeleteAsync($"/api/conversations/{a}");
+            await markerEntered.WaitAsync(Patience);
+
+            using (var refused = await fixture.SendAsync(a).WaitAsync(Patience))
+            {
+                await ShouldBeDeleteInProgressAsync(refused, a);
+            }
+
+            fixture.Pool.HasAgent(a).Should().BeFalse("no agent is built while the delete marker is written");
+            delete.IsCompleted.Should().BeFalse("the delete marker write is held");
+
+            releaseMarker.SetResult();
+            using (var deleted = await delete.WaitAsync(Patience))
+            {
+                deleted.StatusCode.Should().Be(HttpStatusCode.NoContent);
+            }
+
+            (await fixture.Gateway.NextDeleteAsync().WaitAsync(Patience)).Should().Be(session);
+            ConversationLineage
+                .IsDeleted(await fixture.Store.LoadMetadataAsync(a))
+                .Should()
+                .BeTrue("its fork keeps it");
+            fixture.Pool.HasAgent(a).Should().BeFalse();
+            using (var after = await fixture.SendAsync(a).WaitAsync(Patience))
+            {
+                after.StatusCode.Should().Be(HttpStatusCode.NotFound, "the conversation is deleted");
+            }
+        }
+        finally
+        {
+            _ = releaseMarker.TrySetResult();
+        }
+    }
+
+    /// <summary>
+    /// A mode or provider switch asked for while a conversation delete reads its sandbox records is refused over HTTP
+    /// with 409 conversation_delete_in_progress and builds no agent: the route answers the pool's refusal, not a 500.
+    /// </summary>
+    [Theory]
+    [InlineData("mode")]
+    [InlineData("provider")]
+    public async Task A_switch_asked_for_while_a_conversation_delete_reads_its_records_is_refused(string route)
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        await using var fixture = await StartAsync(
+            timeProvider: clock,
+            configureServices: services => _ = services.AddSingleton<TimeProvider>(clock)
+        );
+        var a = await fixture.ProvisionAsync("PRs/r-7");
+        _ = fixture.BuildAgent(a);
+        var loads = fixture.Records.HoldLoads();
+        try
+        {
+            var delete = fixture.Client.DeleteAsync($"/api/conversations/{a}");
+            await fixture.Records.WaitForLoadStartedAsync();
+
+            using (
+                var refused =
+                    route == "mode"
+                        ? await fixture.Client.PostAsJsonAsync(
+                            $"/api/conversations/{a}/mode",
+                            new SwitchModeRequest { ModeId = WorkspaceMode.Id }
+                        )
+                        : await fixture.Client.PostAsJsonAsync(
+                            $"/api/conversations/{a}/provider",
+                            new SwitchProviderRequest { ProviderId = "test" }
+                        )
+            )
+            {
+                await ShouldBeDeleteInProgressAsync(refused, a);
+            }
+
+            fixture.Pool.HasAgent(a).Should().BeFalse("a refused switch builds no agent");
+
+            loads.SetResult();
+            using var deleted = await delete.WaitAsync(Patience);
+            deleted.StatusCode.Should().Be(HttpStatusCode.NoContent);
+        }
+        finally
+        {
+            _ = loads.TrySetResult();
+        }
+    }
+
+    /// <summary>Asserts the exact 409 a call on a conversation being deleted answers.</summary>
+    private async Task ShouldBeDeleteInProgressAsync(HttpResponseMessage response, string threadId)
+    {
+        var body = await response.Content.ReadAsStringAsync();
+        Logger.LogDebug(
+            "Refused call on {ThreadId} answered {Status}: {Body}",
+            threadId,
+            (int)response.StatusCode,
+            body
+        );
+        response.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        using var refusal = JsonDocument.Parse(body);
+        refusal.RootElement.GetProperty("error").GetString().Should().Be("conversation_delete_in_progress");
+        refusal.RootElement.GetProperty("code").GetString().Should().Be("conversation_delete_in_progress");
+        refusal.RootElement.GetProperty("threadId").GetString().Should().Be(threadId);
+    }
+
     [Theory]
     [InlineData(true, false)]
     [InlineData(true, true)]
@@ -1463,6 +1747,234 @@ public sealed class DedicatedSandboxCompositionTests : LoggingTestBase
         finally
         {
             DetachedStoreTeardown.Purge(root);
+        }
+    }
+
+    /// <summary>
+    /// A throw while a committed delete hands off to the route (here its warning that the commit won the wait, from a
+    /// failing log sink) escapes, and the delete's admission hold is released on the way out: the same thread builds
+    /// an agent again rather than staying closed on this host.
+    /// </summary>
+    [Fact]
+    public async Task A_throw_while_a_committed_delete_hands_off_escapes_and_releases_the_admission_hold()
+    {
+        const string TrackingPersistedSandbox =
+            "Deleting sandbox session {SessionId} of owner {OwnerThreadId} that this host no longer tracked (retired: {Retired})";
+        // The route's 30-second wait runs on this clock, which never moves: only the caller's cancel ends the wait.
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var committed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseRead = new ManualResetEventSlim();
+        await using var fixture = await StartAsync(
+            timeProvider: clock,
+            configureServices: services =>
+            {
+                _ = services.AddSingleton<TimeProvider>(clock);
+                _ = HostLogCapture.Install(
+                    services,
+                    entry =>
+                    {
+                        if (entry.MessageTemplate.Text == TrackingPersistedSandbox)
+                        {
+                            // The registry has committed. Its Read signal stays held until the test releases it, so
+                            // the wait cannot end on the read before the caller cancels.
+                            _ = committed.TrySetResult();
+                            releaseRead.Wait();
+                        }
+                    }
+                );
+            }
+        );
+        var a = await fixture.ProvisionAsync("PRs/r-7");
+        _ = fixture.BuildAgent(a);
+        using (var retired = await fixture.ReleaseAsync(a, directory: null))
+        {
+            // Retired, so only its record names it, and the commit logs the line the test holds on.
+            retired.StatusCode.Should().Be(HttpStatusCode.OK);
+        }
+
+        await using var scope = fixture.Services.CreateAsyncScope();
+        var controller = ActivatorUtilities.CreateInstance<ConversationsController>(
+            scope.ServiceProvider,
+            new CommittedWaitThrowingLogger()
+        );
+        controller.ControllerContext = new ControllerContext
+        {
+            HttpContext = new DefaultHttpContext { RequestServices = scope.ServiceProvider },
+        };
+        using var caller = new CancellationTokenSource();
+        try
+        {
+            var delete = controller.Delete(a, caller.Token);
+            await committed.Task.WaitAsync(Patience);
+            await caller.CancelAsync();
+            await FluentActions
+                .Awaiting(() => delete.WaitAsync(Patience))
+                .Should()
+                .ThrowAsync<InvalidOperationException>()
+                .WithMessage(CommittedWaitThrowingLogger.Failure);
+        }
+        finally
+        {
+            releaseRead.Set();
+        }
+
+        fixture.Pool.HasAgent(a).Should().BeFalse();
+        FluentActions.Invoking(() => fixture.BuildAgent(a)).Should().NotThrow("the hold was released on the way out");
+        fixture.Pool.HasAgent(a).Should().BeTrue();
+    }
+
+    /// <summary>
+    /// A delete whose caller leaves before it commits releases its own admission hold before anything else: while the
+    /// route's warning is held, the same thread builds an agent. The route action then throws the caller's
+    /// cancellation.
+    /// </summary>
+    [Fact]
+    public async Task A_delete_whose_caller_leaves_before_commit_releases_its_hold_before_it_logs()
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var logging = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseLog = new ManualResetEventSlim();
+        await using var fixture = await StartAsync(
+            timeProvider: clock,
+            configureServices: services =>
+            {
+                // The route's clock too, so its 30-second wait cannot end it.
+                _ = services.AddSingleton<TimeProvider>(clock);
+                _ = HostLogCapture.Install(
+                    services,
+                    entry =>
+                    {
+                        if (entry.MessageTemplate.Text == CallerLeftDeleteTemplate)
+                        {
+                            _ = logging.TrySetResult();
+                            releaseLog.Wait();
+                        }
+                    }
+                );
+            }
+        );
+        var a = await fixture.ProvisionAsync("PRs/r-7");
+        _ = fixture.BuildAgent(a);
+        var loads = fixture.Records.HoldLoads();
+
+        await using var scope = fixture.Services.CreateAsyncScope();
+        var controller = ActivatorUtilities.CreateInstance<ConversationsController>(scope.ServiceProvider);
+        controller.ControllerContext = new ControllerContext
+        {
+            HttpContext = new DefaultHttpContext { RequestServices = scope.ServiceProvider },
+        };
+        using var caller = new CancellationTokenSource();
+        Task<IActionResult> delete;
+        Task cancelled;
+        try
+        {
+            delete = controller.Delete(a, caller.Token);
+            await fixture.Records.WaitForLoadStartedAsync();
+            // Not awaited here: the cancel's callbacks can run the route on to its held warning.
+            cancelled = caller.CancelAsync();
+            await logging.Task.WaitAsync(Patience);
+
+            // The registry never commits now: its read finishes into an abandoned delete.
+            var abandoned = fixture.Logs.WaitForAsync(DeleteAbandonedTemplate, "OwnerThreadId", a, Patience);
+            loads.SetResult();
+            _ = await abandoned;
+
+            delete.IsCompleted.Should().BeFalse("the route's warning is held");
+            // On its own task and bounded, so a build that waits on the held route fails here rather than hanging.
+            await FluentActions
+                .Awaiting(() => Task.Run(() => fixture.BuildAgent(a)).WaitAsync(Patience))
+                .Should()
+                .NotThrowAsync("an abandoned delete releases its hold before it logs");
+            fixture.Pool.HasAgent(a).Should().BeTrue();
+        }
+        finally
+        {
+            releaseLog.Set();
+            _ = loads.TrySetResult();
+        }
+
+        await cancelled.WaitAsync(Patience);
+        await FluentActions
+            .Awaiting(() => delete.WaitAsync(Patience))
+            .Should()
+            .ThrowAsync<OperationCanceledException>();
+        fixture.Gateway.DeleteAttempts.Should().Be(0, "an abandoned delete deletes nothing");
+    }
+
+    /// <summary>
+    /// A conversation store delete that fails after the hand-off fails the conversation delete, and the admission hold
+    /// the route took over ends with it: the conversation, still stored, builds an agent again.
+    /// </summary>
+    [Fact]
+    public async Task A_store_delete_that_fails_after_the_hand_off_releases_the_admission_hold()
+    {
+        ThreadDeleteHoldStore? store = null;
+        await using var fixture = await StartAsync(configureServices: services =>
+            store = ThreadDeleteHoldStore.Install(services)
+        );
+        var a = await fixture.ProvisionAsync("PRs/r-7");
+        _ = fixture.BuildAgent(a);
+        var (storeDeleteEntered, releaseStoreDelete) = store!.HoldNextDelete(a);
+
+        await using var scope = fixture.Services.CreateAsyncScope();
+        var controller = ActivatorUtilities.CreateInstance<ConversationsController>(scope.ServiceProvider);
+        controller.ControllerContext = new ControllerContext
+        {
+            HttpContext = new DefaultHttpContext { RequestServices = scope.ServiceProvider },
+        };
+        try
+        {
+            var delete = controller.Delete(a, CancellationToken.None);
+            await storeDeleteEntered.WaitAsync(Patience);
+            FluentActions
+                .Invoking(() => fixture.BuildAgent(a))
+                .Should()
+                .Throw<ConversationAdmissionClosedException>("the route holds the thread through the store delete");
+
+            releaseStoreDelete.SetException(new IOException("The conversation store is down."));
+            await FluentActions.Awaiting(() => delete.WaitAsync(Patience)).Should().ThrowAsync<IOException>();
+        }
+        finally
+        {
+            _ = releaseStoreDelete.TrySetResult();
+        }
+
+        (await fixture.Store.LoadMetadataAsync(a)).Should().NotBeNull("the failed store delete removed nothing");
+        FluentActions.Invoking(() => fixture.BuildAgent(a)).Should().NotThrow("the hold ended with the failed delete");
+        fixture.Pool.HasAgent(a).Should().BeTrue();
+    }
+
+    /// <summary>
+    /// The route's logger, failing on the one warning a committed delete logs when its commit won the wait: a throw
+    /// between the commit and the hand-off.
+    /// </summary>
+    private sealed class CommittedWaitThrowingLogger : ILogger<ConversationsController>
+    {
+        public const string Failure = "The log sink is down.";
+
+        private const string CommittedWaitEnded =
+            "The delete of conversation {ThreadId} committed as its wait ended; deleting the conversation";
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter
+        )
+        {
+            if (
+                state is IReadOnlyList<KeyValuePair<string, object?>> values
+                && values.Any(value => value.Key == "{OriginalFormat}" && Equals(value.Value, CommittedWaitEnded))
+            )
+            {
+                throw new InvalidOperationException(Failure);
+            }
         }
     }
 
