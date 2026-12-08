@@ -485,7 +485,7 @@ public sealed class MultiTurnAgentPool : IAsyncDisposable, IAgentRunActivityProb
         /// </summary>
         /// <remarks>
         /// Ticks rather than a <see cref="DateTimeOffset"/> because hand-outs
-        /// (<see cref="GetOrCreateAgent(string, AgentProfile, string?, string?, string?, SandboxCredential?, string?)"/>)
+        /// (<see cref="GetOrCreateAgent(string, AgentProfile, string?, string?, string?, SandboxCredential?, string?, CancellationToken)"/>)
         /// stamp it WITHOUT the per-thread lock, and a 64-bit field is the widest one
         /// <see cref="Interlocked"/> can write untorn. <see cref="TryGet"/> is a peek and does not stamp it.
         /// </remarks>
@@ -819,6 +819,16 @@ public sealed class MultiTurnAgentPool : IAsyncDisposable, IAgentRunActivityProb
     /// Thrown, before the factory runs, when no agent is pooled and a conversation delete holds the thread closed
     /// (see <see cref="TryHoldAdmissionWhileNotPooled"/>).
     /// </exception>
+    /// <param name="abandonedBeforeCreate">
+    /// Cancelled once the caller has stopped waiting. Checked only under the per-thread lock, after an
+    /// earlier caller's build has finished and before this one would start its own: a caller that already
+    /// gave up must not start a sandbox create nobody waits for. NEVER reaches the factory, so a build that
+    /// has started always runs to completion and pools its agent.
+    /// </param>
+    /// <exception cref="OperationCanceledException">
+    /// Thrown, before the factory runs, when no agent is pooled and <paramref name="abandonedBeforeCreate"/> is
+    /// cancelled. An agent already pooled is returned whatever the token says.
+    /// </exception>
     public IMultiTurnAgent GetOrCreateAgent(
         string threadId,
         AgentProfile mode,
@@ -826,7 +836,8 @@ public sealed class MultiTurnAgentPool : IAsyncDisposable, IAgentRunActivityProb
         string? requestResponseDumpFileName,
         string? requestedWorkspaceId = null,
         SandboxCredential? callerCredential = null,
-        string? ownerUserId = null
+        string? ownerUserId = null,
+        CancellationToken abandonedBeforeCreate = default
     )
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -867,6 +878,7 @@ public sealed class MultiTurnAgentPool : IAsyncDisposable, IAgentRunActivityProb
             if (!_agents.TryGetValue(threadId, out var existing))
             {
                 ThrowIfAdmissionHeld(threadId);
+                abandonedBeforeCreate.ThrowIfCancellationRequested();
                 entry = CreateAgentEntry(
                     threadId,
                     mode,
@@ -940,7 +952,7 @@ public sealed class MultiTurnAgentPool : IAsyncDisposable, IAgentRunActivityProb
 
     /// <summary>
     /// Returns the provider id that
-    /// <see cref="GetOrCreateAgent(string, AgentProfile, string?, string?, string?, SandboxCredential?, string?)"/>
+    /// <see cref="GetOrCreateAgent(string, AgentProfile, string?, string?, string?, SandboxCredential?, string?, CancellationToken)"/>
     /// would use for <paramref name="threadId"/>, without creating an agent. Useful when a
     /// caller needs to surface "this thread is locked to provider X" to the UI.
     /// </summary>
@@ -1585,6 +1597,11 @@ public sealed class MultiTurnAgentPool : IAsyncDisposable, IAgentRunActivityProb
             {
                 return new AgentRefreshResult(current.Agent, AgentRefreshStatus.RefreshRequired);
             }
+
+            // A caller that stopped waiting while the live session was resolved must not start a rebuild (a
+            // factory call, so a sandbox create) nobody waits for. Last point before it: past here the rebuild
+            // runs to completion.
+            ct.ThrowIfCancellationRequested();
 
             // Both the credential and the principal are frozen-at-creation facts, so both are read
             // off the entry being replaced. Deliberately NOT `?? ownerUserId`: this is a refresh,

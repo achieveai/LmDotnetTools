@@ -64,6 +64,48 @@ public class MultiTurnAgentPoolSandboxRefreshTests
         sink.Published[^1].Binding.SessionId.Should().Be("sess-2");
     }
 
+    /// <summary>
+    /// A caller that stops waiting while the live session is resolved starts no rebuild, since nobody would wait for
+    /// the sandbox create it makes. The stale entry stays pooled for the next caller to refresh.
+    /// </summary>
+    [Fact]
+    public async Task EnsureCurrentAgentAsync_StartsNoRebuildForACallerThatGaveUpDuringTheSessionLookup()
+    {
+        var credential = new SandboxCredential("owner", "key");
+        var created = new List<FakeMultiTurnAgent>();
+        using var gaveUp = new CancellationTokenSource();
+
+        await using var pool = CreatePool(
+            credential,
+            () => "sess-1",
+            // The caller's deadline passes during the lookup, which itself ignores the token.
+            async (_, _) =>
+            {
+                await gaveUp.CancelAsync();
+                return new SandboxSession("workspace-1", "sess-2", "workspace", "/workspace");
+            },
+            created
+        );
+
+        var original = pool.GetOrCreateAgent(
+            "thread-gave-up",
+            Mode,
+            requestedProviderId: null,
+            requestResponseDumpFileName: null,
+            requestedWorkspaceId: "workspace-1",
+            callerCredential: credential
+        );
+
+        await FluentActions
+            .Awaiting(() => pool.EnsureCurrentAgentAsync("thread-gave-up", credential, gaveUp.Token))
+            .Should()
+            .ThrowAsync<OperationCanceledException>();
+
+        created.Should().ContainSingle("a caller that gave up starts no rebuild");
+        pool.TryGet("thread-gave-up", out var pooled).Should().BeTrue();
+        pooled.Should().BeSameAs(original);
+    }
+
     [Fact]
     public async Task EnsureCurrentAgentAsync_CanReportRefreshBeforeReplacingOpenSocketAgent()
     {

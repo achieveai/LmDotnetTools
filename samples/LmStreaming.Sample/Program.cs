@@ -579,8 +579,9 @@ try
         // inside the agent factory, so it must stay finite. 30s was too short: with ~50 sandboxes on a
         // loaded Docker host, creates took 10-30s and longer, and 146 of 351 Reviewd sends in 85 min hit
         // the 30s cut-off. A cut-off create answers 503, and the runner's retry starts another create.
-        // A cold build makes several such calls, so this does not bound a caller's wait: the REST turn's
-        // own deadline (ConversationsController.AgentResolutionBudget) keeps a send under Reviewd's 120s.
+        // A cold build makes several such calls, so this does not bound a caller's wait. A REST turn's whole
+        // wait for its agent (handoff, build, refresh, env reconcile) is bounded by
+        // ConversationsController.AgentResolutionBudget; mode/provider switches and the WebSocket path are not.
         GatewayHttpClient(SandboxSessionTransportBudget),
         authOptions,
         sp.GetRequiredService<SessionSecretStore>(),
@@ -3972,7 +3973,7 @@ public partial class Program
     /// <summary>
     /// The sandbox registry's budget for ONE gateway call: its shared client's timeout, which the registry hands
     /// the Sandbox SDK as the transport timeout of every create, version probe and destroy. A cold agent build
-    /// makes several such calls; <c>ConversationsController.AgentResolutionBudget</c> bounds the caller's wait.
+    /// makes several such calls; <c>ConversationsController.AgentResolutionBudget</c> bounds a REST turn's wait.
     /// </summary>
     internal static readonly TimeSpan SandboxSessionTransportBudget = TimeSpan.FromSeconds(90);
 
