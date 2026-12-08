@@ -20,6 +20,9 @@ public class ConversationListingCacheTests
 
     private DateTimeOffset _now = DateTimeOffset.UnixEpoch;
 
+    private static Func<string, string?, bool> Prefix(string prefix) =>
+        (title, _) => title.StartsWith(prefix, StringComparison.Ordinal);
+
     [Fact]
     public async Task Lookups_by_every_client_in_the_process_share_one_listing_fetch()
     {
@@ -32,17 +35,15 @@ public class ConversationListingCacheTests
         var another = new LmStreamingS2SClient(http, null, null, null, cache);
 
         (await launch.GetClientToolsDisabledAsync("t1", CancellationToken.None)).Should().BeTrue();
-        (await launch.FindConversationByTitlePrefixAsync("Nova-17-", "ws", "m", CancellationToken.None))
+        (await launch.FindConversationAsync(Prefix("Nova-17-"), "ws", "m", CancellationToken.None))
             .Should()
             .Be(new S2SConversationMatch("t1", "p", true));
         await launch.SwitchProviderAsync("t1", "p2", CancellationToken.None);
         // The provider switch above shows in the copy the other client reads.
-        (await another.FindConversationByTitlePrefixAsync("Nova-17-", "ws", "m", CancellationToken.None))
+        (await another.FindConversationAsync(Prefix("Nova-17-"), "ws", "m", CancellationToken.None))
             .Should()
             .Be(new S2SConversationMatch("t1", "p2", true));
-        (await another.FindConversationByTitlePrefixAsync("Nova-99-", "ws", "m", CancellationToken.None))
-            .Should()
-            .BeNull();
+        (await another.FindConversationAsync(Prefix("Nova-99-"), "ws", "m", CancellationToken.None)).Should().BeNull();
 
         handler.CountRequests("/api/conversations?").Should().Be(1);
         handler.Requests[0].Uri.Query.Should().Be("?limit=1000&offset=0&sort=created");
@@ -64,7 +65,7 @@ public class ConversationListingCacheTests
             .On(r => r.Method == HttpMethod.Delete, _ => new HttpResponseMessage(HttpStatusCode.NoContent));
         using var http = new HttpClient(handler) { BaseAddress = new Uri("http://localhost/") };
         var client = new LmStreamingS2SClient(http, null, null, null, NewCache());
-        _ = await client.FindConversationByTitlePrefixAsync("Nova-17-", "ws", "m", CancellationToken.None);
+        _ = await client.FindConversationAsync(Prefix("Nova-17-"), "ws", "m", CancellationToken.None);
 
         var fresh = await client.ProvisionAsync(
             "ws",
@@ -80,10 +81,24 @@ public class ConversationListingCacheTests
         await client.UpdateMetadataAsync(fresh, "Nova-17-cccccccc", null, CancellationToken.None);
         _ = await client.DeleteConversationAsync("t2", CancellationToken.None);
 
-        (await client.FindConversationByTitlePrefixAsync("Nova-17-", "ws", "m", CancellationToken.None))
+        (await client.FindConversationAsync(Prefix("Nova-17-"), "ws", "m", CancellationToken.None))
             .Should()
             .Be(new S2SConversationMatch("fresh", "p", true));
         (await client.GetClientToolsDisabledAsync("t2", CancellationToken.None)).Should().BeNull();
+
+        // A preview write shows in the copy too, and a later title-only write keeps it.
+        await client.UpdateMetadataAsync(fresh, "Nova-17", "head cccccccc", CancellationToken.None);
+        await client.UpdateMetadataAsync(fresh, "Nova-17", null, CancellationToken.None);
+        (
+            await client.FindConversationAsync(
+                (title, preview) => title == "Nova-17" && preview == "head cccccccc",
+                "ws",
+                "m",
+                CancellationToken.None
+            )
+        )
+            .Should()
+            .Be(new S2SConversationMatch("fresh", "p", true));
         handler.CountRequests("/api/conversations?").Should().Be(1);
     }
 
@@ -106,13 +121,13 @@ public class ConversationListingCacheTests
             .OnJson(HttpMethod.Post, "/provider", "{}");
         using var http = new HttpClient(handler) { BaseAddress = new Uri("http://localhost/") };
         var client = new LmStreamingS2SClient(http, null, null, null, NewCache());
-        _ = await client.FindConversationByTitlePrefixAsync("Nova-17-", "ws", "m", CancellationToken.None);
+        _ = await client.FindConversationAsync(Prefix("Nova-17-"), "ws", "m", CancellationToken.None);
 
         provider = "p-other";
         var resume = () => client.EnsureConversationBindingAsync("t1", "ws", "p", "m", CancellationToken.None);
         _ = await resume.Should().ThrowAsync<ReviewHostContractException>().WithMessage("*differs*");
         // The check left the current row in the copy.
-        (await client.FindConversationByTitlePrefixAsync("Nova-17-", "ws", "m", CancellationToken.None))
+        (await client.FindConversationAsync(Prefix("Nova-17-"), "ws", "m", CancellationToken.None))
             .Should()
             .Be(new S2SConversationMatch("t1", "p-other", true));
 
@@ -139,23 +154,19 @@ public class ConversationListingCacheTests
             .On(r => r.Method == HttpMethod.Delete, _ => new HttpResponseMessage(HttpStatusCode.NoContent));
         using var http = new HttpClient(handler) { BaseAddress = new Uri("http://localhost/") };
         var client = new LmStreamingS2SClient(http, null, null, null, NewCache());
-        (await client.FindConversationByTitlePrefixAsync("Nova-5-old", "ws", "m", CancellationToken.None))
+        (await client.FindConversationAsync(Prefix("Nova-5-old"), "ws", "m", CancellationToken.None))
             .Should()
             .Be(new S2SConversationMatch("t", "p", false));
 
         await client.UpdateMetadataAsync("t", "Nova-5-new", null, CancellationToken.None);
-        (await client.FindConversationByTitlePrefixAsync("Nova-5-old", "ws", "m", CancellationToken.None))
-            .Should()
-            .BeNull();
-        (await client.FindConversationByTitlePrefixAsync("Nova-5-new", "ws", "m", CancellationToken.None))
+        (await client.FindConversationAsync(Prefix("Nova-5-old"), "ws", "m", CancellationToken.None)).Should().BeNull();
+        (await client.FindConversationAsync(Prefix("Nova-5-new"), "ws", "m", CancellationToken.None))
             .Should()
             .Be(new S2SConversationMatch("t", "p", false));
 
         _ = await client.DeleteConversationAsync("t", CancellationToken.None);
         (await client.GetClientToolsDisabledAsync("t", CancellationToken.None)).Should().BeNull();
-        (await client.FindConversationByTitlePrefixAsync("Nova-5-", "ws", "m", CancellationToken.None))
-            .Should()
-            .BeNull();
+        (await client.FindConversationAsync(Prefix("Nova-5-"), "ws", "m", CancellationToken.None)).Should().BeNull();
         handler.CountRequests("/api/conversations?").Should().Be(2);
     }
 
@@ -253,5 +264,5 @@ public class ConversationListingCacheTests
 
     private ConversationListingCache NewCache() => new(TimeSpan.FromMinutes(10), TimeSpan.FromSeconds(30), () => _now);
 
-    private static Row Listed(string threadId) => new(threadId, null, "ws", "m", "p", 0, false);
+    private static Row Listed(string threadId) => new(threadId, null, null, "ws", "m", "p", 0, false);
 }

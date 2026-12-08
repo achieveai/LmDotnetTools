@@ -403,7 +403,7 @@ internal sealed class LmStreamingS2SClient
 
         _listing?.Apply(
             threadId,
-            _ => new(threadId, null, workspaceId, modeId, providerId, NowMs(), disableClientTools)
+            _ => new(threadId, null, null, workspaceId, modeId, providerId, NowMs(), disableClientTools)
         );
         return threadId;
     }
@@ -417,8 +417,19 @@ internal sealed class LmStreamingS2SClient
             new { Title = title, Preview = preview },
             ct
         );
-        if (title is not null)
-            _listing?.Apply(threadId, row => row is null ? null : row with { Title = title, LastUpdated = NowMs() });
+        if (title is not null || preview is not null)
+            _listing?.Apply(
+                threadId,
+                row =>
+                    row is null
+                        ? null
+                        : row with
+                        {
+                            Title = title ?? row.Title,
+                            Preview = preview ?? row.Preview,
+                            LastUpdated = NowMs(),
+                        }
+            );
     }
 
     /// <summary>
@@ -843,31 +854,30 @@ internal sealed class LmStreamingS2SClient
     }
 
     /// <summary>
-    /// Finds the most recently-updated hosted conversation whose title starts with
-    /// <paramref name="titlePrefix"/> and whose workspace/mode match, or null if none exists. The
-    /// review client stamps each PR's conversation title as <c>{repo}-{pr}-{sha}</c>
-    /// (<see cref="UpdateMetadataAsync"/>), so the host's own conversation list is the durable,
-    /// cross-run PR→conversation mapping — no separate binding store is required. Provider is NOT
-    /// matched here: a re-review may run a different model, and the caller reconciles it via
+    /// Finds the most recently-updated hosted conversation whose title and preview satisfy <paramref name="matches"/>
+    /// (title, preview) and whose workspace/mode match, or null if none exists. The review client stamps each PR's
+    /// conversation title and preview (<see cref="UpdateMetadataAsync"/>), so the host's own conversation list is the
+    /// durable, cross-run PR→conversation mapping — no separate binding store is required. Provider is NOT matched
+    /// here: a re-review may run a different model, and the caller reconciles it via
     /// <see cref="EnsureConversationReusableAsync"/>. A headless match
     /// (<see cref="S2SConversationMatch.ClientToolsDisabled"/>) is preferred over a newer one that is not; a
     /// match that is not headless is still returned when no headless one exists, so the caller can see it.
     /// </summary>
-    public async Task<S2SConversationMatch?> FindConversationByTitlePrefixAsync(
-        string titlePrefix,
+    public async Task<S2SConversationMatch?> FindConversationAsync(
+        Func<string, string?, bool> matches,
         string workspaceId,
         string modeId,
         CancellationToken ct
     )
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(titlePrefix);
+        ArgumentNullException.ThrowIfNull(matches);
         S2SConversationMatch? best = null;
         var bestUpdated = long.MinValue;
         foreach (var row in await ListedConversationsAsync(stopAtThread: null, ct))
         {
             if (
                 row.Title is null
-                || !row.Title.StartsWith(titlePrefix, StringComparison.Ordinal)
+                || !matches(row.Title, row.Preview)
                 || row.Workspace != workspaceId
                 || row.Mode != modeId
             )
@@ -1020,6 +1030,7 @@ internal sealed class LmStreamingS2SClient
                     new(
                         threadId,
                         ListedString(row, "title"),
+                        ListedString(row, "preview"),
                         ListedString(row, "workspace"),
                         ListedString(row, "mode"),
                         ListedString(row, "provider"),
@@ -1815,7 +1826,7 @@ internal sealed record S2SStatusResult(string Status, string? RunId, string? Res
 
 internal sealed record S2SRunState(bool IsInProgress, string? CurrentRunId);
 
-/// <summary>A hosted conversation located by title prefix: its thread id, currently-bound provider, and whether it
+/// <summary>A hosted conversation located by its title and preview: its thread id, currently-bound provider, and whether it
 /// was provisioned headless (no client tools).</summary>
 internal sealed record S2SConversationMatch(string ThreadId, string? Provider, bool ClientToolsDisabled);
 

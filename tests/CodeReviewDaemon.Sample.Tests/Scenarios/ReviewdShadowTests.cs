@@ -66,7 +66,7 @@ public sealed class ReviewdShadowTests(ITestOutputHelper output) : LoggingTestBa
         if (shadow)
         {
             provision.Body.Should().Contain("\"readOnlyEgress\":true");
-            title.Body.Should().Contain("shadow-Nova-17-aaaaaaaa");
+            JsonNode.Parse(title.Body!)!["title"]!.GetValue<string>().Should().Be("shadow-Nova-17");
             send.Body.Should().Contain("SHADOW review").And.Contain("would_post.json");
             phases.Should().OnlyContain(p => p.Args["shadow"]!.GetValue<bool>());
             attempt["shadow"]!.GetValue<bool>().Should().BeTrue();
@@ -75,7 +75,7 @@ public sealed class ReviewdShadowTests(ITestOutputHelper output) : LoggingTestBa
         else
         {
             provision.Body.Should().NotContain("\"readOnlyEgress\":true");
-            title.Body.Should().Contain("\"Nova-17-aaaaaaaa\"");
+            JsonNode.Parse(title.Body!)!["title"]!.GetValue<string>().Should().Be("Nova-17");
             send.Body.Should().NotContain("SHADOW");
             phases.Should().OnlyContain(p => p.Args["shadow"] == null);
             attempt.ContainsKey("shadow").Should().BeFalse();
@@ -251,7 +251,7 @@ public sealed class ReviewdShadowTests(ITestOutputHelper output) : LoggingTestBa
         var handler = Host(status: completed);
         // A resume finds the conversation the first run provisioned in the host's list.
         var resumed = Host(
-            """[{"threadId":"thread","title":"shadow-Nova-17-aaaaaaaa","workspace":"workspace","mode":"workspace-agent","provider":"test","lastUpdated":1,"clientToolsDisabled":true}]""",
+            """[{"threadId":"thread","title":"shadow-Nova-17","workspace":"workspace","mode":"workspace-agent","provider":"test","lastUpdated":1,"clientToolsDisabled":true}]""",
             status: completed
         );
         var phases = new List<(string Phase, JsonObject Args)>();
