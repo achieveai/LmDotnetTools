@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **LmStreaming: a conversation delete no longer races a sandbox retire, and an abandoned one holds nothing back
+  (#1001).** A retire queued while a conversation delete still reads its sandbox records used to take the sandbox out
+  of its slot unseen by that delete, so the delete removed the conversation and left the sandbox running. The delete
+  now deletes that sandbox, and the retire skips it; that delete removes the sandbox's webhook secret off the owner's
+  release queue, so the owner's queue does not wait for that removal (if the gateway refuses that DELETE, a later
+  release that retries it removes the secret on the queue, as for any other sandbox); if the delete is abandoned
+  instead, the retire retires it as before. Before it commits, the delete waits for the conversation's sandboxes still
+  being created or adopted, so each is deleted once, and looks again before it commits; a delete still waiting when
+  its 30-second wait ends is abandoned (503) and keeps the conversation and its records, even while an adoption is
+  stuck in synchronous I/O: a sandbox's create or adoption now starts on the thread pool, so it blocks none of its
+  readers. The 503's message now names a sandbox still being created or adopted as a cause. In an owner release, a
+  conversation delete and a backup restore's workspace release, slots that resolved to the same sandbox get one DELETE
+  between them, and a sandbox ready to delete no longer waits for another slot still being created or adopted, or for
+  the previous one's cleanup; a backup restore's workspace release, the one a caller can cancel, still finishes the
+  cleanups it started when cancelled, as does any of these releases that a DELETE fault ends. A workspace purge still
+  sends one DELETE per slot. A delete abandoned at its 30-second wait (503) or by its caller now stops waiting for its
+  records read at once, even a read that ignores cancellation, so a hung read no longer delays the owner's later
+  delete or retire; a failure that read reports later is logged with its owner.
+
 - **LmStreaming: a turn cannot start on a conversation that is being deleted (#1001).** A send that arrived while a
   conversation delete read its sandbox records used to build a new agent: it took over the sandbox the delete was
   deleting, and its turn was erased with the conversation. From that read until the conversation is deleted, no agent is
