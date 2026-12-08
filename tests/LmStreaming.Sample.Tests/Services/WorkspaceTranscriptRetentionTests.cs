@@ -1,6 +1,9 @@
 using System.Collections.Immutable;
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.Versioning;
+using AchieveAi.LmDotnetTools.LmMultiTurn.SubAgents;
+using AchieveAi.LmDotnetTools.Sandbox;
 using LmStreaming.Sample.Services;
 using LmStreaming.Sample.Tests.TestDoubles;
 
@@ -8,17 +11,27 @@ namespace LmStreaming.Sample.Tests.Services;
 
 /// <summary>
 /// Tests for <see cref="WorkspaceTranscriptRetention"/>: which mirrored transcripts a sweep deletes, run
-/// against a REAL directory and a REAL shell, and how often a flush asks for a sweep.
+/// against a REAL directory and a REAL shell, and when a flush asks for a sweep.
 /// </summary>
 /// <remarks>
-/// The sweep is a shell script, so asserting its argv would prove nothing about what it deletes. The two
-/// live tests build a <c>.conversations</c> tree with the writer's own names, age parts of it, and read
-/// back what is left.
+/// <para>
+/// The sweep is a shell script, so asserting its argv would prove nothing about what it deletes. The live
+/// tests build a <c>.conversations</c> tree with the writer's own names, age parts of it, and read back what
+/// is left. They skip on Windows; the Linux CI job runs them and fails if any of them skipped.
+/// </para>
+/// <para>
+/// A failure or a race INSIDE one script run cannot be staged between two commands, so those tests put a
+/// shim for one tool at the front of the script's <c>PATH</c>: it fails, or changes the tree, when the script
+/// reaches that step, then runs the real tool.
+/// </para>
 /// </remarks>
 public sealed class WorkspaceTranscriptRetentionTests
 {
     private const string ThreadId = "conv-retention-1";
     private const string WorkspaceId = "ws-retention";
+    private const string SentinelWorkspace = "ws-sentinel";
+    private const string SentinelSession = "sess-sentinel";
+    private const string NothingStale = "stale=0 deleted=0 failed=0 last=-";
 
     private static readonly DateTime Old = DateTime.UtcNow.AddDays(-20);
 
@@ -151,22 +164,181 @@ public sealed class WorkspaceTranscriptRetentionTests
         }
     }
 
+    [SkippableFact]
+    [UnsupportedOSPlatform("windows")]
+    public async Task Sweep_removes_only_names_in_the_writers_grammar_whose_type_matches_their_suffix()
+    {
+        var shell = LiveShell();
+        var root = Directory.CreateTempSubdirectory("transcript-retention-").FullName;
+        try
+        {
+            var dir = Path.Combine(root, ConversationTranscriptWriter.TranscriptDirectory);
+            // The writer's longest slug is 80 characters: this conversation is the writer's, idle, and goes.
+            Seed(dir, new string('b', 80) + "-vvvvvvvvvv.jsonl", stale: true);
+            // Not the writer's grammar, however old: a doubled or a leading hyphen, a slug one character too long.
+            Seed(dir, "a--b-ssssssssss.jsonl", stale: true);
+            Seed(dir, "-tttttttttt.jsonl", stale: true);
+            Seed(dir, new string('a', 81) + "-uuuuuuuuuu.jsonl", stale: true);
+            // A newline in a name must not split it into a record in the writer's grammar.
+            Seed(dir, "ghost-nnnnnnnnnn.jsonl\nx", stale: true);
+            Seed(dir, "x\ny-nnnnnnnnnn.jsonl", stale: true);
+            // The writer's names on the wrong types: a .jsonl directory, and _agents and _blobs regular files.
+            Seed(dir, "dir-oooooooooo.jsonl/inner.json", stale: true);
+            Directory.SetLastWriteTimeUtc(Path.Combine(dir, "dir-oooooooooo.jsonl"), Old);
+            Seed(dir, "file-pppppppppp_agents", stale: true);
+            Seed(dir, "file-pppppppppp_blobs", stale: true);
+            using var retention = new WorkspaceTranscriptRetention(
+                new LocalShellWorkspaceBrowser(root, shell),
+                14,
+                NullLogger<WorkspaceTranscriptRetention>.Instance
+            );
+
+            var deleted = await retention.SweepAsync("sess-local", CancellationToken.None);
+
+            _ = deleted.Should().Be(1);
+            _ = Entries(dir)
+                .Should()
+                .BeEquivalentTo(
+                    "a--b-ssssssssss.jsonl",
+                    "-tttttttttt.jsonl",
+                    new string('a', 81) + "-uuuuuuuuuu.jsonl",
+                    "ghost-nnnnnnnnnn.jsonl\nx",
+                    "x\ny-nnnnnnnnnn.jsonl",
+                    "dir-oooooooooo.jsonl",
+                    "dir-oooooooooo.jsonl/inner.json",
+                    "file-pppppppppp_agents",
+                    "file-pppppppppp_blobs"
+                );
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [SkippableFact]
+    [UnsupportedOSPlatform("windows")]
+    public async Task Sweep_reads_age_from_files_not_directories_so_a_half_removed_conversation_still_goes()
+    {
+        var shell = LiveShell();
+        var root = Directory.CreateTempSubdirectory("transcript-retention-").FullName;
+        try
+        {
+            var dir = Path.Combine(root, ConversationTranscriptWriter.TranscriptDirectory);
+            // Old files in directories whose own mtimes are new: what a removal that failed half way leaves,
+            // because removing an entry changes its directory's mtime.
+            Seed(dir, "half-qqqqqqqqqq_agents/sub.jsonl", stale: true);
+            Seed(dir, "half-qqqqqqqqqq_blobs/x.json", stale: true);
+            // The other way round: an old directory holding one new file keeps its whole conversation.
+            Seed(dir, "busy-wwwwwwwwww.jsonl", stale: true);
+            Seed(dir, "busy-wwwwwwwwww_agents/sub.jsonl", stale: false);
+            Directory.SetLastWriteTimeUtc(Path.Combine(dir, "busy-wwwwwwwwww_agents"), Old);
+            using var retention = new WorkspaceTranscriptRetention(
+                new LocalShellWorkspaceBrowser(root, shell),
+                14,
+                NullLogger<WorkspaceTranscriptRetention>.Instance
+            );
+
+            var deleted = await retention.SweepAsync("sess-local", CancellationToken.None);
+
+            _ = deleted.Should().Be(1);
+            _ = Entries(dir)
+                .Should()
+                .BeEquivalentTo("busy-wwwwwwwwww.jsonl", "busy-wwwwwwwwww_agents", "busy-wwwwwwwwww_agents/sub.jsonl");
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [SkippableFact]
+    [UnsupportedOSPlatform("windows")]
+    public async Task Sweep_keeps_a_conversation_whose_first_agents_directory_appears_after_the_listings()
+    {
+        var shell = LiveShell();
+        var root = Directory.CreateTempSubdirectory("transcript-retention-").FullName;
+        var shims = Directory.CreateTempSubdirectory("transcript-retention-shims-").FullName;
+        try
+        {
+            var dir = Path.Combine(root, ConversationTranscriptWriter.TranscriptDirectory);
+            Seed(dir, "slow-kkkkkkkkkk.jsonl", stale: true);
+            Seed(dir, "other-llllllllll.jsonl", stale: true);
+            // The script runs sort once, after both listings and before any conversation is checked again:
+            // the window in which a conversation's first sub-agent file lands unseen by either listing.
+            var agents = Path.Combine(dir, "slow-kkkkkkkkkk_agents");
+            Shim(shims, "sort", $"mkdir -p '{agents}' && echo '{{}}' > '{agents}/new.jsonl'");
+            using var retention = new WorkspaceTranscriptRetention(
+                new LocalShellWorkspaceBrowser(root, shell) { CommandEnvironment = WithShims(shims) },
+                14,
+                NullLogger<WorkspaceTranscriptRetention>.Instance
+            );
+
+            var deleted = await retention.SweepAsync("sess-local", CancellationToken.None);
+
+            _ = deleted.Should().Be(1, "only the conversation nothing wrote to is idle");
+            _ = Entries(dir)
+                .Should()
+                .BeEquivalentTo("slow-kkkkkkkkkk.jsonl", "slow-kkkkkkkkkk_agents", "slow-kkkkkkkkkk_agents/new.jsonl");
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+            Directory.Delete(shims, recursive: true);
+        }
+    }
+
+    [SkippableTheory]
+    [InlineData("find")]
+    [InlineData("rm")]
+    [UnsupportedOSPlatform("windows")]
+    public async Task A_conversation_whose_last_check_or_removal_fails_is_kept_and_later_ones_still_go(string tool)
+    {
+        var shell = LiveShell();
+        var root = Directory.CreateTempSubdirectory("transcript-retention-").FullName;
+        var shims = Directory.CreateTempSubdirectory("transcript-retention-shims-").FullName;
+        try
+        {
+            var dir = Path.Combine(root, ConversationTranscriptWriter.TranscriptDirectory);
+            foreach (var id in new[] { "aaaaaaaaaa", "bbbbbbbbbb", "cccccccccc" })
+            {
+                Seed(dir, $"g-{id}.jsonl", stale: true);
+            }
+
+            // Fails for the middle conversation only. Neither listing names it; its own last check (find) and
+            // its removal (rm, through xargs) do.
+            Shim(shims, tool, "case \"$*\" in *bbbbbbbbbb*) echo refused >&2; exit 1 ;; esac");
+            var commands = 0;
+            var browser = new LocalShellWorkspaceBrowser(root, shell)
+            {
+                AfterCommand = _ => commands++,
+                CommandEnvironment = WithShims(shims),
+            };
+            using var retention = new WorkspaceTranscriptRetention(
+                browser,
+                14,
+                NullLogger<WorkspaceTranscriptRetention>.Instance,
+                groupsPerCall: 1
+            );
+
+            var deleted = await retention.SweepAsync("sess-local", CancellationToken.None);
+
+            _ = deleted.Should().BeNull("a conversation that could not be checked or removed fails the sweep");
+            _ = commands.Should().Be(3, "one conversation per command, and the failed one does not stop the next");
+            _ = Entries(dir).Should().BeEquivalentTo("g-bbbbbbbbbb.jsonl");
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+            Directory.Delete(shims, recursive: true);
+        }
+    }
+
     [Fact]
     public async Task A_flush_queues_a_sweep_once_per_workspace_per_day_and_an_hour_after_a_failure()
     {
         var store = new InMemoryConversationStore();
-        await store.SaveMetadataAsync(
-            ThreadId,
-            new ThreadMetadata
-            {
-                ThreadId = ThreadId,
-                LastUpdated = 0,
-                Properties = ImmutableDictionary<string, object>.Empty.Add(
-                    MultiTurnAgentPool.WorkspacePropertyKey,
-                    WorkspaceId
-                ),
-            }
-        );
+        await SeedConversationAsync(store);
         var clock = new Clock();
         var sweeps = new FakeFileBrowser();
         var failNext = true;
@@ -174,7 +346,7 @@ public sealed class WorkspaceTranscriptRetentionTests
         {
             var exitCode = failNext ? 70 : 0;
             failNext = false;
-            return sweeps.ExecResult with { ExitCode = exitCode, StandardOutput = "stale=0 deleted=0" };
+            return sweeps.ExecResult with { ExitCode = exitCode, StandardOutput = NothingStale };
         };
         using var retention = new WorkspaceTranscriptRetention(
             sweeps,
@@ -182,46 +354,166 @@ public sealed class WorkspaceTranscriptRetentionTests
             NullLogger<WorkspaceTranscriptRetention>.Instance,
             clock
         );
-        var writer = new ConversationTranscriptWriter(
-            ThreadId,
-            store,
-            new FakeFileBrowser(),
-            new ConversationDescendantScanner(store, NullLogger<ConversationDescendantScanner>.Instance),
-            NullLogger<ConversationTranscriptWriter>.Instance,
-            TimeSpan.Zero,
-            retention: retention
-        );
+        var writer = NewWriter(store, new FakeFileBrowser(), retention);
+        var rows = 0;
 
         async Task FlushAtAsync(TimeSpan elapsed, int expectedSweeps)
         {
             clock.Now = Clock.Start + elapsed;
-            _ = await writer.FlushAsync();
+            // Every flush commits a new row: only a committed splice may ask for a sweep.
+            rows++;
+            await store.AppendMessagesAsync(ThreadId, [Row($"m{rows}", rows)]);
+            _ = (await writer.FlushAsync()).Should().Be(TranscriptFlushOutcome.Written);
             await WaitForAsync(() => retention.CompletedSweeps >= expectedSweeps);
         }
 
         // Each step waits until the loop has FINISHED every sweep it expects, so the next flush sees that
-        // sweep's recorded due time. One reader, in order: a sweep queued when it should not have been
-        // shows up in a later count.
+        // sweep's recorded due time.
         await FlushAtAsync(TimeSpan.Zero, 1); // fails
         await FlushAtAsync(TimeSpan.FromMinutes(59), 1);
         await FlushAtAsync(TimeSpan.FromHours(1), 2); // retried, succeeds
         await FlushAtAsync(TimeSpan.FromHours(2), 2);
         await FlushAtAsync(TimeSpan.FromHours(1) + TimeSpan.FromDays(1) - TimeSpan.FromMinutes(1), 2);
         await FlushAtAsync(TimeSpan.FromHours(1) + TimeSpan.FromDays(1), 3);
+        await SentinelAsync(retention, sweeps, 4);
 
-        _ = sweeps.Commands.Should().HaveCount(3);
-        _ = sweeps
-            .Commands.Select(command => command.Arguments.Skip(4))
+        _ = WorkspaceSweeps(sweeps).Should().HaveCount(3);
+        _ = WorkspaceSweeps(sweeps)
             .Should()
-            .AllSatisfy(arguments => arguments.Should().Equal(".conversations", "14", "200"));
+            .AllSatisfy(arguments => arguments.Skip(4).Should().Equal(".conversations", "14", "200", "-"));
+    }
+
+    [Fact]
+    public async Task A_sweep_in_flight_is_never_queued_again_and_its_retry_counts_from_when_it_finished()
+    {
+        var clock = new Clock();
+        var sweeps = new FakeFileBrowser();
+        using var started = new SemaphoreSlim(0);
+        using var release = new ManualResetEventSlim();
+        var first = true;
+        sweeps.ExecuteHandler = command =>
+        {
+            if (!first)
+            {
+                return sweeps.ExecResult with { StandardOutput = NothingStale };
+            }
+
+            first = false;
+            _ = started.Release();
+            _ = release.Wait(TimeSpan.FromSeconds(10));
+            return sweeps.ExecResult with { ExitCode = 70 };
+        };
+        using var retention = new WorkspaceTranscriptRetention(
+            sweeps,
+            14,
+            NullLogger<WorkspaceTranscriptRetention>.Instance,
+            clock
+        );
+
+        retention.Note(WorkspaceId, "sess-1");
+        _ = (await started.WaitAsync(TimeSpan.FromSeconds(10))).Should().BeTrue("the first sweep should be running");
+        // Two days pass while that sweep runs, past both intervals: it is still in flight, so not queued again.
+        clock.Now = Clock.Start + TimeSpan.FromDays(2);
+        retention.Note(WorkspaceId, "sess-1");
+        release.Set();
+        await WaitForAsync(() => retention.CompletedSweeps >= 1);
+
+        // It failed at day two, so its retry is due an hour after that, not an hour after it started.
+        clock.Now = Clock.Start + TimeSpan.FromDays(2) + TimeSpan.FromMinutes(59);
+        retention.Note(WorkspaceId, "sess-1");
+        await SentinelAsync(retention, sweeps, 2);
+        _ = WorkspaceSweeps(sweeps)
+            .Should()
+            .HaveCount(1, "neither the note during the sweep nor one before its retry is due queues another");
+
+        clock.Now = Clock.Start + TimeSpan.FromDays(2) + TimeSpan.FromHours(1);
+        retention.Note(WorkspaceId, "sess-1");
+        await WaitForAsync(() => retention.CompletedSweeps >= 3);
+
+        _ = WorkspaceSweeps(sweeps).Should().HaveCount(2);
+    }
+
+    [Fact]
+    public async Task A_flush_tells_retention_only_after_a_splice_commits_even_when_a_later_one_fails()
+    {
+        var store = new InMemoryConversationStore();
+        await SeedConversationAsync(store);
+        var clock = new Clock();
+        var sweeps = new FakeFileBrowser();
+        sweeps.ExecResult = sweeps.ExecResult with { StandardOutput = NothingStale };
+        using var retention = new WorkspaceTranscriptRetention(
+            sweeps,
+            14,
+            NullLogger<WorkspaceTranscriptRetention>.Instance,
+            clock
+        );
+        var workspace = new FakeFileBrowser();
+        var failMain = false;
+        var failAgents = false;
+        workspace.ExecuteHandler = command =>
+            IsSplice(command, out var subAgent) && (subAgent ? failAgents : failMain)
+                ? workspace.ExecResult with
+                {
+                    ExitCode = 1,
+                }
+                : workspace.ExecResult;
+        var writer = NewWriter(store, workspace, retention);
+        var session = FakeFileBrowser.LiveSession.SessionId;
+
+        // Nothing to write, then a splice that fails: nothing committed, so neither asks for a sweep.
+        _ = (await writer.FlushAsync()).Should().Be(TranscriptFlushOutcome.UpToDate);
+        await store.AppendMessagesAsync(ThreadId, [Row("m1", 1)]);
+        failMain = true;
+        _ = (await writer.FlushAsync()).Should().Be(TranscriptFlushOutcome.Deferred);
+        await SentinelAsync(retention, sweeps, 1);
+        _ = sweeps.CommandSessions.Should().Equal(SentinelSession);
+
+        // The main splice commits and a sub-agent's then fails: the flush defers, and the workspace it wrote
+        // to is still swept.
+        failMain = false;
+        failAgents = true;
+        await SeedSubAgentAsync(store, "agent-1", Row("a1", 2, SubAgentProvenance.ThreadIdPrefix + "agent-1"));
+        writer.NoteSubAgentActivity();
+        _ = (await writer.FlushAsync()).Should().Be(TranscriptFlushOutcome.Deferred);
+        await WaitForAsync(() => retention.CompletedSweeps >= 2);
+        _ = sweeps.CommandSessions.Should().Equal(SentinelSession, session);
+
+        // Two days on, only the sub-agent's retried splice commits: a descendant's splice is enough on its own.
+        clock.Now = Clock.Start + TimeSpan.FromDays(2);
+        failAgents = false;
+        _ = (await writer.FlushAsync()).Should().Be(TranscriptFlushOutcome.Written);
+        await WaitForAsync(() => retention.CompletedSweeps >= 3);
+        _ = sweeps.CommandSessions.Should().Equal(SentinelSession, session, session);
+    }
+
+    [Theory]
+    [InlineData(null, true, 0)]
+    [InlineData("0", true, 0)]
+    [InlineData("14", true, 14)]
+    [InlineData(" 30 ", true, 30)]
+    [InlineData("", false, 0)]
+    [InlineData("fourteen", false, 0)]
+    [InlineData("1.5", false, 0)]
+    [InlineData("-3", false, 0)]
+    [InlineData("99999999999", false, 0)]
+    public void A_retention_setting_reads_as_whole_days_or_as_invalid_and_off_without_throwing(
+        string? raw,
+        bool valid,
+        int days
+    )
+    {
+        var parsed = WorkspaceTranscriptRetention.TryParseRetentionDays(raw, out var read);
+
+        _ = parsed.Should().Be(valid);
+        _ = read.Should().Be(days);
     }
 
     private static string LiveShell()
     {
-        Skip.If(OperatingSystem.IsWindows(), "The live sweep tests need POSIX symlinks and GNU touch.");
+        Skip.If(OperatingSystem.IsWindows(), "The live sweep tests need a POSIX shell, symlinks and Unix file modes.");
         var shell = LocalShellWorkspaceBrowser.FindPosixShell();
         Skip.If(shell is null, "No POSIX shell (sh) on this machine.");
-        return shell!;
+        return shell;
     }
 
     private static void Seed(string directory, string relative, bool stale)
@@ -235,15 +527,161 @@ public sealed class WorkspaceTranscriptRetentionTests
         }
     }
 
-    /// <summary>Ages the link itself; .NET's setters follow it to the target.</summary>
+    /// <summary>
+    /// Ages the link itself; .NET's setters follow it to the target. POSIX <c>touch -h -t</c>, which reads
+    /// local time, so the process runs in UTC to match <see cref="Old"/>.
+    /// </summary>
     private static void AgeLink(string path)
     {
-        using var touch = Process.Start("touch", ["-h", "-d", "20 days ago", path])!;
+        var start = new ProcessStartInfo("touch") { UseShellExecute = false };
+        foreach (
+            var argument in new[] { "-h", "-t", Old.ToString("yyyyMMddHHmm.ss", CultureInfo.InvariantCulture), path }
+        )
+        {
+            start.ArgumentList.Add(argument);
+        }
+
+        start.Environment["TZ"] = "UTC0";
+        using var touch = Process.Start(start) ?? throw new InvalidOperationException("Could not start touch.");
         touch.WaitForExit();
         _ = touch.ExitCode.Should().Be(0);
     }
 
     private static bool IsLink(string path) => new DirectoryInfo(path).LinkTarget is not null;
+
+    /// <summary>Every entry under <paramref name="dir"/>, relative to it, with <c>/</c> separators.</summary>
+    private static IEnumerable<string> Entries(string dir) =>
+        Directory
+            .EnumerateFileSystemEntries(dir, "*", SearchOption.AllDirectories)
+            .Select(path => Path.GetRelativePath(dir, path).Replace('\\', '/'));
+
+    /// <summary>
+    /// Writes an executable <paramref name="tool"/> into <paramref name="directory"/> that runs
+    /// <paramref name="before"/> and then the real tool, which is resolved now, before the shim is on PATH.
+    /// </summary>
+    [UnsupportedOSPlatform("windows")]
+    private static void Shim(string directory, string tool, string before)
+    {
+        var real = (Environment.GetEnvironmentVariable("PATH") ?? string.Empty)
+            .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+            .Select(dir => Path.Combine(dir, tool))
+            .First(File.Exists);
+        var path = Path.Combine(directory, tool);
+        File.WriteAllText(path, $"#!/bin/sh\n{before}\nexec '{real}' \"$@\"\n");
+        File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+
+    private static Dictionary<string, string> WithShims(string shims) =>
+        new() { ["PATH"] = shims + Path.PathSeparator + Environment.GetEnvironmentVariable("PATH") };
+
+    private static Task SeedConversationAsync(IConversationStore store) =>
+        store.SaveMetadataAsync(
+            ThreadId,
+            new ThreadMetadata
+            {
+                ThreadId = ThreadId,
+                LastUpdated = 0,
+                Properties = ImmutableDictionary<string, object>.Empty.Add(
+                    MultiTurnAgentPool.WorkspacePropertyKey,
+                    WorkspaceId
+                ),
+            }
+        );
+
+    /// <summary>Seeds one persisted sub-agent thread stamped as this conversation's child.</summary>
+    private static async Task SeedSubAgentAsync(IConversationStore store, string agentId, PersistedMessage row)
+    {
+        var childThreadId = SubAgentProvenance.ThreadIdPrefix + agentId;
+        await store.SaveMetadataAsync(
+            childThreadId,
+            new ThreadMetadata
+            {
+                ThreadId = childThreadId,
+                LastUpdated = 0,
+                Properties = SubAgentProvenance.Build(
+                    ThreadId,
+                    new SubAgentSnapshot(
+                        agentId,
+                        Name: "worker",
+                        TemplateName: "worker",
+                        Task: "do the thing",
+                        Status: SubAgentStatus.Completed,
+                        ThreadId: childThreadId,
+                        LastActivityUtc: DateTimeOffset.UnixEpoch,
+                        TerminalAtUtc: DateTimeOffset.UnixEpoch
+                    )
+                ),
+            }
+        );
+        await store.AppendMessagesAsync(childThreadId, [row]);
+    }
+
+    private static PersistedMessage Row(string id, long timestamp, string threadId = ThreadId) =>
+        new()
+        {
+            Id = id,
+            ThreadId = threadId,
+            RunId = "run-1",
+            GenerationId = "run-1",
+            Timestamp = timestamp,
+            MessageType = "TextMessage",
+            Role = "User",
+            MessageJson = $"\"opaque-{id}\"",
+        };
+
+    private static ConversationTranscriptWriter NewWriter(
+        IConversationStore store,
+        FakeFileBrowser workspace,
+        WorkspaceTranscriptRetention retention
+    ) =>
+        new(
+            ThreadId,
+            store,
+            workspace,
+            new ConversationDescendantScanner(store, NullLogger<ConversationDescendantScanner>.Instance),
+            NullLogger<ConversationTranscriptWriter>.Instance,
+            TimeSpan.Zero,
+            retention: retention
+        );
+
+    /// <summary>The writer's splice, <c>sh -c script sh directory staged destination</c>: seven arguments, a transcript last.</summary>
+    private static bool IsSplice(SandboxCommand command, out bool subAgent)
+    {
+        var arguments = command.Arguments;
+        var splice =
+            arguments.Count == 7
+            && arguments[6].EndsWith(ConversationTranscriptWriter.TranscriptExtension, StringComparison.Ordinal);
+        subAgent =
+            splice
+            && arguments[6]
+                .Contains(ConversationTranscriptWriter.AgentsDirectorySuffix + "/", StringComparison.Ordinal);
+        return splice;
+    }
+
+    /// <summary>
+    /// Queues a sweep of another workspace and waits for it. The loop has one reader and runs sweeps in the
+    /// order they were queued, so once this one has run, every sweep queued before it has too, and a count
+    /// taken then is final.
+    /// </summary>
+    private static async Task SentinelAsync(
+        WorkspaceTranscriptRetention retention,
+        FakeFileBrowser sweeps,
+        int expectedSweeps
+    )
+    {
+        retention.Note(SentinelWorkspace, SentinelSession);
+        await WaitForAsync(() =>
+            retention.CompletedSweeps >= expectedSweeps && sweeps.CommandSessions.Contains(SentinelSession)
+        );
+    }
+
+    /// <summary>The argv of every sweep command except the sentinel's.</summary>
+    private static List<IReadOnlyList<string>> WorkspaceSweeps(FakeFileBrowser sweeps) =>
+        [
+            .. sweeps
+                .Commands.Where((_, index) => sweeps.CommandSessions[index] != SentinelSession)
+                .Select(command => command.Arguments),
+        ];
 
     private static async Task WaitForAsync(Func<bool> condition)
     {

@@ -237,10 +237,12 @@ jobs:
     # four tests are LinuxOnlyFact and report skipped on the Windows leg. A guard whose tests can only
     # ever skip is a guard nobody has run.
     #
-    # Deliberately ONE project rather than the solution. The claim this job makes is narrow — "the
-    # daemon's platform-sensitive behaviour holds on Linux" — and CodeReviewDaemon.Sample.Tests is
-    # where all of it lives. Widening it to the solution would buy a second full test matrix, and the
-    # duplicate coverage would be paid for on every PR. The Windows leg stays the whole-repo gate.
+    # Deliberately named tests rather than the solution. The claims this job makes are narrow — "the
+    # daemon's platform-sensitive behaviour holds on Linux", which all lives in
+    # CodeReviewDaemon.Sample.Tests, and "the LmStreaming transcript-retention script deletes what it
+    # should in a real POSIX shell", one test class. Widening it to the solution would buy a second
+    # full test matrix, and the duplicate coverage would be paid for on every PR. The Windows leg
+    # stays the whole-repo gate. The job keeps its name because branch protection requires it by name.
     name: Review daemon tests (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -267,6 +269,24 @@ jobs:
       - name: Test the judge tick script
         working-directory: samples/Reviewd.Sample
         run: bash ops/test/judge-tick.test.sh
+
+      # Transcript retention deletes conversations with a POSIX shell script run in the sandbox. Its
+      # live tests run that script on a real directory and skip without a POSIX shell, so they skip on
+      # the Windows leg. Here a skip is a failure: the step passes only if every test in the class ran
+      # and passed.
+      - name: Test the transcript retention sweep script
+        shell: pwsh
+        run: |
+          dotnet test tests/LmStreaming.Sample.Tests/LmStreaming.Sample.Tests.csproj --filter "FullyQualifiedName~LmStreaming.Sample.Tests.Services.WorkspaceTranscriptRetentionTests" --logger "trx;LogFileName=retention.trx" --results-directory .logs/retention
+          if ($LASTEXITCODE -ne 0) { throw "The transcript retention tests failed (exit $LASTEXITCODE)." }
+          [xml]$trx = Get-Content .logs/retention/retention.trx -Raw
+          $results = @($trx.TestRun.Results.UnitTestResult)
+          $notPassed = @($results | Where-Object { $_.outcome -ne 'Passed' })
+          $notPassed | ForEach-Object { Write-Host "$($_.outcome): $($_.testName)" }
+          if ($results.Count -eq 0 -or $notPassed.Count -gt 0) {
+            throw "Every transcript retention test must run and pass here: $($notPassed.Count) of $($results.Count) did not."
+          }
+          Write-Host "$($results.Count) transcript retention tests ran and passed."
 
   clientapp-tests:
     name: ClientApp unit tests (vitest)

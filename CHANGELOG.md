@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **LmStreaming: mirrored transcripts can age out where a host opts in (#1037).** New setting
+  `TranscriptMirror:RetentionDays`, off by default. Set it to a positive whole number of days, and the host deletes a
+  conversation's workspace transcript files once none of them has changed for that long. Unset or `0`, every transcript
+  is kept, as before. Any other value also keeps every transcript; the host still starts and logs a warning naming the
+  key. It deletes only the transcript mirror's own files under each workspace's `.conversations` directory, never
+  conversation rows in the store. A workspace is swept at most once a day, after one of its conversations is written.
+  See ADR 0021.
+
 - **LmStreaming: a turn cannot start on a conversation that is being deleted (#1001).** A send that arrived while a
   conversation delete read its sandbox records used to build a new agent: it took over the sandbox the delete was
   deleting, and its turn was erased with the conversation. From that read until the conversation is deleted, no agent is

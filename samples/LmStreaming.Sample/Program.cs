@@ -324,9 +324,23 @@ try
     // The pool is reached through a lookup delegate rather than injected — the pool's own registration
     // resolves this singleton, so a direct dependency would close a DI construction cycle. The delegate
     // only runs when a subscription ends, long after both singletons exist.
-    // Transcript retention (ADR 0021) is off unless TranscriptMirror:RetentionDays is positive; unset, every
-    // transcript is kept, as ADR 0011 decided. Registered only when on, so the mirror's lookup finds none.
-    var transcriptRetentionDays = builder.Configuration.GetValue<int>(WorkspaceTranscriptRetention.RetentionDaysKey);
+    // Transcript retention (ADR 0021) is off unless TranscriptMirror:RetentionDays is a positive whole number;
+    // unset or zero, every transcript is kept, as ADR 0011 decided. A value that is not a whole number warns
+    // and leaves it off rather than stopping the host. Registered only when on, so the mirror's lookup finds
+    // none.
+    if (
+        !WorkspaceTranscriptRetention.TryParseRetentionDays(
+            builder.Configuration[WorkspaceTranscriptRetention.RetentionDaysKey],
+            out var transcriptRetentionDays
+        )
+    )
+    {
+        Log.Warning(
+            "{Key} is not a whole number of days; transcript retention stays off",
+            WorkspaceTranscriptRetention.RetentionDaysKey
+        );
+    }
+
     if (transcriptRetentionDays > 0)
     {
         _ = builder.Services.AddSingleton(sp => new WorkspaceTranscriptRetention(

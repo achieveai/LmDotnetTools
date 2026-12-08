@@ -144,9 +144,11 @@ public enum TranscriptFlushOutcome
 ///     </list>
 ///     </para>
 ///     <para>
-///     <see cref="WorkspaceTranscriptRetention"/> is the only other code that changes <c>.conversations</c>.
-///     It deletes whole conversations nothing has written to for its period, runs off this type's path, and
-///     is off unless configured.
+///     <see cref="WorkspaceTranscriptRetention"/> is the only other code in this host that changes
+///     <c>.conversations</c> on its own; workspace file operations (an agent's shell, the file browser) can
+///     still change or remove mirror files, as they always could. It deletes whole conversations nothing has
+///     written to for its period, runs off this type's path, is told about a workspace only after a splice
+///     commits, and is off unless configured.
 ///     </para>
 ///     <para>
 ///     <b>What none of the seven can cover — and a retracted claim about what they could not.</b> An earlier
@@ -735,6 +737,9 @@ public sealed class ConversationTranscriptWriter
     private string? _leaf;
     private bool _gitignoreWritten;
 
+    /// <summary>The workspace the current flush resolved its session from; set before any append.</summary>
+    private string? _flushWorkspaceId;
+
     /// <summary>
     ///     Whether this conversation has a transcript in the workspace at all — set when an append lands
     ///     and when the cold-start probe finds an existing file. Distinct from
@@ -769,7 +774,7 @@ public sealed class ConversationTranscriptWriter
     /// <param name="logger">Every failure reports here; nothing is thrown to the caller.</param>
     /// <param name="readSettleDelay">Overrides <see cref="DefaultReadSettleDelay"/>.</param>
     /// <param name="maxSubAgentFilesPerFlush">Overrides <see cref="DefaultMaxSubAgentFilesPerFlush"/>.</param>
-    /// <param name="retention">Told about each workspace a flush reaches; null when retention is off.</param>
+    /// <param name="retention">Told about each workspace a splice commits to; null when retention is off.</param>
     /// <exception cref="ArgumentException"><paramref name="threadId"/> is blank.</exception>
     /// <exception cref="ArgumentNullException">A required dependency is null.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxSubAgentFilesPerFlush"/> is not positive.</exception>
@@ -873,9 +878,9 @@ public sealed class ConversationTranscriptWriter
             return TranscriptFlushOutcome.Unavailable;
         }
 
-        // Only records that the workspace is in use; the sweep runs on retention's own loop, never on this
-        // drain. A resolved session implies a workspace id.
-        _retention?.Note(ReadWorkspaceId(metadata)!, sessionId);
+        // A resolved session implies a workspace id. Retention is told about it only once a splice commits;
+        // see AppendAsync.
+        _flushWorkspaceId = ReadWorkspaceId(metadata)!;
 
         var messages = await ReadStableAsync(ThreadId, ct).ConfigureAwait(false);
         if (messages is null)
@@ -1815,6 +1820,12 @@ public sealed class ConversationTranscriptWriter
 
         _watermarks[watermarkKey] = lines[^1].Uid;
         _transcriptExists = true;
+
+        // Told here, the one place a main or descendant splice is known to have committed, so a flush that
+        // defers, is up to date or fails before writing queues no deletion, and one whose later step fails
+        // still records the workspace it wrote to. Only records it: the sweep runs on retention's own loop,
+        // never on this drain.
+        _retention?.Note(_flushWorkspaceId!, sessionId);
         return AppendResult.Appended;
     }
 

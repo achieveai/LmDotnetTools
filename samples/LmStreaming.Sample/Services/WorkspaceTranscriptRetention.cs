@@ -8,41 +8,65 @@ namespace LmStreaming.Sample.Services;
 /// <summary>
 ///     Deletes a workspace's mirrored transcripts (ADR <c>0011-workspace-transcript-files</c>) once a
 ///     conversation has written nothing to them for the retention period. Off unless
-///     <see cref="RetentionDaysKey"/> is set: a host that does not set it keeps every transcript forever, as
-///     ADR 0011 decided. See ADR <c>0021-transcript-retention-is-opt-in</c>.
+///     <see cref="RetentionDaysKey"/> is a positive whole number of days: a host that leaves it unset, sets it
+///     to zero or sets it to anything else (a negative number, a word) keeps every transcript forever, as ADR
+///     0011 decided. See ADR <c>0021-transcript-retention-is-opt-in</c>.
 /// </summary>
 /// <remarks>
 ///     <para>
-///     <b>A conversation's files go together.</b> One conversation owns up to three top-level entries —
-///     <c>{leaf}.jsonl</c>, <c>{leaf}_agents/</c> and <c>{leaf}_blobs/</c> — and a retitle leaves the old
-///     <c>_blobs</c> directory under the old leaf, because lines already written name it. Every one of those
-///     names ends in the conversation's short thread id, so the sweep groups by that id and deletes a group
-///     only when NOTHING in it changed within the period. Deleting file by file would remove a sidecar a
-///     still-growing transcript references.
+///     <b>A conversation's files go together.</b> One conversation owns up to three kinds of top-level
+///     entry — <c>{leaf}.jsonl</c>, <c>{leaf}_agents/</c> and <c>{leaf}_blobs/</c> — and a retitle leaves the
+///     old <c>_blobs</c> directory under the old leaf, because lines already written name it. Every one of
+///     those names ends in the conversation's short thread id, so the sweep groups by that id and deletes a
+///     group only when NOTHING in it changed within the period. Deleting file by file would remove a sidecar
+///     a still-growing transcript references. The writer's other names, <c>.gitignore</c> and the <c>.tmp/</c>
+///     staging directory, carry no short id and are never touched.
+///     </para>
+///     <para>
+///     <b>Only files and links say when a conversation was last written.</b> Freshness reads the mtime of
+///     every non-directory entry at most two levels down (the transcript, each sub-agent file, each sidecar,
+///     each link itself), never a directory's. A directory's mtime moves when anything inside it is created
+///     or removed, so a removal that failed half way would otherwise make its leftovers look fresh for
+///     another whole period.
 ///     </para>
 ///     <para>
 ///     <b>It never runs on the flush path.</b> Every conversation's flush shares one drain loop, and the
 ///     first sweep of a full workspace deletes tens of thousands of files. The writer only calls
-///     <see cref="Note"/>, which records the workspace and returns; one background loop here sweeps each
-///     workspace at most once per <see cref="SweepInterval"/>, deleting at most
-///     <see cref="DefaultGroupsPerCall"/> conversations per workspace command.
+///     <see cref="Note"/>, after a transcript splice has committed; that records the workspace and returns.
+///     One background loop here sweeps each workspace at most once per <see cref="SweepInterval"/>, deleting
+///     at most <see cref="DefaultGroupsPerCall"/> conversations per workspace command. A workspace whose
+///     sweep is queued or running is not queued again, and its next due time counts from when that sweep
+///     finished.
 ///     </para>
 ///     <para>
 ///     <b>The script is fixed text with positional parameters, as the writer's are</b>, and it deletes only
-///     the exact top-level names it listed with the writer's shape (<c>[a-z0-9-]</c>, then the short id and a
-///     writer suffix). The directory is the writer's own, so the shape stands in for ownership: a foreign
-///     name of the same shape would be treated as a conversation. It refuses a redirected directory: after <c>cd -P</c> the
-///     physical working directory must be the workspace root's own <c>.conversations</c>, and every later
-///     step is relative to that directory, so swapping the name for a link afterwards changes nothing.
-///     <c>rm -rf</c> removes a symlink or a hard link's name; it never follows one. Both listings must
-///     succeed before anything is deleted, because a fresh file a failed listing missed would make its whole
-///     conversation look stale. The freshness listing skips dot-names, so <c>.tmp</c> parts the writer
-///     renames away mid-listing cannot fail it.
+///     the exact top-level names it listed in the writer's own grammar: an optional slug of
+///     <c>[a-z0-9]</c> runs joined by single hyphens, at most 80 characters, then a hyphen when there is a
+///     slug, the ten-character short id and a suffix. The suffix must match the entry's type: a
+///     <c>.jsonl</c> is a regular file or a link, an <c>_agents</c> or <c>_blobs</c> a directory or a link.
+///     The listing only ever sees names made of <c>[a-z0-9_.-]</c>, so a name holding a newline cannot be
+///     split into a second record. The directory is the writer's own, so the grammar stands in for
+///     ownership: a foreign name in the same grammar would be treated as a conversation. It refuses a
+///     redirected directory: after <c>cd -P</c> the physical working directory must be the workspace root's
+///     own <c>.conversations</c> (compared with any trailing newline intact), and every later step is relative
+///     to that directory, so swapping the name for a link afterwards changes nothing. <c>rm -rf</c> removes a
+///     symlink or a hard link's name; it never follows one. Both listings must succeed before anything is
+///     deleted, because a fresh file a failed listing missed would make its whole conversation look stale.
+///     The freshness listing skips dot-names, so a staged file the writer renames out of <c>.tmp/</c>
+///     mid-listing cannot fail it.
 ///     </para>
 ///     <para>
-///     <b>Each conversation is checked again just before it is removed</b>, so one that resumed while a
-///     large first sweep ran is kept. A write landing between that check and the removal is still lost;
-///     the accepted gap below covers it.
+///     <b>Each conversation is checked again just before it is removed</b>, against every entry that has
+///     its short id at that moment, not only the names first listed: a first <c>_agents/</c> or a retitled
+///     file created after the listings keeps the group too. Only the names first listed are removed, in
+///     bounded <c>rm</c> calls, and only once that whole check has passed. A write landing between the check
+///     and the removal is still lost; the accepted gap below covers it.
+///     </para>
+///     <para>
+///     <b>A failure keeps its conversation and the sweep moves on.</b> A conversation whose check or
+///     removal fails is counted, kept, and stepped over, within the batch and across batches: each command
+///     takes the next conversations in short-id order after the last one the previous command tried. The
+///     sweep then reports failure, so the workspace is retried after <see cref="RetryInterval"/>.
 ///     </para>
 ///     <para>
 ///     <b>Accepted gap:</b> a conversation idle for longer than the period loses its files. If it then
@@ -55,42 +79,68 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
     /// <summary>Configuration key: days without a write after which a conversation's transcripts go.</summary>
     public const string RetentionDaysKey = "TranscriptMirror:RetentionDays";
 
-    /// <summary>Conversations one sweep command deletes at most; the sweep repeats until none are left.</summary>
+    /// <summary>
+    ///     Conversations one sweep command deletes at most; the sweep repeats while more remain, up to
+    ///     <see cref="MaxCallsPerSweep"/> commands.
+    /// </summary>
     public const int DefaultGroupsPerCall = 200;
 
-    /// <summary>How long a workspace waits after a sweep before the next one.</summary>
+    /// <summary>How long a workspace waits after a sweep finishes before the next one.</summary>
     public static readonly TimeSpan SweepInterval = TimeSpan.FromDays(1);
 
-    /// <summary>How long a workspace waits after a failed sweep before the next attempt.</summary>
+    /// <summary>How long a workspace waits after a failed sweep finishes before the next attempt.</summary>
     public static readonly TimeSpan RetryInterval = TimeSpan.FromHours(1);
 
     /// <summary>A bound on one sweep, so a script that never reports progress cannot loop forever.</summary>
-    private const int MaxCallsPerSweep = 1000;
+    internal const int MaxCallsPerSweep = 1000;
+
+    /// <summary>The cursor before the first command: sorts before every short id.</summary>
+    private const string NoCursor = "-";
 
     private static readonly TimeSpan ShutdownWait = TimeSpan.FromSeconds(5);
 
+    /// <summary>The due time of a workspace whose sweep is queued or running: never reached.</summary>
+    private static readonly DateTimeOffset InFlight = DateTimeOffset.MaxValue;
+
     /// <summary>
-    ///     <c>$1</c> transcript directory, <c>$2</c> retention days, <c>$3</c> most conversations to delete.
-    ///     Prints <c>stale=N deleted=M</c>. Exits 71 when the directory resolves elsewhere, 73 when a listing
-    ///     fails, and 70 or 72 on any other failure; stderr names the cause. Built from concatenated literals
-    ///     so the line endings are LF however this file is checked out, for the same reason as the writer's
-    ///     scripts.
+    ///     <c>$1</c> transcript directory, <c>$2</c> retention days, <c>$3</c> most conversations to try,
+    ///     <c>$4</c> the last short id an earlier command tried (<c>-</c> for none). Prints
+    ///     <c>stale=N deleted=M failed=F last=K</c>: N stale conversations after the cursor, M of them removed
+    ///     and F whose check or removal failed in this command, K the last short id it tried. Exits 71 when the
+    ///     directory resolves elsewhere, 73 when a listing fails, 72 when the selection breaks, and 70 on any
+    ///     other failure. Built from concatenated literals so the line endings are LF however this file is
+    ///     checked out, for the same reason as the writer's scripts.
     /// </summary>
+    /// <remarks>
+    ///     The selection marks the end of each stage's output (<c>~</c>, then <c>end</c>) because "no stale
+    ///     conversations" is a legal answer: without the marks an <c>awk</c> that died would read as one.
+    ///     The recheck globs the group's current names (<c>set +f</c> for that one line), which costs one
+    ///     directory read in the shell instead of a <c>find</c> over the whole directory per conversation;
+    ///     a pattern that matches nothing stays literal, holds <c>*</c>, and so fails the alphabet test.
+    /// </remarks>
     private static readonly string SweepScript =
         "set -f\n"
-        + "root=$(pwd -P) || exit 70\n"
-        + "[ -e \"$1\" ] || [ -L \"$1\" ] || { echo 'stale=0 deleted=0'; exit 0; }\n"
+        + "LC_ALL=C\n"
+        + "export LC_ALL\n"
+        + "root=$(pwd -P && printf x) || exit 70\n"
+        + "root=${root%?x}\n"
+        + "[ -e \"$1\" ] || [ -L \"$1\" ] || { echo 'stale=0 deleted=0 failed=0 last=-'; exit 0; }\n"
         + "{ [ -d \"$1\" ] && [ ! -L \"$1\" ]; } || exit 71\n"
         + "cd -P -- \"$1\" || exit 70\n"
-        + "[ \"$(pwd -P)\" = \"$root/$1\" ] || exit 71\n"
-        + "all=$(find . -mindepth 1 -maxdepth 1 -print) || exit 73\n"
-        + "fresh=$(find . -mindepth 1 -maxdepth 2 -path './.*' -prune -o -mtime -\"$2\" -print) || exit 73\n"
+        + "here=$(pwd -P && printf x) || exit 70\n"
+        + "[ \"${here%?x}\" = \"$root/$1\" ] || exit 71\n"
+        + "all=$(find . -mindepth 1 -maxdepth 1 ! -name '*[!a-z0-9_.-]*' \\( -name '*.jsonl' \\( -type f -o -type l \\)"
+        + " -o \\( -name '*_agents' -o -name '*_blobs' \\) \\( -type d -o -type l \\) \\) -print) || exit 73\n"
+        + "fresh=$(find . -mindepth 1 -maxdepth 2 ! -path './*/*' \\( -name '.*' -o -name '*[!a-z0-9_.-]*'"
+        + " -o ! \\( -name '*.jsonl' -o -name '*_agents' -o -name '*_blobs' \\) \\) -prune"
+        + " -o ! -type d -mtime -\"$2\" -print) || exit 73\n"
         + "{ printf '%s\\n' \"$all\" | sed 's/^/A /'; printf '%s\\n' \"$fresh\" | sed 's/^/F /'; } |\n"
-        + "awk -v max=\"$3\" '\n"
+        + "awk '\n"
         + "function key(top,  s, n) {\n"
-        + "  if (top !~ /^[a-z0-9-]+(\\.jsonl|_agents|_blobs)$/) return \"\"\n"
+        + "  if (top !~ /^[a-z0-9][a-z0-9-]*(\\.jsonl|_agents|_blobs)$/) return \"\"\n"
         + "  s = top; sub(/(\\.jsonl|_agents|_blobs)$/, \"\", s); n = length(s)\n"
-        + "  if (n < 10 || (n > 10 && substr(s, n - 10, 1) != \"-\")) return \"\"\n"
+        + "  if (n != 10 && (n < 12 || n > 91 || substr(s, n - 10, 1) != \"-\""
+        + " || substr(s, 1, n - 11) !~ /^[a-z0-9]+(-[a-z0-9]+)*$/)) return \"\"\n"
         + "  s = substr(s, n - 9)\n"
         + "  if (s !~ /^[a-z2-7]+$/) return \"\"\n"
         + "  return s\n"
@@ -98,22 +148,35 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
         + "!/^[AF] \\.\\// { next }\n"
         + "{ top = substr($0, 5); sub(/\\/.*/, \"\", top); k = key(top)\n"
         + "  if (k == \"\") next\n"
-        + "  if (substr($0, 1, 1) == \"F\") fresh[k] = 1; else names[k] = names[k] \" ./\" top }\n"
-        + "END { n = 0; for (k in names) if (!(k in fresh)) stale[++n] = k\n"
-        + "  print n; for (i = 1; i <= n && i <= max; i++) print names[stale[i]] }' |\n"
+        + "  if (substr($0, 1, 1) == \"F\") fresh[k] = 1; else if (substr($0, 5) == top) names[k] = names[k] \" ./\" top }\n"
+        + "END { for (k in names) if (!(k in fresh)) print k names[k]; print \"~\" }' |\n"
+        + "sort |\n"
+        + "awk -v cur=\"$4\" -v max=\"$3\" '\n"
+        + "$0 == \"~\" { ok = 1; next }\n"
+        + "($1 \"\") > (cur \"\") { n++; if (n <= max) sel[n] = $0 }\n"
+        + "END { if (!ok) exit 1; print n + 0; for (i = 1; i <= n && i <= max; i++) print sel[i]; print \"end\" }' |\n"
         + "{ read -r stale || exit 72\n"
-        + "  deleted=0\n"
-        + "  while read -r names; do\n"
-        + "    recent=$(find $names -maxdepth 1 -mtime -\"$2\" -print) || continue\n"
+        + "  deleted=0 failed=0 last=- end=\n"
+        + "  while read -r k names; do\n"
+        + "    [ \"$k\" != end ] || { end=1; break; }\n"
+        + "    last=$k now=\n"
+        + "    set +f\n"
+        + "    for e in ./*\"$k\"[._]*; do\n"
+        + "      case $e in ./*[!a-z0-9_.-]*) ;; *\"$k\".jsonl | *\"$k\"_agents | *\"$k\"_blobs) now=\"$now $e\" ;; esac\n"
+        + "    done\n"
+        + "    set -f\n"
+        + "    [ -n \"$now\" ] || continue\n"
+        + "    recent=$(find $now -maxdepth 1 ! -type d -mtime -\"$2\" -print) || { failed=$((failed + 1)); continue; }\n"
         + "    [ -z \"$recent\" ] || continue\n"
-        + "    rm -rf -- $names || exit 72\n"
-        + "    deleted=$((deleted + 1))\n"
+        + "    if printf '%s\\n' $names | xargs -n 64 rm -rf --; then deleted=$((deleted + 1));"
+        + " else failed=$((failed + 1)); fi\n"
         + "  done\n"
-        + "  echo \"stale=$stale deleted=$deleted\"; }\n";
+        + "  [ -n \"$end\" ] || exit 72\n"
+        + "  echo \"stale=$stale deleted=$deleted failed=$failed last=$last\"; }\n";
 
     private readonly IWorkspaceFileBrowser _fileBrowser;
     private readonly string _retentionDays;
-    private readonly string _groupsPerCall;
+    private readonly int _groupsPerCall;
     private readonly TimeProvider _time;
     private readonly ILogger<WorkspaceTranscriptRetention> _logger;
     private readonly object _gate = new();
@@ -146,12 +209,16 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(groupsPerCall);
 
         _fileBrowser = fileBrowser;
+        RetentionDays = retentionDays;
         _retentionDays = retentionDays.ToString(CultureInfo.InvariantCulture);
-        _groupsPerCall = groupsPerCall.ToString(CultureInfo.InvariantCulture);
+        _groupsPerCall = groupsPerCall;
         _time = time ?? TimeProvider.System;
         _logger = logger;
         _loop = Task.Run(RunAsync);
     }
+
+    /// <summary>The configured period, in days.</summary>
+    internal int RetentionDays { get; }
 
     /// <summary>
     ///     Sweeps the loop has finished, its next due time already recorded. A test seam: it is the only
@@ -160,8 +227,32 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
     internal int CompletedSweeps => Volatile.Read(ref _completedSweeps);
 
     /// <summary>
-    ///     Records that a flush reached <paramref name="workspaceId"/> through <paramref name="sessionId"/>,
-    ///     and queues a sweep when that workspace is due. Cheap and non-blocking: called on the flush path.
+    ///     Reads a raw <see cref="RetentionDaysKey"/> value without throwing. False means a value was set but
+    ///     is not a whole number of days from zero up, so the host should warn; either way
+    ///     <paramref name="days"/> is the period to use, and zero means retention is off (unset, zero or
+    ///     invalid).
+    /// </summary>
+    public static bool TryParseRetentionDays(string? raw, out int days)
+    {
+        days = 0;
+        if (raw is null)
+        {
+            return true;
+        }
+
+        if (!int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) || parsed < 0)
+        {
+            return false;
+        }
+
+        days = parsed;
+        return true;
+    }
+
+    /// <summary>
+    ///     Records that a transcript splice committed in <paramref name="workspaceId"/> through
+    ///     <paramref name="sessionId"/>, and queues a sweep when that workspace is due and none is queued or
+    ///     running for it. Cheap and non-blocking: called on the flush path.
     /// </summary>
     public void Note(string workspaceId, string sessionId)
     {
@@ -173,20 +264,26 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
                 return;
             }
 
-            _nextSweep[workspaceId] = now + SweepInterval;
+            // Reserved until the sweep finishes, when RunAsync records the real due time.
+            _nextSweep[workspaceId] = InFlight;
         }
 
         _ = _queue.Writer.TryWrite((workspaceId, sessionId));
     }
 
     /// <summary>
-    ///     Deletes every stale conversation in the session's workspace, in bounded batches. Returns how many
-    ///     were deleted, or null when a command failed; what was deleted before the failure stays deleted.
+    ///     Deletes the stale conversations in the session's workspace, in bounded batches, until none is
+    ///     left after the last one tried or <see cref="MaxCallsPerSweep"/> commands have run. Returns how
+    ///     many were deleted, or null when a command failed or any conversation could not be checked or
+    ///     removed; what was deleted stays deleted either way.
     /// </summary>
     internal async Task<int?> SweepAsync(string sessionId, CancellationToken ct)
     {
         var deleted = 0;
-        for (var call = 0; call < MaxCallsPerSweep; call++)
+        var failed = 0;
+        var cursor = NoCursor;
+        var finished = false;
+        for (var call = 0; call < MaxCallsPerSweep && !finished; call++)
         {
             SandboxCommandResult result;
             try
@@ -201,7 +298,8 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
                             "sh",
                             ConversationTranscriptWriter.TranscriptDirectory,
                             _retentionDays,
-                            _groupsPerCall,
+                            _groupsPerCall.ToString(CultureInfo.InvariantCulture),
+                            cursor,
                         ]),
                         ct
                     )
@@ -209,42 +307,76 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
             }
             catch (SandboxException ex)
             {
-                _logger.LogWarning(ex, "Transcript retention sweep failed for session {SessionId}", sessionId);
-                return null;
-            }
-
-            if (result.ExitCode != 0 || !TryParse(result.StandardOutput, out var stale, out var removed))
-            {
                 _logger.LogWarning(
-                    "Transcript retention sweep for session {SessionId} exited {ExitCode}; nothing more deleted: {Error}",
+                    ex,
+                    "Transcript retention sweep failed for session {SessionId} after deleting {Deleted} idle conversations",
                     sessionId,
-                    result.ExitCode,
-                    result.StandardError
+                    deleted
                 );
                 return null;
             }
 
-            deleted += removed;
-            if (removed == 0 || removed >= stale)
+            // The script's stderr is deliberately not logged: it names files, and file names come from titles.
+            if (result.ExitCode != 0)
             {
-                if (deleted > 0)
-                {
-                    _logger.LogInformation(
-                        "Transcript retention deleted {Deleted} idle conversations in session {SessionId}",
-                        deleted,
-                        sessionId
-                    );
-                }
-
-                return deleted;
+                _logger.LogWarning(
+                    "Transcript retention sweep for session {SessionId} failed at its {Stage} step (exit {ExitCode}) "
+                        + "after deleting {Deleted} idle conversations",
+                    sessionId,
+                    StageOf(result.ExitCode),
+                    result.ExitCode,
+                    deleted
+                );
+                return null;
             }
+
+            if (!TryParse(result.StandardOutput, cursor, _groupsPerCall, out var batch))
+            {
+                _logger.LogWarning(
+                    "Transcript retention sweep for session {SessionId} exited 0 but its output could not be read "
+                        + "after deleting {Deleted} idle conversations",
+                    sessionId,
+                    deleted
+                );
+                return null;
+            }
+
+            deleted += batch.Deleted;
+            failed += batch.Failed;
+            finished = batch.Stale <= _groupsPerCall;
+            cursor = batch.Last;
         }
 
-        _logger.LogWarning(
-            "Transcript retention stopped after {Calls} commands in session {SessionId}",
-            MaxCallsPerSweep,
-            sessionId
-        );
+        if (!finished)
+        {
+            _logger.LogWarning(
+                "Transcript retention stopped after {Calls} commands in session {SessionId}; the rest waits for the next sweep",
+                MaxCallsPerSweep,
+                sessionId
+            );
+        }
+
+        if (failed > 0)
+        {
+            _logger.LogWarning(
+                "Transcript retention deleted {Deleted} idle conversations in session {SessionId} but could not check "
+                    + "or remove {Failed}",
+                deleted,
+                sessionId,
+                failed
+            );
+            return null;
+        }
+
+        if (deleted > 0)
+        {
+            _logger.LogInformation(
+                "Transcript retention deleted {Deleted} idle conversations in session {SessionId}",
+                deleted,
+                sessionId
+            );
+        }
+
         return deleted;
     }
 
@@ -296,7 +428,6 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
         {
             await foreach (var (workspaceId, sessionId) in _queue.Reader.ReadAllAsync(ct).ConfigureAwait(false))
             {
-                var startedAt = _time.GetUtcNow();
                 int? deleted;
                 try
                 {
@@ -316,12 +447,12 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
                     deleted = null;
                 }
 
-                if (deleted is null)
+                // Counted from completion, not from when the sweep was queued: a first sweep of a large
+                // workspace can run for a long time, and a retry an hour after it STARTED could be due already.
+                var finishedAt = _time.GetUtcNow();
+                lock (_gate)
                 {
-                    lock (_gate)
-                    {
-                        _nextSweep[workspaceId] = startedAt + RetryInterval;
-                    }
+                    _nextSweep[workspaceId] = finishedAt + (deleted is null ? RetryInterval : SweepInterval);
                 }
 
                 _ = Interlocked.Increment(ref _completedSweeps);
@@ -333,20 +464,56 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
         }
     }
 
-    private static bool TryParse(string output, out int stale, out int deleted)
+    /// <summary>A fixed name for the step an exit code reports, safe to log.</summary>
+    private static string StageOf(int exitCode) =>
+        exitCode switch
+        {
+            70 => "setup",
+            71 => "directory check",
+            72 => "selection",
+            73 => "listing",
+            _ => "shell",
+        };
+
+    /// <summary>
+    ///     Reads <c>stale=N deleted=M failed=F last=K</c>, and rejects anything the script could not have
+    ///     printed: counts over the batch, or a cursor that does not move past <paramref name="cursor"/>,
+    ///     which would otherwise repeat the same batch until the command cap.
+    /// </summary>
+    private static bool TryParse(string output, string cursor, int groupsPerCall, out Batch batch)
     {
-        stale = 0;
-        deleted = 0;
+        batch = default;
         var parts = output.Trim().Split(' ');
-        return parts.Length == 2
-            && parts[0].StartsWith("stale=", StringComparison.Ordinal)
-            && parts[1].StartsWith("deleted=", StringComparison.Ordinal)
-            && int.TryParse(parts[0]["stale=".Length..], NumberStyles.None, CultureInfo.InvariantCulture, out stale)
-            && int.TryParse(
-                parts[1]["deleted=".Length..],
-                NumberStyles.None,
-                CultureInfo.InvariantCulture,
-                out deleted
-            );
+        if (
+            parts.Length != 4
+            || !TryReadCount(parts[0], "stale=", out var stale)
+            || !TryReadCount(parts[1], "deleted=", out var deleted)
+            || !TryReadCount(parts[2], "failed=", out var failed)
+            || !parts[3].StartsWith("last=", StringComparison.Ordinal)
+        )
+        {
+            return false;
+        }
+
+        var last = parts[3]["last=".Length..];
+        var tried = Math.Min(stale, groupsPerCall);
+        var valid =
+            deleted + failed <= tried
+            && (stale == 0 ? last == NoCursor : IsShortId(last) && string.CompareOrdinal(last, cursor) > 0);
+        batch = new Batch(stale, deleted, failed, last);
+        return valid;
     }
+
+    private static bool TryReadCount(string part, string prefix, out int value)
+    {
+        value = 0;
+        return part.StartsWith(prefix, StringComparison.Ordinal)
+            && int.TryParse(part[prefix.Length..], NumberStyles.None, CultureInfo.InvariantCulture, out value);
+    }
+
+    private static bool IsShortId(string value) =>
+        value.Length == WorkspaceTranscriptLine.ShortIdLength
+        && value.All(c => c is (>= 'a' and <= 'z') or (>= '2' and <= '7'));
+
+    private readonly record struct Batch(int Stale, int Deleted, int Failed, string Last);
 }

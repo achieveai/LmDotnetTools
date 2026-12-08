@@ -175,6 +175,9 @@ public sealed class WorkspaceTranscriptMirror : IDisposable
         );
     }
 
+    /// <summary>The retention sweeper every writer is handed, or null when retention is off.</summary>
+    internal WorkspaceTranscriptRetention? Retention => _retention;
+
     /// <summary>
     ///     How many times a subscription was detected as silently dropped and re-established. Zero on a
     ///     healthy host; a climbing value means some conversation is publishing faster than this mirror
