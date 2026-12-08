@@ -673,6 +673,8 @@ public sealed class MultiTurnAgentLoop
                     RefreshToolSchemaTokens = () =>
                         ToolSchemaTokens = CompactionTokenEstimate.EstimateToolSchemas(_toolContracts()),
                     Lifecycle = Lifecycle,
+                    // Bounded like run completion's wait: a held row must not stall the next turn's compaction.
+                    WaitForIssuedSaves = ct => WaitForIssuedSavesWithinBudgetAsync(runId: null, ct),
                     Logger = Logger,
                 },
                 providerAgent

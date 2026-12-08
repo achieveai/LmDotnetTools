@@ -1079,10 +1079,10 @@ public sealed class ConversationTranscriptWriter
     ///     unadvanced and asks the caller to re-schedule.
     /// </summary>
     /// <remarks>
-    ///     <b>Not defensive padding.</b> <c>MultiTurnAgentBase.AddToHistory</c> persists on a discarded,
-    ///     unawaited task, and <c>CompleteRunAsync</c> publishes run completion without joining those
-    ///     tasks — so at the instant a flush is triggered the turn's final assistant and reasoning rows are
-    ///     commonly still in flight. Appending the truncated list would be bad enough on its own; the worse
+    ///     <b>Not defensive padding.</b> <c>MultiTurnAgentBase.AddToHistory</c> persists on an unawaited task,
+    ///     and <c>CompleteRunAsync</c> waits for those saves only up to a budget before it publishes run
+    ///     completion — so at the instant a flush is triggered the turn's final assistant and reasoning rows can
+    ///     still be in flight. Appending the truncated list would be bad enough on its own; the worse
     ///     half is that the late row then lands at the file tail on the NEXT flush, giving it a
     ///     <c>parent_uid</c> pointing at a row it did not follow. Comparing row ids is comparing uids: a
     ///     uid is a pure function of the persisted id.

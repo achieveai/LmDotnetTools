@@ -26,6 +26,7 @@ internal sealed class OwnedSandboxGateway : HttpMessageHandler
     private readonly SemaphoreSlim _deletesStarted = new(0);
     private TaskCompletionSource? _deleteGate;
     private int _deleteAttempts;
+    private (int FromAttempt, Exception Fault)? _deleteFault;
     private readonly Dictionary<string, Dictionary<string, string>> _env = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _probesStarted = new(0);
     private TaskCompletionSource? _probeGate;
@@ -86,7 +87,7 @@ internal sealed class OwnedSandboxGateway : HttpMessageHandler
         }
     }
 
-    /// <summary>Every DELETE that reached the gateway, answered, refused or still held.</summary>
+    /// <summary>Every DELETE that reached the gateway: answered, refused, thrown or still held.</summary>
     public int DeleteAttempts => Volatile.Read(ref _deleteAttempts);
 
     /// <summary>Holds every DELETE until the returned gate is completed.</summary>
@@ -95,6 +96,18 @@ internal sealed class OwnedSandboxGateway : HttpMessageHandler
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Volatile.Write(ref _deleteGate, gate);
         return gate;
+    }
+
+    /// <summary>
+    /// Every DELETE from attempt <paramref name="fromAttempt"/> on (counting from 1) throws <paramref name="fault"/>
+    /// once it has reached the gateway and passed any hold: a transport failure, not a refusal.
+    /// </summary>
+    public void FaultDeletesFrom(int fromAttempt, Exception fault)
+    {
+        lock (_gate)
+        {
+            _deleteFault = (fromAttempt, fault);
+        }
     }
 
     /// <summary>The gateway forgets <paramref name="sessionId"/> (an idle eviction): its probes answer 404.</summary>
@@ -180,9 +193,11 @@ internal sealed class OwnedSandboxGateway : HttpMessageHandler
         var path = request.RequestUri?.AbsolutePath ?? string.Empty;
         if (request.Method == HttpMethod.Delete && path.Contains("/sandboxes/", StringComparison.Ordinal))
         {
-            _ = Interlocked.Increment(ref _deleteAttempts);
+            var attempt = Interlocked.Increment(ref _deleteAttempts);
+            (int FromAttempt, Exception Fault)? deleteFault;
             lock (_gate)
             {
+                deleteFault = _deleteFault;
                 _deleteApps.Add(
                     (
                         path[(path.LastIndexOf('/') + 1)..],
@@ -202,6 +217,11 @@ internal sealed class OwnedSandboxGateway : HttpMessageHandler
                 await gate.Task.WaitAsync(cancellationToken);
             }
 
+            if (deleteFault is { } fault && attempt >= fault.FromAttempt)
+            {
+                throw fault.Fault;
+            }
+
             if (FailDeletes)
             {
                 return new HttpResponseMessage(HttpStatusCode.InternalServerError);
@@ -219,8 +239,11 @@ internal sealed class OwnedSandboxGateway : HttpMessageHandler
         var sandboxes = path.LastIndexOf("/sandboxes/", StringComparison.Ordinal);
         if (request.Method == HttpMethod.Get && sandboxes >= 0 && path.IndexOf('/', sandboxes + 11) < 0)
         {
+            // The gate is read before the arrival is signalled: a test that swaps in the next gate once it sees this
+            // probe arrive must not hold this probe on that one.
+            var probeGate = Volatile.Read(ref _probeGate);
             _ = _probesStarted.Release();
-            if (Volatile.Read(ref _probeGate) is { } probeGate)
+            if (probeGate is not null)
             {
                 await probeGate.Task.WaitAsync(cancellationToken);
             }

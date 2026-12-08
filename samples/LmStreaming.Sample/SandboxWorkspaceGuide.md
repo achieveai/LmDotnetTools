@@ -623,8 +623,9 @@ rest of the workspace is read-only to it (gateway ADR 0044). Sandboxes are never
   own release route cannot: it answers unknown thread. `409` `conversation_delete_while_running` when an agent of the
   conversation is pooled again, such as one a send rebuilt while the delete disposed the old one: nothing is deleted,
   the conversation or its sandbox. Retry the delete. `503` `conversation_sandboxes_unreadable` when the conversation's
-  records could not be read (they are read after any release of it still running, for up to 30 seconds): the
-  conversation and its records are kept, so a retry deletes every sandbox they name. From the read until the
+  records could not be read, or one of its sandboxes was still being created or adopted, within 30 seconds (the
+  records are read after any release of it still running): the conversation and its records are kept, so a retry
+  deletes every sandbox they name. From the read until the
   conversation is deleted, no agent is built for it, so no turn starts that the delete would erase. Over REST, a send, a
   freeze or unfreeze, a manual compaction (where compaction is enabled) and a mode or provider switch that reach the
   held admission check meanwhile answer `409` `conversation_delete_in_progress`; one whose persisted provider is
