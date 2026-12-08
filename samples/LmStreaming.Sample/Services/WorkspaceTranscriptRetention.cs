@@ -58,9 +58,9 @@ namespace LmStreaming.Sample.Services;
 ///     <para>
 ///     <b>Each conversation is checked again just before it is removed</b>, against every entry that has
 ///     its short id at that moment, not only the names first listed: a first <c>_agents/</c> or a retitled
-///     file created after the listings keeps the group too. Only the names first listed are removed, in
-///     bounded <c>rm</c> calls, and only once that whole check has passed. A write landing between the check
-///     and the removal is still lost; the accepted gap below covers it.
+///     file created after the listings keeps the group too. That check runs in bounded <c>find</c> calls, and
+///     only the names first listed are removed, in bounded <c>rm</c> calls, once every check call has passed.
+///     A write landing between the check and the removal is still lost; the accepted gap below covers it.
 ///     </para>
 ///     <para>
 ///     <b>A failure keeps its conversation and the sweep moves on.</b> A conversation whose check or
@@ -117,6 +117,13 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
     ///     The recheck globs the group's current names (<c>set +f</c> for that one line), which costs one
     ///     directory read in the shell instead of a <c>find</c> over the whole directory per conversation;
     ///     a pattern that matches nothing stays literal, holds <c>*</c>, and so fails the alphabet test.
+    ///     <para>
+    ///     Both the recheck and the removal take a conversation's names 64 at a time through <c>xargs</c>, so
+    ///     a conversation retitled thousands of times cannot exceed the argument limit. <c>xargs</c> runs
+    ///     every chunk and exits nonzero if any of them failed, and the recheck finishes all its chunks
+    ///     before the first <c>rm</c>. The names reach <c>xargs</c> safely: each is <c>./</c> followed by
+    ///     <c>[a-z0-9_.-]</c> only, with no quote, backslash or blank for it to interpret.
+    ///     </para>
     /// </remarks>
     private static readonly string SweepScript =
         "set -f\n"
@@ -166,7 +173,8 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
         + "    done\n"
         + "    set -f\n"
         + "    [ -n \"$now\" ] || continue\n"
-        + "    recent=$(find $now -maxdepth 1 ! -type d -mtime -\"$2\" -print) || { failed=$((failed + 1)); continue; }\n"
+        + "    recent=$(printf '%s\\n' $now | xargs -n 64 sh -c 'find \"$@\" -maxdepth 1 ! -type d -mtime -\"$0\" -print' \"$2\")"
+        + " || { failed=$((failed + 1)); continue; }\n"
         + "    [ -z \"$recent\" ] || continue\n"
         + "    if printf '%s\\n' $names | xargs -n 64 rm -rf --; then deleted=$((deleted + 1));"
         + " else failed=$((failed + 1)); fi\n"

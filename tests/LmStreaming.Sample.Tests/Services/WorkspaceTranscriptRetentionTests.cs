@@ -288,6 +288,51 @@ public sealed class WorkspaceTranscriptRetentionTests
         }
     }
 
+    [SkippableFact]
+    [UnsupportedOSPlatform("windows")]
+    public async Task Sweep_keeps_a_conversation_whose_only_fresh_entry_is_in_its_last_check_chunk()
+    {
+        var shell = LiveShell();
+        var root = Directory.CreateTempSubdirectory("transcript-retention-").FullName;
+        var shims = Directory.CreateTempSubdirectory("transcript-retention-shims-").FullName;
+        try
+        {
+            var dir = Path.Combine(root, ConversationTranscriptWriter.TranscriptDirectory);
+            // Seventy retitled names of one idle conversation: more than the 64 one check call takes.
+            for (var i = 0; i < 70; i++)
+            {
+                Seed(dir, $"r{i:D2}-kkkkkkkkkk.jsonl", stale: true);
+            }
+
+            Seed(dir, "other-llllllllll.jsonl", stale: true);
+            // After the listings, a fresh entry lands under a name that sorts after all seventy, so only the
+            // last check call sees it.
+            var agents = Path.Combine(dir, "zz-kkkkkkkkkk_agents");
+            Shim(shims, "sort", $"mkdir -p '{agents}' && echo '{{}}' > '{agents}/new.jsonl'");
+            using var retention = new WorkspaceTranscriptRetention(
+                new LocalShellWorkspaceBrowser(root, shell) { CommandEnvironment = WithShims(shims) },
+                14,
+                NullLogger<WorkspaceTranscriptRetention>.Instance
+            );
+
+            var deleted = await retention.SweepAsync("sess-local", CancellationToken.None);
+
+            _ = deleted.Should().Be(1, "only the other conversation is idle");
+            _ = Entries(dir)
+                .Should()
+                .HaveCount(72)
+                .And.Contain("r00-kkkkkkkkkk.jsonl")
+                .And.Contain("r69-kkkkkkkkkk.jsonl")
+                .And.Contain("zz-kkkkkkkkkk_agents/new.jsonl")
+                .And.NotContain("other-llllllllll.jsonl");
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+            Directory.Delete(shims, recursive: true);
+        }
+    }
+
     [SkippableTheory]
     [InlineData("find")]
     [InlineData("rm")]
