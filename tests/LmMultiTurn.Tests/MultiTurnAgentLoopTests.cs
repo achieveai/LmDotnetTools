@@ -1540,6 +1540,9 @@ public class MultiTurnAgentLoopTests
             (await SaveWait.StoredTextsEventuallyAsync(firstGate, ThreadId, 2, cts.Token))
                 .Should()
                 .Equal(["hi", "answer"]);
+            // The rows show in the store a moment before the wait over them completes, and a completion that
+            // came in between would still skip its wait. Start the second run only once it has completed.
+            await loop.ExpiredSaveWaitForTest.WaitAsync(Watchdog, cts.Token);
 
             // The second run's answer is held on its own gate. Its completion must start a fresh wait (a new
             // timer) and publish only once that answer is saved; time never moves, so the wait cannot run out.

@@ -150,11 +150,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   issued (with compaction on, the ordered saver is drained, which stops at a row that keeps failing). The save-wait
   budget (10 s) bounds that row wait; with compaction on, the ordered saver's read-back or retry of a refused row runs
   inside it. Past the budget the run completes with a warning and the unfinished saves carry on, in order: without
-  compaction the base loop now also saves one ordinary row at a time, so a later one from the same loop never lands
-  before a held one (a deferred tool placeholder is still written directly). Each row keeps the time it was issued.
+  compaction the base loop now also saves one ordinary row at a time, so a later one from the same loop does not land
+  before a held one. Two exceptions remain (#1038): a deferred tool placeholder is still written directly, and a row
+  that fails to serialize lets the next row go ahead. Each row keeps the time it was issued.
   While a wait that ran out is still unfinished, later completions and compaction store reads do not wait again, and a
   compaction that cannot place the held row skips the cut (`watermark_drift`, or `unsafe_state` when the store read
-  comes back empty). A stop that lands at any point of the wait, including as the budget runs out or while a skipped
+  comes back empty or holds rows without a sequence). A stop that lands at any point of the wait, including as the budget runs out or while a skipped
   wait is logged, still stops the run. The budget covers the row wait only: the terminal run-ledger write still comes
   before the completion, and a store that serializes writes (SQLite) can hold it behind the same unfinished append.
   Not yet bounded: a store that never answers keeps every later ordinary row queued behind the held one (#1038), and a

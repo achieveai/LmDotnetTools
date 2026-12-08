@@ -701,6 +701,12 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     internal Func<RunCompletedMessage, Task>? PublishingRunCompletionForTest { get; set; }
 
     /// <summary>
+    /// Test seam: the last wait for issued row saves that ran out of budget, or a completed task if none did.
+    /// Its rows can be visible in the store a moment before it completes, and until then completions skip waiting.
+    /// </summary>
+    internal Task ExpiredSaveWaitForTest => Volatile.Read(ref _expiredSaveWait) ?? Task.CompletedTask;
+
+    /// <summary>
     /// Waits for the row saves issued so far, for at most <see cref="IssuedSavesWaitBudget"/>, and reports
     /// whether they all finished. Past the budget the saves carry on in the background. While a wait that
     /// ran out is still unfinished this does not wait again: every row issued since is saved behind it.
