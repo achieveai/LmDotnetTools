@@ -152,11 +152,54 @@ public class ConversationListingCacheTests
         var client = new LmStreamingS2SClient(http, null, null, null, NewCache());
         _ = await client.FindConversationAsync(Prefix("Nova-17-"), "ws", "m", CancellationToken.None);
 
-        listing =
-            """[{"threadId":"t9","title":"Nova-19","workspace":"ws","mode":"m","provider":"p","lastUpdated":300,"clientToolsDisabled":true}]""";
+        listing = NewerListing;
+        // Within the miss age, but after the copy was fetched.
+        _now += TimeSpan.FromSeconds(1);
         (await client.GetClientToolsDisabledAsync("t9", CancellationToken.None)).Should().BeTrue();
         handler.CountRequests("/api/conversations?").Should().Be(2);
     }
+
+    [Fact]
+    public async Task Lookups_that_miss_together_share_one_refresh_that_finds_a_thread_newer_than_the_copy()
+    {
+        // The copy lacks t8 and t9. Another process has since bound t9; t8 is gone.
+        var listing = Listing;
+        var refreshing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new FakeHttpMessageHandler().OnAsync(
+            r => r.Method == HttpMethod.Get && r.RequestUri!.Query.Contains("offset=", StringComparison.Ordinal),
+            async request =>
+            {
+                var page = listing;
+                if (page == NewerListing)
+                {
+                    _ = refreshing.TrySetResult();
+                    await release.Task;
+                }
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(page) };
+            }
+        );
+        using var http = new HttpClient(handler) { BaseAddress = new Uri("http://localhost/") };
+        var client = new LmStreamingS2SClient(http, null, null, null, NewCache());
+        _ = await client.FindConversationAsync(Prefix("Nova-17-"), "ws", "m", CancellationToken.None);
+        var copies = handler.CountRequests("/api/conversations?");
+
+        listing = NewerListing;
+        _now += TimeSpan.FromSeconds(1);
+        var t9 = client.GetClientToolsDisabledAsync("t9", CancellationToken.None);
+        await refreshing.Task;
+        // Starts at the instant t9's refresh did, while that refresh is still paging.
+        var t8 = client.GetClientToolsDisabledAsync("t8", CancellationToken.None);
+        t8.IsCompleted.Should().BeFalse("the miss waits for the refresh rather than trust the copy");
+        release.SetResult();
+
+        (await t9).Should().BeTrue();
+        (await t8).Should().BeNull();
+        (handler.CountRequests("/api/conversations?") - copies).Should().Be(1, "both misses share one refresh");
+    }
+
+    private const string NewerListing =
+        """[{"threadId":"t9","title":"Nova-19","workspace":"ws","mode":"m","provider":"p","lastUpdated":300,"clientToolsDisabled":true}]""";
 
     [Fact]
     public async Task A_thread_listed_on_two_pages_is_one_row_that_a_write_updates_and_a_delete_removes()

@@ -907,7 +907,10 @@ internal sealed class LmStreamingS2SClient
     /// that predates the <c>clientToolsDisabled</c> field reports every conversation as not headless.
     /// <para>
     /// The caller replaces a thread reported missing, so a miss in the shared copy, which may predate the thread
-    /// (another process can bind one within the copy's miss age), is confirmed with the host.
+    /// (another process can bind one within the copy's miss age), is confirmed with a refreshed copy. Lookups that
+    /// miss together share that refresh, so a burst of reviews whose threads are gone does not page the host once
+    /// each. A refresh already running when this lookup starts is not used: the caller read the thread from its
+    /// binding first, and that refresh may predate the thread.
     /// </para>
     /// </summary>
     public async Task<bool?> GetClientToolsDisabledAsync(string threadId, CancellationToken ct)
@@ -916,9 +919,47 @@ internal sealed class LmStreamingS2SClient
         var listed = await ListedConversationAsync(threadId, ct);
         if (listed is null && _listing is not null)
         {
-            listed = await CurrentConversationAsync(threadId, ct);
+            listed = (await _listing.RefreshedRowsAsync(token => FetchListingAsync(null, token), ct)).FirstOrDefault(
+                row => row.ThreadId == threadId
+            );
         }
         return listed?.ClientToolsDisabled;
+    }
+
+    /// <summary>
+    /// Whether the host enforces access (<c>GET api/identity/config</c>, its <c>enforce</c> flag). An enforcing host
+    /// answers a conversation another app owns as <c>unknown_thread</c>, as it does a deleted one; without enforcement
+    /// it hides nothing, so <c>unknown_thread</c> means deleted. A host that predates identity has no route (404)
+    /// and hides nothing. Any other failure throws, and a body without a boolean <c>enforce</c> is a contract error.
+    /// </summary>
+    public async Task<bool> IsAccessEnforcedAsync(CancellationToken ct)
+    {
+        using var response = await ExecuteAsync(HttpMethod.Get, "api/identity/config", body: null, ct);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            return false;
+        }
+        _ = response.EnsureSuccessStatusCode();
+        var body = await response.Content.ReadAsStringAsync(ct);
+        try
+        {
+            using var document = JsonDocument.Parse(body);
+            if (
+                document.RootElement.ValueKind == JsonValueKind.Object
+                && document.RootElement.TryGetProperty("enforce", out var enforce)
+                && enforce.ValueKind is JsonValueKind.True or JsonValueKind.False
+            )
+            {
+                return enforce.GetBoolean();
+            }
+        }
+        catch (JsonException)
+        {
+            // Not JSON: reported as the contract error below.
+        }
+        throw new ReviewHostContractException(
+            "The review host's identity configuration (GET api/identity/config) has no boolean 'enforce'."
+        );
     }
 
     /// <summary>
@@ -1523,15 +1564,19 @@ internal sealed class LmStreamingS2SClient
     }
 
     /// <summary>
-    /// Like <see cref="ReadStringProperty"/> but returns null instead of throwing when the body is not JSON or
-    /// the property is missing. Used for refusal bodies, which must be surfaced, not thrown.
+    /// Like <see cref="ReadStringProperty"/> but returns null instead of throwing when the body is not a JSON object
+    /// or the property is missing. Used for refusal bodies, which must be surfaced, not thrown.
     /// </summary>
     private static string? TryReadStringProperty(string body, string propertyName)
     {
         try
         {
             using var doc = JsonDocument.Parse(body);
-            if (doc.RootElement.TryGetProperty(propertyName, out var value) && value.ValueKind == JsonValueKind.String)
+            if (
+                doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty(propertyName, out var value)
+                && value.ValueKind == JsonValueKind.String
+            )
             {
                 var text = value.GetString();
                 if (!string.IsNullOrEmpty(text))

@@ -12,6 +12,12 @@ namespace CodeReviewDaemon.Sample.Agents;
 /// absent costs at most one fetch per that interval. The client's own writes (provision, title, provider switch,
 /// delete) change the copy at once, and are applied again to a fetch already running, whose pages may predate them.
 /// </para>
+/// <para>
+/// A lookup that must not trust a miss asks for a refreshed copy: one whose fetch started no earlier than the lookup.
+/// A fetch already running when the lookup starts may predate what it looks for, so the lookup waits for it and takes
+/// the next one. Every lookup that arrives while one fetch runs shares that next fetch, so fetches still run one at a
+/// time rather than one per lookup.
+/// </para>
 /// </summary>
 internal sealed class ConversationListingCache(
     TimeSpan maxAge,
@@ -42,19 +48,41 @@ internal sealed class ConversationListingCache(
     /// The listing, fetched through <paramref name="fetch"/> when there is no usable copy. With
     /// <paramref name="threadId"/>, a copy that lacks that thread is usable only while younger than the miss age.
     /// </summary>
-    public async Task<IReadOnlyList<Row>> RowsAsync(
+    public Task<IReadOnlyList<Row>> RowsAsync(
         Func<CancellationToken, Task<IReadOnlyList<Row>>> fetch,
         string? threadId,
         CancellationToken ct
+    ) => FetchUnlessAsync(() => Usable(threadId), fetch, ct);
+
+    /// <summary>
+    /// The listing from a fetch that started no earlier than this call, fetched through <paramref name="fetch"/>
+    /// unless such a fetch already finished. One still running when this call starts is waited for but not used: its
+    /// pages may predate what the caller is looking for.
+    /// </summary>
+    public Task<IReadOnlyList<Row>> RefreshedRowsAsync(
+        Func<CancellationToken, Task<IReadOnlyList<Row>>> fetch,
+        CancellationToken ct
     )
     {
-        if (Usable(threadId) is { } rows)
+        var since = _now();
+        return FetchUnlessAsync(() => FetchedSince(since), fetch, ct);
+    }
+
+    // One fetch at a time: a lookup that finds no usable copy waits for the fetch running, and fetches only if that
+    // one does not serve it either.
+    private async Task<IReadOnlyList<Row>> FetchUnlessAsync(
+        Func<IReadOnlyList<Row>?> usable,
+        Func<CancellationToken, Task<IReadOnlyList<Row>>> fetch,
+        CancellationToken ct
+    )
+    {
+        if (usable() is { } rows)
             return rows;
         await _fetching.WaitAsync(ct);
         try
         {
             // A fetch that finished while this lookup waited serves it too.
-            if (Usable(threadId) is { } fetchedMeanwhile)
+            if (usable() is { } fetchedMeanwhile)
                 return fetchedMeanwhile;
             var started = _now();
             lock (_gate)
@@ -114,6 +142,12 @@ internal sealed class ConversationListingCache(
                 return null;
             return _rows;
         }
+    }
+
+    private IReadOnlyList<Row>? FetchedSince(DateTimeOffset since)
+    {
+        lock (_gate)
+            return _rows is not null && _fetchedAt >= since ? _rows : null;
     }
 
     // Copy on write: a caller may still be reading the previous list.

@@ -1036,12 +1036,12 @@ internal static class ReviewRunner
         // A fresh review continues only a headless conversation. One provisioned before DisableClientTools
         // existed still has AskUserQuestion, and a question there parks the review with nobody to answer it.
         // Such a thread is passed over for a new headless conversation, but kept here so a run still going on
-        // it keeps the PR ineligible. Its binding is replaced only once this review claims the slot.
+        // it keeps the PR ineligible. Its binding gives way only to its replacement (see the claim below).
         string? questionThread = null;
         // A conversation the host no longer lists was deleted by host retention, is hidden from this caller, or is
-        // older than the listing window, so it is not continued: the review starts a new one rather than failing on
-        // every retry. A run still going on it defers the review below, and its binding is replaced only once this
-        // review claims the slot.
+        // older than the listing window, so it is not continued. A deleted one is replaced by a new conversation
+        // rather than failing every retry (the checks below decide which it is). A run still going on it defers the
+        // review below, and its binding gives way only to the new conversation once that exists.
         string? goneThread = null;
         if (thread is not null && !resume && !cleanupOnly)
         {
@@ -1058,10 +1058,20 @@ internal static class ReviewRunner
                 thread = null;
             }
         }
-        // A deleted thread and one hidden from this caller answer alike, and neither can run or be read here, so
-        // either is replaced. One past the listing window is still served and is checked below. Any other failure
-        // stops the review before the claim, so the binding stays.
+        // A thread the host answers 404 unknown_thread is replaced, but only where that can mean nothing other than
+        // deleted: a host that enforces access answers another app's thread alike, checked next. One past the listing
+        // window is still served and is checked below. Any other failure stops the review before the claim, so the
+        // binding stays.
         var goneServed = goneThread is not null && await client.IsConversationServedAsync(goneThread, ct);
+        // Replacing another app's conversation would start a second review of the PR beside it, so an enforcing host
+        // stops the review here, before the claim: the binding stays and nothing is sent.
+        if (goneThread is not null && !goneServed && await client.IsAccessEnforcedAsync(ct))
+        {
+            throw new ReviewHostContractException(
+                "The review host enforces access, so it answers another app's conversation like a deleted one; "
+                    + $"the bound conversation {goneThread} is kept and nothing was sent."
+            );
+        }
         // Durable, cross-run reuse: when this pending db has no local binding (a fresh/next batch), the host itself
         // remembers the PR's conversation via its title "{repo}-{pr}" (or the older "{repo}-{pr}-{head8}"). Reuse that
         // conversation instead of refusing or provisioning a blank one. Provider is reconciled (switched if needed) on
@@ -1534,15 +1544,14 @@ internal static class ReviewRunner
             ct
         );
         args["claimToken"] = claimToken;
-        // The claim overwrote the attempt that may have named the passed-over conversation, so its binding
-        // gives way now: to the headless match, or to the conversation provisioned below.
-        if (boundThread is not null && boundThread != thread && !resume && !cleanupOnly)
+        // An outgoing binding (lost, passed over, or set aside by a shadow run) gives way only when its replacement
+        // exists. A headless match exists already, so it takes the binding at the claim. A conversation still to be
+        // provisioned takes it below; until then the binding stays, so a refusal at prepare leaves the next run the
+        // outgoing thread and its reset mark rather than a title match it must not adopt.
+        if (boundThread is not null && thread is not null && boundThread != thread && !resume && !cleanupOnly)
         {
             await PrThreadBindings.ClearAsync(database, repo, pr, boundThread, ct);
-            if (thread is not null)
-            {
-                await PrThreadBindings.SetAsync(database, repo, pr, thread, ct);
-            }
+            await PrThreadBindings.SetAsync(database, repo, pr, thread, ct);
         }
         // A model turn can outlast the lease window, so renew the lease on every wait poll too; otherwise
         // the reaper mistakes a live review for a dead one between checkpoints.
@@ -1612,6 +1621,11 @@ internal static class ReviewRunner
                 receipt["threadId"] = thread;
                 receipt["sandboxDirectory"] = reviewDirectory;
                 await SaveAsync();
+                // Its replacement exists now, so the outgoing binding gives way.
+                if (boundThread is not null && !resume && !cleanupOnly)
+                {
+                    await PrThreadBindings.ClearAsync(database, repo, pr, boundThread, ct);
+                }
                 await PrThreadBindings.SetAsync(database, repo, pr, thread, ct);
             }
             else if (receipt["reviewInputId"] is null && receipt["reviewIdempotencyKey"] is null)
