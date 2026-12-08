@@ -23,6 +23,7 @@ internal sealed class ConversationListingCache(
     internal sealed record Row(
         string ThreadId,
         string? Title,
+        string? Preview,
         string? Workspace,
         string? Mode,
         string? Provider,
