@@ -13,7 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is kept, as before. Any other value also keeps every transcript; the host still starts and logs a warning naming the
   key and the accepted range. It deletes only names and kinds the transcript writer creates under each workspace's
   `.conversations` directory (a `.jsonl` file or link, an `_agents` or `_blobs` directory or link), never conversation
-  rows in the store. A workspace is swept at most once a day, after one of its conversations is written. See ADR 0021.
+  rows in the store. A workspace is swept only after one of its conversations is written: again a day after a sweep
+  that succeeded, or an hour after one that failed. See ADR `0021-transcript-retention-is-opt-in`.
 
 - **LmStreaming: a conversation delete no longer races a sandbox retire, and an abandoned one holds nothing back
   (#1001).** A retire queued while a conversation delete still reads its sandbox records used to take the sandbox out

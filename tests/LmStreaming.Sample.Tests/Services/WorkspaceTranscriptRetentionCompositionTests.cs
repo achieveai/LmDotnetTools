@@ -1,15 +1,17 @@
 using System.Net;
 using LmStreaming.Sample.Services;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Serilog.Events;
 
 namespace LmStreaming.Sample.Tests.Services;
 
 /// <summary>
-/// Transcript retention (ADR 0021) is opt-in at the composition root: <c>Program.cs</c> reads
-/// <see cref="WorkspaceTranscriptRetention.RetentionDaysKey"/>, registers the sweeper only for a positive whole
-/// number of days, and hands it to the mirror. Booted for real, because that wiring is the whole opt-in and an
-/// omission in it is silent: retention either never runs, or runs on a host that never asked for it.
+/// Transcript retention (ADR <c>0021-transcript-retention-is-opt-in</c>) is opt-in at the composition root:
+/// <c>Program.cs</c> reads <see cref="WorkspaceTranscriptRetention.RetentionDaysKey"/>, registers the sweeper only
+/// for a positive whole number of days, hands it to the mirror, and stops it when the host starts stopping.
+/// Booted for real, because that wiring is the whole opt-in and an omission in it is silent: retention either
+/// never runs, or runs on a host that never asked for it.
 /// </summary>
 public sealed class WorkspaceTranscriptRetentionCompositionTests
 {
@@ -58,6 +60,15 @@ public sealed class WorkspaceTranscriptRetentionCompositionTests
             _ = registered.Should().NotBeNull();
             _ = mirror.Retention.Should().BeSameAs(registered, "every writer the mirror creates gets this sweeper");
             _ = registered!.RetentionDays.Should().Be(expectedDays);
+
+            // The sweeper stops when the host starts stopping, not at the container's dispose, which comes only
+            // after the hosted services, a gateway this host spawned among them, have stopped. StopApplication
+            // runs the stopping callbacks before it returns, so the check is immediate. (Waiting for the loop to
+            // end would not tell the two apart: here StopApplication also ends Program's app.Run, which disposes.)
+            host.Services.GetRequiredService<IHostApplicationLifetime>().StopApplication();
+            _ = registered
+                .IsStopped.Should()
+                .BeTrue("the sweeper stops taking work as soon as the host starts stopping");
         }
 
         // The host warns before it starts serving, so the warning is in by the time its services are reachable.

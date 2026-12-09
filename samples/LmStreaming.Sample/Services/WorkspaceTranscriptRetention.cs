@@ -9,8 +9,8 @@ namespace LmStreaming.Sample.Services;
 ///     Deletes a workspace's mirrored transcripts (ADR <c>0011-workspace-transcript-files</c>) once a
 ///     conversation has written nothing to them for the retention period. Off unless
 ///     <see cref="RetentionDaysKey"/> is a positive whole number of days: a host that leaves it unset, sets it
-///     to zero or sets it to anything else (a negative number, a word) keeps every transcript forever, as ADR
-///     0011 decided. See ADR <c>0021-transcript-retention-is-opt-in</c>.
+///     to zero or sets it to anything else (a negative number, a word) keeps every transcript forever, as that
+///     ADR decided. See ADR <c>0021-transcript-retention-is-opt-in</c>.
 /// </summary>
 /// <remarks>
 ///     <para>
@@ -33,10 +33,10 @@ namespace LmStreaming.Sample.Services;
 ///     <b>It never runs on the flush path.</b> Every conversation's flush shares one drain loop, and the
 ///     first sweep of a full workspace deletes tens of thousands of files. The writer only calls
 ///     <see cref="Note"/>, after a transcript splice has committed; that records the workspace and returns.
-///     One background loop here sweeps each workspace at most once per <see cref="SweepInterval"/>, deleting
-///     at most <see cref="DefaultGroupsPerCall"/> conversations per workspace command. A workspace whose
-///     sweep is queued or running is not queued again, and its next due time counts from when that sweep
-///     finished.
+///     One background loop here sweeps the workspaces it was told about, deleting at most
+///     <see cref="DefaultGroupsPerCall"/> conversations per workspace command. A workspace whose sweep is
+///     queued or running is not queued again. Its next sweep is due <see cref="SweepInterval"/> after that
+///     sweep finished, or <see cref="RetryInterval"/> after if it failed.
 ///     </para>
 ///     <para>
 ///     <b>The script is fixed text with positional parameters, as the writer's are</b>, and it deletes only
@@ -63,8 +63,16 @@ namespace LmStreaming.Sample.Services;
 ///     Each of those names has its type checked once more first: a file or a link goes with <c>rm -f</c>,
 ///     which removes a link's own name and never follows it, and only a real directory named <c>_agents</c>
 ///     or <c>_blobs</c> goes with <c>rm -rf</c>. A name replaced by the wrong type since the listing, such as
-///     a <c>.jsonl</c> that is now a directory, is kept. A write or a replacement landing between these
-///     checks and the removal is still not seen; the accepted gap below covers it.
+///     a <c>.jsonl</c> that is now a directory, is kept. A write landing between these checks and the
+///     removal is still not seen; the accepted gap below covers it.
+///     </para>
+///     <para>
+///     <b>A replacement between the type check and <c>rm</c> stays at the writer's name.</b> In that window
+///     a swap can only make <c>rm -f</c> unlink one entry that is not a directory (<c>rm -f</c> refuses a
+///     directory, and the conversation then counts as failed), or make <c>rm -rf</c> remove a regular file,
+///     a link's own name (<c>rm -rf</c> never follows a link operand) or a directory someone moved to that
+///     name. Each of these sits at a name in the writer's grammar inside the writer's directory, which the
+///     grammar already treats as the writer's own; nothing is reached through a link.
 ///     </para>
 ///     <para>
 ///     <b>Removal is best effort, and the sweep moves on.</b> A conversation whose check fails is kept. A
@@ -75,24 +83,32 @@ namespace LmStreaming.Sample.Services;
 ///     is retried after <see cref="RetryInterval"/>.
 ///     </para>
 ///     <para>
-///     <b>It stops at an operation record the gateway still holds.</b> The SDK releases the gateway's record
-///     of each command once its output is read, and reports whether it did
+///     <b>It stops at a command whose operation record release could not be confirmed.</b> The SDK releases
+///     the gateway's record of each command once its output is read, and reports whether it did
 ///     (<see cref="SandboxCommandResult.OperationRecordReleased"/>). The gateway caps the records one session
 ///     holds (256 by default, each kept an hour once finished), and the sweep runs in a session the
-///     conversation itself writes through, for up to <see cref="MaxCallsPerSweep"/> commands. So a command
-///     whose record was not released ends the sweep as failed rather than let the sweep fill that cap.
+///     conversation itself writes through, for up to <see cref="MaxCallsPerSweep"/> commands. The check can
+///     only come after the command has taken its slot, so a sweep ends as failed at the first unconfirmed
+///     release, leaving at most one such record per sweep rather than filling that cap.
 ///     </para>
 ///     <para>
 ///     <b>Its state lives in this process.</b> The queue, the reservation of a workspace whose sweep is
 ///     queued or running, and each workspace's next due time are kept in memory, and the cursor lives only
 ///     for one sweep. A restart forgets all of it, so a workspace may be swept again at its first committed
-///     splice after the restart. Stopping the host abandons the wait for the command in flight but not the
-///     command: one the gateway already accepted runs to its end, removing at most one batch.
+///     splice after the restart.
+///     </para>
+///     <para>
+///     <b>It stops when the host starts stopping.</b> From then on no sweep is queued and no further command
+///     starts, and the wait for the command in flight is abandoned. What becomes of that command depends on
+///     the gateway. A gateway that outlives the host, one this host found already running, runs it to its
+///     end, which removes at most one batch. A gateway this host spawned (<c>SandboxGateway:AutoSpawn</c>)
+///     is stopped with the host and can end the batch part way; what is left keeps its old file times, so a
+///     later sweep removes it.
 ///     </para>
 ///     <para>
 ///     <b>Accepted gap:</b> a conversation idle for longer than the period loses its files. If it then
-///     resumes, a writer still in memory starts a new file with only what follows; a cold one rewrites the
-///     whole history from the store. The store keeps every row either way.
+///     resumes, a writer that still holds its watermark starts a new file with only the rows after it; a
+///     cold write starts at the first projected row of the history. The store keeps every row either way.
 ///     </para>
 /// </remarks>
 public sealed class WorkspaceTranscriptRetention : IDisposable
@@ -129,11 +145,12 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
     /// <summary>
     ///     <c>$1</c> transcript directory, <c>$2</c> retention days, <c>$3</c> most conversations to try,
     ///     <c>$4</c> the last short id an earlier command tried (<c>-</c> for none). Prints
-    ///     <c>stale=N deleted=M failed=F last=K</c>: N stale conversations after the cursor, M of them removed
-    ///     and F whose check or removal failed in this command, K the last short id it tried. Exits 71 when the
-    ///     directory resolves elsewhere, 73 when a listing fails, 72 when the selection breaks, and 70 on any
-    ///     other failure. Built from concatenated literals so the line endings are LF however this file is
-    ///     checked out, for the same reason as the writer's scripts.
+    ///     <c>stale=N deleted=M failed=F last=K</c>: N stale conversations after the cursor, M of them that had
+    ///     names removed and F whose check or removal failed in this command, K the last short id it tried. A
+    ///     conversation that turned fresh, or had nothing of the expected types left, is neither. Exits 71
+    ///     when the directory resolves elsewhere, 73 when a listing fails, 72 when the selection breaks, and 70
+    ///     on any other failure. Built from concatenated literals so the line endings are LF however this file
+    ///     is checked out, for the same reason as the writer's scripts.
     /// </summary>
     /// <remarks>
     ///     The selection marks the end of each stage's output (<c>~</c>, then <c>end</c>) because "no stale
@@ -154,7 +171,11 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
     ///     <c>rm -f</c>, then real directories to <c>rm -rf</c>; a name whose type no longer matches its suffix
     ///     goes to neither. Each pass prints its names straight into <c>xargs</c> rather than collecting them
     ///     in a variable, whose repeated copying would grow with the square of a conversation's names. A pass
-    ///     with no names may still run its <c>rm</c> once with none, which <c>-f</c> makes a success.
+    ///     runs only when a first look, in the main shell (a pipeline's loop runs in a subshell and cannot
+    ///     report back), found a name of its kind, so a conversation with neither kind left is counted as
+    ///     neither deleted nor failed. A name that changes type between that look and its pass can still
+    ///     leave a pass with no names; its <c>rm</c> then runs once with none, which <c>-f</c> makes a
+    ///     success.
     ///     </para>
     /// </remarks>
     private static readonly string SweepScript =
@@ -208,14 +229,26 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
         + "    recent=$(printf '%s\\n' $now | xargs -n 64 sh -c 'find \"$@\" -maxdepth 1 ! -type d -mtime -\"$0\" -print' \"$2\")"
         + " || { failed=$((failed + 1)); continue; }\n"
         + "    [ -z \"$recent\" ] || continue\n"
+        + "    f= d=\n"
+        + "    for e in $names; do\n"
+        + "      if [ -L \"$e\" ]; then f=1\n"
+        + "      elif [ -f \"$e\" ]; then case $e in *.jsonl) f=1 ;; esac\n"
+        + "      elif [ -d \"$e\" ]; then case $e in *_agents | *_blobs) d=1 ;; esac; fi\n"
+        + "      [ -z \"$f\" ] || [ -z \"$d\" ] || break\n"
+        + "    done\n"
+        + "    [ -n \"$f$d\" ] || continue\n"
         + "    ok=1\n"
-        + "    for e in $names; do\n"
-        + "      if [ -L \"$e\" ]; then printf '%s\\n' \"$e\"\n"
-        + "      elif [ -f \"$e\" ]; then case $e in *.jsonl) printf '%s\\n' \"$e\" ;; esac; fi\n"
-        + "    done | xargs -n 64 rm -f -- || ok=\n"
-        + "    for e in $names; do\n"
-        + "      if [ ! -L \"$e\" ] && [ -d \"$e\" ]; then case $e in *_agents | *_blobs) printf '%s\\n' \"$e\" ;; esac; fi\n"
-        + "    done | xargs -n 64 rm -rf -- || ok=\n"
+        + "    if [ -n \"$f\" ]; then\n"
+        + "      for e in $names; do\n"
+        + "        if [ -L \"$e\" ]; then printf '%s\\n' \"$e\"\n"
+        + "        elif [ -f \"$e\" ]; then case $e in *.jsonl) printf '%s\\n' \"$e\" ;; esac; fi\n"
+        + "      done | xargs -n 64 rm -f -- || ok=\n"
+        + "    fi\n"
+        + "    if [ -n \"$d\" ]; then\n"
+        + "      for e in $names; do\n"
+        + "        if [ ! -L \"$e\" ] && [ -d \"$e\" ]; then case $e in *_agents | *_blobs) printf '%s\\n' \"$e\" ;; esac; fi\n"
+        + "      done | xargs -n 64 rm -rf -- || ok=\n"
+        + "    fi\n"
         + "    if [ -n \"$ok\" ]; then deleted=$((deleted + 1)); else failed=$((failed + 1)); fi\n"
         + "  done\n"
         + "  [ -n \"$end\" ] || exit 72\n"
@@ -233,6 +266,8 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
     );
     private readonly CancellationTokenSource _shutdown = new();
     private readonly Task _loop;
+    private readonly CancellationTokenRegistration _onHostStopping;
+    private bool _stopped;
     private bool _disposed;
     private int _completedSweeps;
 
@@ -242,12 +277,17 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
     /// <param name="logger">Every failure reports here; nothing is thrown to a caller.</param>
     /// <param name="time">Overrides <see cref="TimeProvider.System"/>.</param>
     /// <param name="groupsPerCall">Overrides <see cref="DefaultGroupsPerCall"/>.</param>
+    /// <param name="hostStopping">
+    ///     Cancelled when the host starts stopping (<c>IHostApplicationLifetime.ApplicationStopping</c>): from
+    ///     then on no sweep is queued and no further command starts. <see cref="Dispose"/> does the same.
+    /// </param>
     public WorkspaceTranscriptRetention(
         IWorkspaceFileBrowser fileBrowser,
         int retentionDays,
         ILogger<WorkspaceTranscriptRetention> logger,
         TimeProvider? time = null,
-        int groupsPerCall = DefaultGroupsPerCall
+        int groupsPerCall = DefaultGroupsPerCall,
+        CancellationToken hostStopping = default
     )
     {
         ArgumentNullException.ThrowIfNull(fileBrowser);
@@ -262,10 +302,29 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
         _time = time ?? TimeProvider.System;
         _logger = logger;
         _loop = Task.Run(RunAsync);
+        _onHostStopping = hostStopping.Register(Stop);
     }
 
     /// <summary>The configured period, in days.</summary>
     internal int RetentionDays { get; }
+
+    /// <summary>The background loop. A test seam: it ends once the host starts stopping, or on dispose.</summary>
+    internal Task Loop => _loop;
+
+    /// <summary>
+    ///     True once intake has closed: the host started stopping, or this was disposed. A test seam: the host
+    ///     runs its stopping callbacks inside <c>StopApplication</c>, so this is true when that call returns.
+    /// </summary>
+    internal bool IsStopped
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _stopped;
+            }
+        }
+    }
 
     /// <summary>
     ///     Sweeps the loop has finished, its next due time already recorded. A test seam: it is the only
@@ -312,7 +371,7 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
         var now = _time.GetUtcNow();
         lock (_gate)
         {
-            if (_disposed || (_nextSweep.TryGetValue(workspaceId, out var due) && now < due))
+            if (_stopped || (_nextSweep.TryGetValue(workspaceId, out var due) && now < due))
             {
                 return;
             }
@@ -338,6 +397,8 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
         var finished = false;
         for (var call = 0; call < MaxCallsPerSweep && !finished; call++)
         {
+            // The host may have started stopping during the last command: start no other.
+            ct.ThrowIfCancellationRequested();
             SandboxCommandResult result;
             try
             {
@@ -403,8 +464,8 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
             if (!result.OperationRecordReleased)
             {
                 _logger.LogWarning(
-                    "Transcript retention sweep for session {SessionId} stopped because the gateway still holds a "
-                        + "command's operation record, after deleting {Deleted} idle conversations",
+                    "Transcript retention sweep for session {SessionId} stopped because a command's operation record "
+                        + "release could not be confirmed, after deleting {Deleted} idle conversations",
                     sessionId,
                     deleted
                 );
@@ -458,15 +519,9 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
             _disposed = true;
         }
 
-        _ = _queue.Writer.TryComplete();
-        try
-        {
-            _shutdown.Cancel();
-        }
-        catch (Exception)
-        {
-            // Cancel() surfaces exceptions from downstream registrations; teardown proceeds regardless.
-        }
+        // Waits for a Stop the host is running right now, so it cannot use _shutdown after the dispose below.
+        _onHostStopping.Dispose();
+        Stop();
 
         var finished = true;
         try
@@ -482,6 +537,33 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
         {
             // Only once nothing can still hold the token; see TranscriptFlushScheduler.Dispose.
             _shutdown.Dispose();
+        }
+    }
+
+    /// <summary>
+    ///     Closes intake and cancels the sweep in flight, so no sweep is queued and no command starts after
+    ///     this. Runs when the host starts stopping and from <see cref="Dispose"/>; only the first call acts.
+    /// </summary>
+    private void Stop()
+    {
+        lock (_gate)
+        {
+            if (_stopped)
+            {
+                return;
+            }
+
+            _stopped = true;
+        }
+
+        _ = _queue.Writer.TryComplete();
+        try
+        {
+            _shutdown.Cancel();
+        }
+        catch (Exception)
+        {
+            // Cancel() surfaces exceptions from downstream registrations; teardown proceeds regardless.
         }
     }
 

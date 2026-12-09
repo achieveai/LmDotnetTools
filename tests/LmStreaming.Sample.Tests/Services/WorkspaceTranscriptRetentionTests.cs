@@ -231,17 +231,20 @@ public sealed class WorkspaceTranscriptRetentionTests
             Seed(dir, "x-kkkkkkkkkk_agents/sub.jsonl", stale: true);
             Seed(dir, "x-kkkkkkkkkk_blobs/b.json", stale: true);
             Seed(dir, "y-kkkkkkkkkk.jsonl", stale: true);
+            // A second conversation whose only file will turn into a directory too.
+            Seed(dir, "z-mmmmmmmmmm.jsonl", stale: true);
             // After the listings, the transcript becomes an empty directory and the agents directory an old
             // regular file. Nothing in the group is fresh, so its check passes: only their types show that
             // those two are no longer what the writer made.
             var jsonl = Path.Combine(dir, "x-kkkkkkkkkk.jsonl");
             var agents = Path.Combine(dir, "x-kkkkkkkkkk_agents");
+            var only = Path.Combine(dir, "z-mmmmmmmmmm.jsonl");
             var stamp = Old.ToString("yyyyMMddHHmm.ss", CultureInfo.InvariantCulture);
             Shim(
                 shims,
                 "sort",
-                $"[ -d '{jsonl}' ] || {{ rm -rf '{jsonl}' '{agents}' && mkdir '{jsonl}' && : > '{agents}'"
-                    + $" && TZ=UTC0 touch -t {stamp} '{agents}'; }}"
+                $"[ -d '{jsonl}' ] || {{ rm -rf '{jsonl}' '{agents}' '{only}' && mkdir '{jsonl}' '{only}'"
+                    + $" && : > '{agents}' && TZ=UTC0 touch -t {stamp} '{agents}'; }}"
             );
             using var retention = new WorkspaceTranscriptRetention(
                 new LocalShellWorkspaceBrowser(root, shell) { CommandEnvironment = WithShims(shims) },
@@ -251,11 +254,14 @@ public sealed class WorkspaceTranscriptRetentionTests
 
             var deleted = await retention.SweepAsync("sess-local", CancellationToken.None);
 
-            // The names of the wrong type are kept, and the group's other names still go.
-            _ = deleted.Should().Be(1);
-            _ = Entries(dir).Should().BeEquivalentTo("x-kkkkkkkkkk.jsonl", "x-kkkkkkkkkk_agents");
+            // The names of the wrong type are kept, and the group's other names still go. The second
+            // conversation had nothing of its expected type left: nothing removed, so it counts as neither
+            // deleted nor failed.
+            _ = deleted.Should().Be(1, "only the conversation that had names removed counts as deleted");
+            _ = Entries(dir).Should().BeEquivalentTo("x-kkkkkkkkkk.jsonl", "x-kkkkkkkkkk_agents", "z-mmmmmmmmmm.jsonl");
             _ = Directory.Exists(jsonl).Should().BeTrue();
             _ = File.Exists(agents).Should().BeTrue();
+            _ = Directory.Exists(only).Should().BeTrue();
         }
         finally
         {
@@ -391,14 +397,20 @@ public sealed class WorkspaceTranscriptRetentionTests
         try
         {
             var dir = Path.Combine(root, ConversationTranscriptWriter.TranscriptDirectory);
-            // One idle conversation retitled a hundred times: more names than one call may take.
+            // One idle conversation retitled a hundred times, leaving seventy old sidecar directories: more
+            // files, and more directories, than one call may take.
             for (var i = 0; i < 100; i++)
             {
                 Seed(dir, $"r{i:D3}-kkkkkkkkkk.jsonl", stale: true);
             }
 
+            for (var i = 0; i < 70; i++)
+            {
+                Seed(dir, $"r{i:D3}-kkkkkkkkkk_blobs/b.json", stale: true);
+            }
+
             // Each shim records how many names it was handed: find's leading path operands (the listings
-            // pass "." and record nothing), and every name rm gets.
+            // pass "." and record nothing), and every name rm gets, as "rmr" when it removes recursively.
             var log = Path.Combine(shims, "operands.log");
             Shim(
                 shims,
@@ -409,7 +421,8 @@ public sealed class WorkspaceTranscriptRetentionTests
             Shim(
                 shims,
                 "rm",
-                "n=0; for a in \"$@\"; do case $a in ./*) n=$((n + 1)) ;; esac; done; " + $"echo \"rm $n\" >> '{log}'"
+                "n=0 r=; for a in \"$@\"; do case $a in ./*) n=$((n + 1)) ;; -rf) r=r ;; esac; done; "
+                    + $"echo \"rm$r $n\" >> '{log}'"
             );
             using var retention = new WorkspaceTranscriptRetention(
                 new LocalShellWorkspaceBrowser(root, shell) { CommandEnvironment = WithShims(shims) },
@@ -425,12 +438,12 @@ public sealed class WorkspaceTranscriptRetentionTests
                 .Select(line => line.Split(' '))
                 .Select(parts => (Tool: parts[0], Names: int.Parse(parts[1], CultureInfo.InvariantCulture)))
                 .ToList();
-            foreach (var tool in new[] { "find", "rm" })
+            foreach (var (tool, expected) in new[] { ("find", 170), ("rm", 100), ("rmr", 70) })
             {
                 var names = calls.Where(call => call.Tool == tool).Select(call => call.Names).ToList();
-                _ = names.Should().HaveCountGreaterThan(1, "a hundred names take more than one {0} call", tool);
+                _ = names.Should().HaveCountGreaterThan(1, "{0} names take more than one {1} call", expected, tool);
                 _ = names.Should().OnlyContain(count => count <= 64, "no {0} call takes more than 64 names", tool);
-                _ = names.Sum().Should().Be(100, "every name reaches {0} once", tool);
+                _ = names.Sum().Should().Be(expected, "every name reaches {0} once", tool);
             }
         }
         finally
@@ -718,7 +731,54 @@ public sealed class WorkspaceTranscriptRetentionTests
             .Should()
             .ContainSingle()
             .Which.Message.Should()
-            .Contain("operation record");
+            .Contain("operation record release could not be confirmed");
+    }
+
+    [Fact]
+    public async Task Once_the_host_starts_stopping_no_further_command_starts_and_no_sweep_is_queued()
+    {
+        using var hostStopping = new CancellationTokenSource();
+        using var stopped = new SemaphoreSlim(0);
+        var sweeps = new FakeFileBrowser();
+        var batches = new Queue<string>([
+            "stale=3 deleted=1 failed=0 last=aaaaaaaaaa",
+            "stale=2 deleted=1 failed=0 last=bbbbbbbbbb",
+            "stale=1 deleted=1 failed=0 last=cccccccccc",
+        ]);
+        // The host starts stopping while the first of three batches runs, and that command still completes.
+        sweeps.ExecuteHandler = command =>
+        {
+            hostStopping.Cancel();
+            _ = stopped.Release();
+            return sweeps.ExecResult with { StandardOutput = batches.TryDequeue(out var batch) ? batch : NothingStale };
+        };
+        var retention = new WorkspaceTranscriptRetention(
+            sweeps,
+            14,
+            NullLogger<WorkspaceTranscriptRetention>.Instance,
+            groupsPerCall: 1,
+            hostStopping: hostStopping.Token
+        );
+        try
+        {
+            retention.Note(WorkspaceId, "sess-1");
+            _ = (await stopped.WaitAsync(TimeSpan.FromSeconds(10))).Should().BeTrue("the first batch should run");
+            retention.Note("ws-after-stop", "sess-after-stop");
+
+            // Not disposed: the host stopping alone ends the loop.
+            _ = (await Task.WhenAny(retention.Loop, Task.Delay(TimeSpan.FromSeconds(10))))
+                .Should()
+                .BeSameAs(retention.Loop, "the loop ends once the host starts stopping");
+            _ = sweeps
+                .CommandSessions.Should()
+                .ContainSingle("no batch starts after the host starts stopping, and no sweep is queued")
+                .Which.Should()
+                .Be("sess-1");
+        }
+        finally
+        {
+            retention.Dispose();
+        }
     }
 
     [Theory]

@@ -328,7 +328,8 @@ try
     // TranscriptMirror:RetentionDays is a positive whole number; unset or zero, every transcript is kept, as
     // ADR 0011-workspace-transcript-files decided. A value that is not a whole number leaves it off rather than
     // stopping the host, and warns once the host's logger exists (after Build). Registered only when on, so the
-    // mirror's lookup finds none.
+    // mirror's lookup finds none. It stops taking work when the host starts stopping, before the hosted services
+    // stop, a gateway this host spawned among them.
     var transcriptRetentionSettingInvalid = !WorkspaceTranscriptRetention.TryParseRetentionDays(
         builder.Configuration[WorkspaceTranscriptRetention.RetentionDaysKey],
         out var transcriptRetentionDays
@@ -338,7 +339,8 @@ try
         _ = builder.Services.AddSingleton(sp => new WorkspaceTranscriptRetention(
             sp.GetRequiredService<IWorkspaceFileBrowser>(),
             transcriptRetentionDays,
-            sp.GetRequiredService<ILogger<WorkspaceTranscriptRetention>>()
+            sp.GetRequiredService<ILogger<WorkspaceTranscriptRetention>>(),
+            hostStopping: sp.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping
         ));
     }
 
