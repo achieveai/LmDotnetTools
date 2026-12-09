@@ -1331,6 +1331,73 @@ public class MultiTurnAgentPoolTests
         pool.ActiveAgentCount.Should().Be(1);
     }
 
+    /// <summary>
+    /// A caller that has stopped waiting (its <c>abandonedBeforeCreate</c> token is cancelled) starts no build, since
+    /// nobody would wait for the sandbox create it makes. It still gets an agent that is already pooled: the token
+    /// only stops a build from starting.
+    /// </summary>
+    [Fact]
+    public async Task GetOrCreateAgent_StartsNoBuildForACallerThatGaveUp_ButStillHandsItAPooledAgent()
+    {
+        const string ThreadId = "thread-caller-gave-up";
+        var builds = 0;
+        await using var pool = new MultiTurnAgentPool(
+            context =>
+            {
+                builds++;
+                return new MultiTurnAgentPool.AgentCreationResult(new FakeMultiTurnAgent(context.ThreadId));
+            },
+            providerRegistry: null,
+            conversationStore: null,
+            NullLogger<MultiTurnAgentPool>.Instance
+        );
+        var mode = SystemChatModes.GetById(SystemChatModes.DefaultModeId)!;
+        using var gaveUp = new CancellationTokenSource();
+        await gaveUp.CancelAsync();
+        IMultiTurnAgent GetForCallerThatGaveUp() =>
+            pool.GetOrCreateAgent(ThreadId, mode, null, null, abandonedBeforeCreate: gaveUp.Token);
+
+        FluentActions.Invoking(GetForCallerThatGaveUp).Should().Throw<OperationCanceledException>();
+        builds.Should().Be(0);
+        pool.HasAgent(ThreadId).Should().BeFalse();
+
+        var pooled = pool.GetOrCreateAgent(ThreadId, mode);
+        GetForCallerThatGaveUp().Should().BeSameAs(pooled);
+        builds.Should().Be(1);
+    }
+
+    /// <summary>
+    /// The token-taking overloads were added beside the shipped ones, not in their place, so code compiled against the
+    /// shipped signatures still binds.
+    /// </summary>
+    [Fact]
+    public void The_shipped_GetOrCreateAgent_and_TryReleaseIdleAgentAsync_signatures_still_exist()
+    {
+        var getOrCreate = typeof(MultiTurnAgentPool).GetMethod(
+            nameof(MultiTurnAgentPool.GetOrCreateAgent),
+            [
+                typeof(string),
+                typeof(AgentProfile),
+                typeof(string),
+                typeof(string),
+                typeof(string),
+                typeof(SandboxCredential),
+                typeof(string),
+            ]
+        );
+        var release = typeof(MultiTurnAgentPool).GetMethod(
+            nameof(MultiTurnAgentPool.TryReleaseIdleAgentAsync),
+            [typeof(string), typeof(MultiTurnAgentPool.AgentHandoffState)]
+        );
+
+        getOrCreate.Should().NotBeNull("the shipped seven-argument GetOrCreateAgent must stay");
+        getOrCreate!.IsPublic.Should().BeTrue();
+        getOrCreate.ReturnType.Should().Be<IMultiTurnAgent>();
+        release.Should().NotBeNull("the shipped two-argument TryReleaseIdleAgentAsync must stay");
+        release!.IsPublic.Should().BeTrue();
+        release.ReturnType.Should().Be<ValueTask<MultiTurnAgentPool.AgentReleaseOutcome>>();
+    }
+
     // No timeout of its own: the workspace write is the same fire-and-forget metadata write as every
     // other property, so it inherits WaitForPersistedPropertyAsync's budget. Restating one here is how
     // this call site kept its 1s while the shared default was raised to 5s for #343 starvation.

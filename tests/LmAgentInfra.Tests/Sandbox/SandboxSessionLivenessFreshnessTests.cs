@@ -14,7 +14,8 @@ namespace AchieveAi.LmDotnetTools.LmAgentInfra.Tests.Sandbox;
 /// workspace-agent session acquisition — once per turn, blocking a thread-pool thread under the
 /// sync-over-async call site — asks a question whose answer was already known seconds ago. These tests
 /// fix both edges of the window: inside it no round-trip happens at all, past it the probe runs again,
-/// and nothing about what a probe DOES when it fails changes.
+/// and nothing about what a probe DOES when it fails changes. The same gateway also counts creates, which
+/// pins that a caller that gave up never starts one.
 /// </remarks>
 public class SandboxSessionLivenessFreshnessTests
 {
@@ -134,10 +135,79 @@ public class SandboxSessionLivenessFreshnessTests
     }
 
     /// <summary>
+    /// A caller that gives up while an evicted session is being recreated (a REST turn past its deadline) starts no
+    /// create: nobody would wait for it. A session already cached is still handed to a caller that gave up, and the
+    /// emptied slot is left for the next live caller to fill.
+    /// </summary>
+    [Fact]
+    public async Task GetOrCreateLiveSession_ACallerThatGaveUpBeforeTheRecreate_StartsNoCreate()
+    {
+        var clock = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
+        using var gaveUp = new CancellationTokenSource();
+        await using var registry = CreateRegistry(
+            out var gateway,
+            clock,
+            // The caller's deadline passes while the recreate re-reads the workspace, which ignores the token.
+            reloadWorkspaceRef: async (_, _) =>
+            {
+                await gaveUp.CancelAsync();
+                return null;
+            }
+        );
+
+        _ = await registry.GetOrCreateLiveSessionAsync();
+        var cached = await registry.GetOrCreateSessionAsync(
+            new WorkspaceRef(SandboxSessionRegistry.DefaultWorkspaceId),
+            new CancellationToken(true)
+        );
+        cached.SessionId.Should().Be("sess-1", "a cached session is shared, so a cancelled token never refuses it");
+
+        gateway.Evict("sess-1");
+        clock.Advance(PastTheWindow);
+
+        await FluentActions
+            .Awaiting(() => registry.GetOrCreateLiveSessionAsync(ct: gaveUp.Token))
+            .Should()
+            .ThrowAsync<OperationCanceledException>();
+        gateway.Creates.Should().Be(1, "the evicted slot is not refilled for a caller that gave up");
+
+        var recreated = await registry.GetOrCreateLiveSessionAsync();
+        recreated.SessionId.Should().Be("sess-2", "the next live caller recreates into the slot left empty");
+        gateway.Creates.Should().Be(2);
+    }
+
+    /// <summary>
+    /// With nothing cached, a caller whose token is already cancelled starts no create, in a workspace's shared
+    /// sandbox and in a conversation's dedicated one alike, and leaves the slot empty for the next caller.
+    /// </summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("thread-dedicated")]
+    public async Task GetOrCreateSession_WithNothingCached_StartsNoCreateForACallerThatGaveUp(string? ownerThreadId)
+    {
+        await using var registry = CreateRegistry(out var gateway, new ManualTimeProvider(DateTimeOffset.UnixEpoch));
+        var workspace = new WorkspaceRef("workspace-1", OwnerThreadId: ownerThreadId);
+
+        await FluentActions
+            .Awaiting(() => registry.GetOrCreateSessionAsync(workspace, new CancellationToken(true)))
+            .Should()
+            .ThrowAsync<OperationCanceledException>();
+        gateway.Creates.Should().Be(0);
+
+        var created = await registry.GetOrCreateSessionAsync(workspace);
+        created.SessionId.Should().Be("sess-1");
+        gateway.Creates.Should().Be(1);
+    }
+
+    /// <summary>
     /// Builds a registry over <see cref="FakeGateway"/> with the test's clock behind the freshness
     /// window.
     /// </summary>
-    private static SandboxSessionRegistry CreateRegistry(out FakeGateway gateway, TimeProvider clock)
+    private static SandboxSessionRegistry CreateRegistry(
+        out FakeGateway gateway,
+        TimeProvider clock,
+        Func<string, CancellationToken, Task<WorkspaceRef?>>? reloadWorkspaceRef = null
+    )
     {
         var fake = new FakeGateway();
         gateway = fake;
@@ -165,6 +235,7 @@ public class SandboxSessionLivenessFreshnessTests
                 Path.Combine(Path.GetTempPath(), "lmagentinfra-test-secrets", Guid.NewGuid().ToString("N")),
                 NullLogger<SessionSecretStore>.Instance
             ),
+            reloadWorkspaceRef: reloadWorkspaceRef,
             timeProvider: clock
         );
     }
