@@ -379,6 +379,69 @@ public sealed class ReviewdOperatorOutputTests : IDisposable
         }
     }
 
+    // The runner refuses a PR whose bound conversation an access-enforcing host no longer lists, and names this command.
+    // It clears the binding only while it names the given conversation and prints whether it did, so a mistyped
+    // conversation or a binding that moved on is left alone, and a repeat removes nothing. A database that does not
+    // exist is an error, not a new empty one.
+    [Fact]
+    public async Task Unbind_thread_clears_a_binding_only_while_it_names_the_given_conversation()
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"reviewd-unbind-{Guid.NewGuid():N}.db");
+        var repo = PrCommands.ParseRepo(Nova);
+        using var config = new ReviewdConfig(new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build());
+        async Task<JsonObject> UnbindAsync(string thread, string db)
+        {
+            _out.GetStringBuilder().Clear();
+            (
+                await PrCommands.RunAsync(
+                    CliOptions.Parse([
+                        "pr",
+                        "unbind-thread",
+                        "--repo",
+                        Nova,
+                        "--pr",
+                        "17",
+                        "--thread",
+                        thread,
+                        "--db",
+                        db,
+                    ]),
+                    config,
+                    CancellationToken.None
+                )
+            )
+                .Should()
+                .Be(0);
+            return JsonNode.Parse(LastLine(_out))!.AsObject();
+        }
+        try
+        {
+            await PrThreadBindings.SetAsync(database, repo, "17", "gone", CancellationToken.None);
+
+            var mistyped = await UnbindAsync("other", database);
+            mistyped["removed"]!.GetValue<bool>().Should().BeFalse();
+            (await PrThreadBindings.GetAsync(database, repo, "17", CancellationToken.None)).Should().Be("gone");
+
+            var cleared = await UnbindAsync("gone", database);
+            cleared
+                .ToJsonString()
+                .Should()
+                .Be($$"""{"repository":"{{repo.DisplayName}}","prId":"17","threadId":"gone","removed":true}""");
+            (await PrThreadBindings.GetAsync(database, repo, "17", CancellationToken.None)).Should().BeNull();
+            (await UnbindAsync("gone", database))["removed"]!.GetValue<bool>().Should().BeFalse();
+
+            var missing = Path.Combine(Path.GetTempPath(), $"reviewd-unbind-missing-{Guid.NewGuid():N}.db");
+            var unbindMissing = () => UnbindAsync("gone", missing);
+            _ = await unbindMissing.Should().ThrowAsync<SqliteException>();
+            File.Exists(missing).Should().BeFalse();
+        }
+        finally
+        {
+            ReviewdSqlitePools.Clear(database);
+            File.Delete(database);
+        }
+    }
+
     // A lapsed claim on slot for pr, whose attempt is at stage.
     private static async Task<string> SeedAsync(
         SqliteConnection connection,

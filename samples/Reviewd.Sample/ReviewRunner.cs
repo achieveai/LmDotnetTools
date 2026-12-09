@@ -578,6 +578,10 @@ internal static class ReviewRunner
     // the kit's slot and index locks.
     internal const string CommitReplay = "commitReplayOperationId";
 
+    // The attempt field naming every conversation it sent a review or confirmation into, carried across the retries of
+    // one reset (see SentThreads).
+    internal const string SentThreadsKey = "sentThreads";
+
     // The gateway refused to admit the operation at its record or concurrency limit, so it never ran.
     internal static bool RefusedAtCapacity(Exception failure) =>
         failure
@@ -1066,11 +1070,15 @@ internal static class ReviewRunner
         // Replacing another app's conversation would start a second review of the PR beside it, so an enforcing host
         // stops the review here, before the claim: the binding stays and nothing is sent. It is a refused admission, not
         // a failed launch: it says nothing about the slot, so the batch does not count it toward holding the lane.
+        // Every selection refuses it again until an operator who knows the conversation is gone clears the binding.
         if (goneThread is not null && !goneServed && await client.IsAccessEnforcedAsync(ct))
         {
             throw new ReviewNotAdmittedException(
                 "The review host enforces access, so it answers another app's conversation like a deleted one; "
-                    + $"the bound conversation {goneThread} is kept and nothing was sent."
+                    + $"the bound conversation {goneThread} is kept and nothing was sent. If it is gone, clear the "
+                    + $"binding with `reviewd pr unbind-thread --repo {FinishCommitCommand.Quote(repo.DisplayName)} "
+                    + $"--pr {FinishCommitCommand.Quote(pr)} --thread {FinishCommitCommand.Quote(goneThread)} "
+                    + $"--db {FinishCommitCommand.Quote(database)}`; the next run then reviews the PR as unbound."
             );
         }
         // Durable, cross-run reuse: when this pending db has no local binding (a fresh/next batch), the host itself
@@ -1138,11 +1146,13 @@ internal static class ReviewRunner
         // The reaper resets a review that stopped before its publication was verified, and the PR is admitted again
         // (Kay9: review it again rather than skip it until a new push). The retry continues the reset's own
         // conversation, or, when that one predates headless provisioning and was passed over, a new headless one. A
-        // reset conversation the host no longer lists is replaced like a passed-over one.
+        // reset conversation the host no longer lists is replaced like a passed-over one. A shadow run set its binding
+        // aside above, so the binding is a candidate of its own: a shadow retry of a reset then keeps the reset's mark,
+        // and a refusal at prepare releases with it rather than block the head until a new push.
         var resetThread =
             resume || cleanupOnly || attempt is null
                 ? null
-                : new[] { thread, questionThread, goneThread }.FirstOrDefault(candidate =>
+                : new[] { thread, questionThread, goneThread, boundThread }.FirstOrDefault(candidate =>
                     candidate is not null
                     && PrSelection.IsResetForRetry(
                         JsonSerializer.SerializeToElement(attempt),
@@ -1193,13 +1203,16 @@ internal static class ReviewRunner
             {
                 var transcript = await client.GetConversationTranscriptAsync(candidate, ct);
                 // Our own reset review of this head is the one exception: it is told to post only what is missing.
-                // That is any conversation the reset attempt names, as a retry's own may never have been stamped for
-                // this head.
+                // That is a conversation the reset attempt names, as a retry's own may never have been stamped for this
+                // head, and only one it, or an earlier retry of it, sent a review into. A run stopped before its
+                // replacement existed names its outgoing conversation too without ever sending there, and another
+                // database may have reviewed this head in it since.
                 if (
                     ReviewedHead(transcript, liveHead)
                     && !(
                         retryOfReset
                         && PrSelection.IsResetForRetry(JsonSerializer.SerializeToElement(attempt), candidate, liveHead)
+                        && SentThreads(attempt).Contains(candidate)
                     )
                 )
                 {
@@ -1508,6 +1521,12 @@ internal static class ReviewRunner
                 receipt["resetThreadId"] = passedOver;
             }
         }
+        // Every fresh receipt records the conversations it sends into (SendAndWaitAsync). A retry of a reset starts from
+        // those the reset, and each earlier retry of it, sent into: the duplicate-review guard above waives this head's
+        // review only in one of those.
+        receipt[SentThreadsKey] = new JsonArray([
+            .. SentThreads(retryOfReset ? attempt : null).Select(sentInto => JsonValue.Create(sentInto)),
+        ]);
         // A binding still outgoing (lost, passed over, or set aside by a shadow run) is named too, so a run stopped
         // before its replacement exists is offered again as the reset retry it becomes once the reaper resets it,
         // rather than waiting for a push behind a binding no attempt claims. A prepare refusal releases its slot
@@ -1557,10 +1576,12 @@ internal static class ReviewRunner
         // exists. A headless match exists already, so it takes the binding at the claim. A conversation still to be
         // provisioned takes it below; until then the binding stays, so a refusal at prepare leaves the next run the
         // outgoing thread and its reset mark rather than a title match it must not adopt.
+        // Either way the move is one write (PrThreadBindings.ReplaceAsync), so a stop part way leaves the outgoing
+        // binding, never none: an unbound PR takes the title fallback, which can match another repository's
+        // conversation.
         if (boundThread is not null && thread is not null && boundThread != thread && !resume && !cleanupOnly)
         {
-            await PrThreadBindings.ClearAsync(database, repo, pr, boundThread, ct);
-            await PrThreadBindings.SetAsync(database, repo, pr, thread, ct);
+            await PrThreadBindings.ReplaceAsync(database, repo, pr, boundThread, thread, ct);
         }
         // A model turn can outlast the lease window, so renew the lease on every wait poll too; otherwise
         // the reaper mistakes a live review for a dead one between checkpoints.
@@ -1630,12 +1651,15 @@ internal static class ReviewRunner
                 receipt["threadId"] = thread;
                 receipt["sandboxDirectory"] = reviewDirectory;
                 await SaveAsync();
-                // Its replacement exists now, so the outgoing binding gives way.
+                // Its replacement exists now, so the outgoing binding gives way to it, in one write.
                 if (boundThread is not null && !resume && !cleanupOnly)
                 {
-                    await PrThreadBindings.ClearAsync(database, repo, pr, boundThread, ct);
+                    await PrThreadBindings.ReplaceAsync(database, repo, pr, boundThread, thread, ct);
                 }
-                await PrThreadBindings.SetAsync(database, repo, pr, thread, ct);
+                else
+                {
+                    await PrThreadBindings.SetAsync(database, repo, pr, thread, ct);
+                }
             }
             else if (receipt["reviewInputId"] is null && receipt["reviewIdempotencyKey"] is null)
             {
@@ -2343,6 +2367,19 @@ internal static class ReviewRunner
 
             var idempotency = "reviewd-" + Guid.NewGuid().ToString("N");
             receipt[phase + "IdempotencyKey"] = idempotency;
+            // Recorded with the key, before the send: a send whose answer is lost may still have landed. A retry of
+            // this attempt's reset carries it, and may read this head's review in this conversation as its own. An
+            // attempt saved before sends were recorded starts from what it shows of them.
+            if (receipt[SentThreadsKey] is not JsonArray sentThreads)
+            {
+                receipt[SentThreadsKey] = sentThreads = new JsonArray([
+                    .. SentThreads(receipt).Select(sentInto => JsonValue.Create(sentInto)),
+                ]);
+            }
+            if (!sentThreads.Any(sent => sent?.GetValue<string>() == thread))
+            {
+                sentThreads.Add(JsonValue.Create(thread));
+            }
             receipt["stage"] = phase + "-send-pending";
             await SaveAsync();
             string input;
@@ -2435,6 +2472,41 @@ internal static class ReviewRunner
             prompted |= user && entry.Body.Contains(head, StringComparison.Ordinal);
         }
         return false;
+    }
+
+    /// <summary>
+    ///     The conversations <paramref name="attempt"/>, or an earlier retry of the reset it retries, sent a review or
+    ///     confirmation into. Each send is recorded before it goes out (<see cref="SentThreadsKey"/>), so one whose
+    ///     answer was lost still counts. A send into its own thread also shows by its review's idempotency key or input
+    ///     id, which were saved before the send too.
+    /// </summary>
+    internal static IReadOnlySet<string> SentThreads(JsonNode? attempt)
+    {
+        var sent = new SortedSet<string>(StringComparer.Ordinal);
+        if (attempt?[SentThreadsKey] is JsonArray recorded)
+        {
+            foreach (var thread in recorded)
+            {
+                if (thread?.GetValue<string>() is { Length: > 0 } sentInto)
+                {
+                    _ = sent.Add(sentInto);
+                }
+            }
+        }
+        // An attempt saved before sends were recorded names its reset conversation, which a retry passed over after
+        // the reset sent there, as before: such an attempt keeps the waiver it had then.
+        else if (attempt?["resetThreadId"]?.GetValue<string>() is { Length: > 0 } passedOver)
+        {
+            _ = sent.Add(passedOver);
+        }
+        if (
+            attempt?["threadId"]?.GetValue<string>() is { Length: > 0 } own
+            && (attempt["reviewIdempotencyKey"] is not null || attempt["reviewInputId"] is not null)
+        )
+        {
+            _ = sent.Add(own);
+        }
+        return sent;
     }
 
     /// <summary>The exact admitted input that an owned running attempt can reconcile after PR closure.</summary>
