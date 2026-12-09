@@ -1,4 +1,4 @@
-import { ref, computed } from 'vue';
+import { ref, computed, toRaw } from 'vue';
 import type {
   Message,
   TextMessage,
@@ -58,6 +58,14 @@ import {
 import { logger } from '@/utils';
 
 const log = logger.forComponent('useChat');
+
+/**
+ * The error code the server sends when it refuses a new prompt because its transcript store is not
+ * saving (`TranscriptStoreUnresponsiveException`, #1038). The only code that is not terminal: the
+ * server keeps the socket open, a run already on it goes on streaming, and the next prompt is taken
+ * once the store has caught up.
+ */
+const TRANSCRIPT_STORE_UNRESPONSIVE = 'transcript_store_unresponsive';
 
 /**
  * The WebSocket client module, imported once. Every socket operation below needs it and `import()`
@@ -397,6 +405,7 @@ export function useChat(options: UseChatOptions = {}) {
      * The server sent a structured error frame (an `onError` carrying a `code`). That is terminal
      * for the run — the banner is the answer — so the close that follows must not be recovered from.
      * Distinct from `closedByClient`: a code-less transport error is only the SYMPTOM of a drop.
+     * One code is not terminal: see `TRANSCRIPT_STORE_UNRESPONSIVE`.
      */
     terminalError: boolean;
     /**
@@ -409,6 +418,12 @@ export function useChat(options: UseChatOptions = {}) {
   }
   let activeSocketState: StreamSocketState | null = null;
   let socketSequence = 0;
+
+  /**
+   * Prompts sent while a run was already streaming. Only one that was not can undo the send's
+   * optimistic start when the server refuses it (see `refuseNewestSend`).
+   */
+  const sentDuringARun = new WeakSet<InternalChatMessage>();
 
   /**
    * The in-place history fill started by a `replay_truncated` advisory, and the frames that arrived
@@ -1324,8 +1339,9 @@ export function useChat(options: UseChatOptions = {}) {
     // Deliberately NOT invalidate(): that would also abandon a recovery still legitimately running.
     resyncCoordinator.resetAttempts();
     isSending.value = true;
-    
+
     // Only set isLoading if not already streaming (backward compatibility)
+    const runWasStreaming = isLoading.value;
     if (!isLoading.value) {
       isLoading.value = true;
     }
@@ -1350,6 +1366,7 @@ export function useChat(options: UseChatOptions = {}) {
     };
 
     // Add to pending queue
+    if (runWasStreaming) sentDuringARun.add(userMessage);
     pendingMessages.value.push(userMessage);
     log.debug('Added message to pending queue', { tempId, text: displayText.substring(0, 50) });
 
@@ -1461,6 +1478,25 @@ export function useChat(options: UseChatOptions = {}) {
     // so a request bearing a new id is a genuinely new drop — including the replacement socket that
     // dies while the very recovery which created it is still running.
     void resyncCoordinator.request(socketState.threadId, socketState.epoch, reason, socketState.id);
+  }
+
+  /**
+   * The server refused the newest prompt because its transcript store is not saving (#1038), and kept
+   * the socket open. The refused prompt starts no run, so it leaves the queue: the next run's
+   * `run_assignment` would otherwise take it as that run's input. The server answers frames in order
+   * and keeps refusing until the store has caught up, so the refused prompt is the newest one queued.
+   * A run already streaming goes on; with none, the send's optimistic start is undone, and the socket
+   * again carries no run, so a later close is not a drop to recover from.
+   */
+  function refuseNewestSend(socketState: StreamSocketState, message: string): void {
+    error.value = message;
+    const refused = pendingMessages.value[pendingMessages.value.length - 1];
+    if (!refused) return;
+    pendingMessages.value = pendingMessages.value.filter((msg) => msg !== refused);
+    // The queue is reactive, so it hands back a proxy of the message `sendMessage` recorded.
+    if (sentDuringARun.has(toRaw(refused))) return;
+    socketState.doneReceived = true;
+    isLoading.value = false;
   }
 
   /**
@@ -1683,6 +1719,11 @@ export function useChat(options: UseChatOptions = {}) {
       },
       onError: async (error, code) => {
         log.error('WebSocket error', { error, code });
+        if (code === TRANSCRIPT_STORE_UNRESPONSIVE) {
+          // Not terminal and not a drop: only the prompt was refused. Same live-socket guard as below.
+          if (activeSocketState === socketState && !socketState.resyncRequested) refuseNewestSend(socketState, error);
+          return;
+        }
         // A `code` means the SERVER sent a structured error frame: the run is over and the banner is
         // the answer, so the close that follows must not be recovered from. A code-less error is a
         // TRANSPORT failure — merely the first half of an abnormal drop that onClose recovers from.
