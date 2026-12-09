@@ -163,6 +163,18 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     // A wait for issued saves that ran out of budget, kept until it finishes. Every row issued since is
     // saved behind it, so waiting again while it is unfinished cannot succeed sooner.
     private Task? _expiredSaveWait;
+
+    // Backs MaxUnsavedRows.
+    private int _maxUnsavedRows = DefaultMaxUnsavedRows;
+
+    // True from the send that found MaxUnsavedRows rows unsaved until the last unsaved row is saved: new input
+    // is refused for that whole stretch, not just while the count is at the limit, so the store catches up
+    // before more is accepted (#1038). Guarded by _issuedSaves.
+    private bool _storeBacklogged;
+
+    // Counts backlog episodes, so a retry loop left over from an episode that ended stops rather than run
+    // alongside the next one's. Guarded by _issuedSaves.
+    private long _backlogEpisode;
     private volatile bool _isDisposed;
 
     // The single teardown every DisposeAsync caller awaits. Assigned under _replayLock together with
@@ -672,19 +684,160 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
 
         // Registered after the add, so a save that finished in between is still removed.
         _ = save.ContinueWith(
-            static (done, state) =>
-            {
-                var issued = (HashSet<Task>)state!;
-                lock (issued)
-                {
-                    _ = issued.Remove(done);
-                }
-            },
-            _issuedSaves,
+            static (done, state) => ((MultiTurnAgentBase)state!).ForgetIssuedSave(done),
+            this,
             CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously,
             TaskScheduler.Default
         );
+    }
+
+    private void ForgetIssuedSave(Task save)
+    {
+        bool caughtUp;
+        lock (_issuedSaves)
+        {
+            _ = _issuedSaves.Remove(save);
+            caughtUp = _storeBacklogged && _issuedSaves.Count == 0;
+            if (caughtUp)
+            {
+                _storeBacklogged = false;
+            }
+        }
+
+        if (caughtUp)
+        {
+            Logger.LogInformation(
+                "Thread {ThreadId} accepts input again: every transcript row waiting to be saved is saved",
+                ThreadId
+            );
+        }
+    }
+
+    /// <summary>The default for <see cref="MaxUnsavedRows"/>.</summary>
+    public const int DefaultMaxUnsavedRows = 200;
+
+    /// <summary>
+    /// How many transcript rows may be waiting to be saved before this agent refuses new input with a
+    /// <see cref="TranscriptStoreUnresponsiveException"/> (#1038). Defaults to <see cref="DefaultMaxUnsavedRows"/>.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Rows are saved one at a time, in order, and none is ever dropped, so a store that stops answering keeps
+    /// every later row queued in memory. Refusing new input is what bounds that queue: the run in progress
+    /// finishes, its rows stay queued in order, and once the store has saved all of them the agent accepts
+    /// input again by itself. Once refusing, it keeps refusing until every waiting row is saved, not just until
+    /// the count dips below the limit, and meanwhile it asks for those rows every few seconds, so rows a store
+    /// refused, rather than held, are tried again once it recovers.
+    /// </para>
+    /// <para>
+    /// A healthy store keeps this count near zero: a row waits only for the rows ahead of it. A run issues its
+    /// input, its answer, its usage and two rows per tool call, so a run of twenty tool calls issues about 45.
+    /// The default lets a store that is briefly slow fall several such runs behind without refusing anyone,
+    /// and still stops taking input within a few turns of a store that has stopped answering. The run in
+    /// progress is not cut short, so one long run can take the queue past the limit; what the limit stops is
+    /// every later input adding more.
+    /// </para>
+    /// <para>
+    /// Only <c>SendAsync</c> and <c>TrySendAsync</c> are refused, before anything about the input is recorded
+    /// or announced. The loop's own resumes of work it already accepted are not: refusing them would strand
+    /// that work, not shorten the queue.
+    /// </para>
+    /// </remarks>
+    /// <exception cref="ArgumentOutOfRangeException">The value is less than 1.</exception>
+    public int MaxUnsavedRows
+    {
+        get => Volatile.Read(ref _maxUnsavedRows);
+        set
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(value, 1);
+            Volatile.Write(ref _maxUnsavedRows, value);
+        }
+    }
+
+    /// <summary>
+    /// Refuses new input while the store is behind by <see cref="MaxUnsavedRows"/> rows, from then until it has
+    /// saved every waiting row (#1038). Called by both send paths before anything about the input is recorded.
+    /// </summary>
+    private void ThrowIfStoreBacklogged()
+    {
+        var limit = MaxUnsavedRows;
+        int unsaved;
+        var episode = 0L;
+        lock (_issuedSaves)
+        {
+            unsaved = _issuedSaves.Count;
+            if (!_storeBacklogged && unsaved < limit)
+            {
+                return;
+            }
+
+            if (!_storeBacklogged)
+            {
+                _storeBacklogged = true;
+                episode = ++_backlogEpisode;
+            }
+        }
+
+        if (episode != 0)
+        {
+            Logger.LogError(
+                "Thread {ThreadId} refuses new input: {UnsavedRows} transcript rows are waiting to be saved (limit {Limit}) and the conversation store is not saving them",
+                ThreadId,
+                unsaved,
+                limit
+            );
+            _ = RetryWhileBackloggedAsync(episode);
+        }
+
+        throw new TranscriptStoreUnresponsiveException(ThreadId, unsaved, limit);
+    }
+
+    /// <summary>
+    /// How often a backlog episode asks for its waiting rows again, measured on <see cref="SaveWaitClock"/>.
+    /// </summary>
+    internal TimeSpan BacklogRetryInterval { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Asks for the waiting rows every <see cref="BacklogRetryInterval"/> until the episode ends. A store that
+    /// answers late needs none of this, but a row a store refused is tried again only when something asks for
+    /// the rows (see <c>OrderedRowSaver</c>), and once input is refused nothing else will: without this, a store
+    /// that had recovered would still be refused input for good. The asks share the one join over issued saves,
+    /// so a store that stays stuck holds one of them at most (#1039).
+    /// </summary>
+    private async Task RetryWhileBackloggedAsync(long episode)
+    {
+        try
+        {
+            while (true)
+            {
+                await Task.Delay(BacklogRetryInterval, SaveWaitClock, LifetimeToken).ConfigureAwait(false);
+                lock (_issuedSaves)
+                {
+                    if (!_storeBacklogged || _backlogEpisode != episode)
+                    {
+                        return;
+                    }
+                }
+
+                try
+                {
+                    await JoinIssuedSaves().ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    Logger.LogWarning(
+                        ex,
+                        "Asking again for the unsaved transcript rows of thread {ThreadId} failed",
+                        ThreadId
+                    );
+                }
+            }
+        }
+        catch (OperationCanceledException) when (LifetimeToken.IsCancellationRequested)
+        {
+            // Disposed: the rows get their last chance from the disposal flush.
+        }
     }
 
     /// <summary>
@@ -1332,11 +1485,53 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     }
 
     /// <summary>
-    /// Writes a deferred placeholder and waits for it. A failure must propagate. Override when rows
-    /// issued earlier may still be on their way to the store, so the placeholder cannot overtake its call.
+    /// Writes a deferred placeholder once every row issued before it is saved, and waits for it. A failure must
+    /// propagate. Override when the overriding type saves rows some other way, so the placeholder still cannot
+    /// overtake its call.
     /// </summary>
-    protected virtual Task AppendDeferredPlaceholderAsync(PersistedMessage persisted, CancellationToken ct) =>
-        Store!.AppendMessagesAsync(ThreadId, [persisted], ct);
+    /// <remarks>
+    /// The base takes its turn in the same chain as <see cref="PersistMessageAsync"/>: written directly, a
+    /// placeholder reached the store ahead of a row still held there, and every row after it could follow
+    /// (#1038). Cancellation while it waits its turn withdraws it: nothing is written, and the rows issued
+    /// after it wait for the ones before it instead, so the chain keeps its order and nothing of the
+    /// placeholder is left behind.
+    /// </remarks>
+    protected virtual async Task AppendDeferredPlaceholderAsync(PersistedMessage persisted, CancellationToken ct)
+    {
+        var saved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task previous;
+        lock (_issuedSaves)
+        {
+            previous = _lastRowSave;
+            _lastRowSave = saved.Task;
+        }
+
+        try
+        {
+            await previous.WaitAsync(ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            _ = previous.ContinueWith(
+                static (_, state) => ((TaskCompletionSource)state!).TrySetResult(),
+                saved,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default
+            );
+            throw;
+        }
+
+        try
+        {
+            await Store!.AppendMessagesAsync(ThreadId, [persisted], ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            // Failed or not, the append has returned, so the rows behind it may go.
+            _ = saved.TrySetResult();
+        }
+    }
 
     /// <summary>
     /// Last chance at disposal to write rows still waiting to be saved. Must not throw. Runs after every
@@ -2208,6 +2403,8 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     {
         ArgumentNullException.ThrowIfNull(input);
         ObjectDisposedException.ThrowIf(_isDisposed, this);
+        // First, so a refused input was never announced and there is nothing to withdraw (#1038).
+        ThrowIfStoreBacklogged();
 
         var inputId = input.InputId;
         var receiptId = inputId ?? Guid.NewGuid().ToString("N");
@@ -2313,6 +2510,10 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     {
         ArgumentNullException.ThrowIfNull(input);
         ObjectDisposedException.ThrowIf(_isDisposed, this);
+        // Before the durable accepted-input record and the announcement, so a refused input leaves neither
+        // behind (#1038). Thrown rather than returned as null: null means the input channel is full and a retry
+        // can succeed at once, while this lasts until the store has caught up.
+        ThrowIfStoreBacklogged();
 
         var inputId = input.InputId;
         var receiptId = inputId ?? Guid.NewGuid().ToString("N");

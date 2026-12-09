@@ -2112,6 +2112,33 @@ public class ConversationsController(
                 }
             );
         }
+        catch (TranscriptStoreUnresponsiveException ex)
+        {
+            // The agent refuses new input while the conversation store is not saving its transcript (#1038).
+            // Nothing was queued, recorded or announced, and no saved row was lost. A 503 like the two above,
+            // under its own code: unlike them, retrying at once will not help, only once the store has caught
+            // up, and the agent accepts input again by itself when it has. The agent logs the episode itself.
+            logger.LogWarning(
+                "SendMessage for thread {ThreadId} refused: {UnsavedRows} transcript rows are waiting to be saved (limit {Limit})",
+                threadId,
+                ex.UnsavedRows,
+                ex.Limit
+            );
+            if (idempotent)
+            {
+                await ReleaseAdmissionAsync(acceptances!, admission);
+            }
+
+            return StatusCode(
+                StatusCodes.Status503ServiceUnavailable,
+                new
+                {
+                    error = TranscriptStoreUnresponsiveException.ErrorCode,
+                    code = TranscriptStoreUnresponsiveException.ErrorCode,
+                    threadId,
+                }
+            );
+        }
         catch
         {
             // The send threw, so nothing is queued. The agent's own rescind withdraws its accept from

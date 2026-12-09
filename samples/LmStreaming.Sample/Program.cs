@@ -980,6 +980,17 @@ try
         // Workspace transcript mirror (#251). Captured here so the per-thread factory below can attach
         // each agent it builds; eviction is wired into the pool's ThreadRemoved handler further down.
         var transcriptMirror = sp.GetRequiredService<WorkspaceTranscriptMirror>();
+        // #1038: Transcript:MaxUnsavedRows is how many rows an agent lets wait for a store that has stopped
+        // answering before it refuses new input. Absent, each agent keeps MultiTurnAgentBase's default. Checked
+        // here so a bad value fails the host at startup, not every conversation's agent as it is built.
+        var maxUnsavedRows = sp.GetRequiredService<IConfiguration>().GetValue<int?>("Transcript:MaxUnsavedRows");
+        if (maxUnsavedRows < 1)
+        {
+            throw new InvalidOperationException(
+                $"Transcript:MaxUnsavedRows must be at least 1; it is {maxUnsavedRows}."
+            );
+        }
+
         // Lifecycle observation / tool approval (#227). Resolved once for the process — the bundle's
         // sequence allocator owns the producer epoch, and loops that share it share that epoch, which
         // is what lets a subscriber tell "producer restarted" from "events were lost". Handed to the
@@ -1072,6 +1083,12 @@ try
             context =>
             {
                 var result = build(context);
+                // Set here, the one place every built agent passes, for the reason the attach below is.
+                if (maxUnsavedRows is { } unsavedRowLimit && result.Agent is MultiTurnAgentBase rowLimitedAgent)
+                {
+                    rowLimitedAgent.MaxUnsavedRows = unsavedRowLimit;
+                }
+
                 try
                 {
                     transcriptMirror.Attach(result.Agent);

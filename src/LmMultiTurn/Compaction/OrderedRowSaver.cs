@@ -12,18 +12,20 @@ namespace AchieveAi.LmDotnetTools.LmMultiTurn.Compaction;
 /// <remarks>
 ///     <para>
 ///         A failed row stays first in the queue and every later row waits behind it. Nothing retries on its own
-///         schedule: the row is tried again when the next row is issued, when compaction loads rows, and at
-///         disposal, where <see cref="FlushAsync" /> makes up to three attempts 200 ms apart within its budget.
-///         One attempt runs at a time, so a locked store cannot pile up writers.
+///         schedule: the row is tried again when the next row is issued, when compaction loads rows, when a
+///         run waits for the rows, every few seconds while the agent refuses input, and at disposal, where
+///         <see cref="FlushAsync" /> makes up to three attempts 200 ms apart within its budget. One attempt runs
+///         at a time, so a locked store cannot pile up writers.
 ///     </para>
 ///     <para>
-///         There is no cap, because dropping a row is the defect this class exists to prevent. While saves keep
-///         failing, the queue grows by one row for every row the loop accepts into its history. Compaction skips
-///         while a row is unsaved, so a store that stays locked ends the run in a context-window refusal. That
-///         stops the run, not the queue: the refusal discards no row, and later inputs still add rows. A row
-///         leaves the queue only when the store takes it, or when the caller of <see cref="SaveNowAsync" />
-///         withdraws a deferred placeholder that failed or was cancelled. Rows still queued when the process
-///         ends are lost.
+///         There is no cap here, because dropping a row is the defect this class exists to prevent. While saves
+///         keep failing, the queue grows by one row for every row the loop accepts into its history. Compaction
+///         skips while a row is unsaved, so a store that stays locked ends the run in a context-window refusal.
+///         What bounds the queue is the agent: once <see cref="MultiTurnAgentBase.MaxUnsavedRows" /> rows wait,
+///         it refuses new input until every one is saved (#1038), asking for them again meanwhile, since no new
+///         row is coming to do it. A row leaves the queue only when the store takes it, or when the caller of
+///         <see cref="SaveNowAsync" /> withdraws a deferred placeholder that failed or was cancelled. Rows still
+///         queued when the process ends are lost.
 ///     </para>
 /// </remarks>
 internal sealed class OrderedRowSaver(

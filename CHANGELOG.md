@@ -179,8 +179,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   budget (10 s) bounds that row wait; with compaction on, the ordered saver's read-back or retry of a refused row runs
   inside it. Past the budget the run completes with a warning and the unfinished saves carry on, in order: without
   compaction the base loop now also saves one ordinary row at a time, so a later one from the same loop does not land
-  before a held one. One exception remains (#1038): a deferred tool placeholder is still written directly. Each row
-  keeps the time it was issued.
+  before a held one. A deferred tool placeholder takes its turn in the same order, and one withdrawn while it waits
+  leaves nothing behind (#1038). Each row keeps the time it was issued.
   While a wait that ran out is still unfinished, later completions and compaction store reads do not wait again, and a
   compaction that cannot place the held row skips the cut (`watermark_drift`, or `unsafe_state` when the store read
   comes back empty, holds rows without a sequence, or holds an unreadable row). A stop that lands at any point of the
@@ -190,8 +190,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a stuck store no longer leaves another one behind (#1039). The budget covers the row wait only: the terminal
   run-ledger write still comes before the completion, and a store that serializes writes (SQLite) can hold it behind
   the same unfinished append.
-  Not yet bounded: a store that never answers keeps every later ordinary row queued behind the held one (#1038), and a
-  reader that loads the transcript after the budget ran out is not told when the held row lands (#1033).
+  A store that never answers keeps every later row queued behind the held one, in memory, until the agent stops taking
+  new input at `MaxUnsavedRows` (#1038). Not yet bounded: a reader that loads the transcript after the budget ran out
+  is not told when the held row lands (#1033).
 
 - **`ToolOutputSpillOptions.TimeProvider`.** The clock `SaveTimeout` is measured on; defaults to `TimeProvider.System`.
 
