@@ -305,7 +305,7 @@ public sealed class MultiTurnAgentPool : IAsyncDisposable, IAgentRunActivityProb
     /// </param>
     /// <param name="EntryToken">
     /// Opaque identity of the entry these facts came from. Hand it back to
-    /// <see cref="TryReleaseIdleAgentAsync"/> unchanged; nothing else may interpret it.
+    /// <see cref="TryReleaseIdleAgentAsync(string, AgentHandoffState)"/> unchanged; nothing else may interpret it.
     /// </param>
     /// <remarks>
     /// A single value rather than three accessors because the three answers only mean anything
@@ -316,7 +316,7 @@ public sealed class MultiTurnAgentPool : IAsyncDisposable, IAgentRunActivityProb
     /// </remarks>
     public sealed record AgentHandoffState(string? OwnerUserId, string? CallerAppId, bool IsBusy, object EntryToken);
 
-    /// <summary>What <see cref="TryReleaseIdleAgentAsync"/> actually did.</summary>
+    /// <summary>What <see cref="TryReleaseIdleAgentAsync(string, AgentHandoffState)"/> actually did.</summary>
     public enum AgentReleaseOutcome
     {
         /// <summary>The observed entry was idle and has been removed and disposed.</summary>
@@ -768,6 +768,39 @@ public sealed class MultiTurnAgentPool : IAsyncDisposable, IAgentRunActivityProb
     {
         return GetOrCreateAgent(threadId, mode, requestedProviderId: null, requestResponseDumpFileName);
     }
+
+    /// <summary>
+    /// The shipped seven-argument form of
+    /// <see cref="GetOrCreateAgent(string, AgentProfile, string?, string?, string?, SandboxCredential?, string?, CancellationToken)"/>,
+    /// kept so code compiled against it still binds. A caller that passes every argument lands here; one that
+    /// leaves any of the last three out binds to the overload that also takes a token.
+    /// </summary>
+    /// <param name="threadId">The thread identifier.</param>
+    /// <param name="mode">The chat mode.</param>
+    /// <param name="requestedProviderId">Provider id requested by the caller, honored only on first creation.</param>
+    /// <param name="requestResponseDumpFileName">Optional base file name for provider request/response recording.</param>
+    /// <param name="requestedWorkspaceId">Workspace id requested by the caller, honored only on first creation.</param>
+    /// <param name="callerCredential">Sandbox credential of the caller making THIS request, or <c>null</c>.</param>
+    /// <param name="ownerUserId"><c>Principal.EffectiveUserId</c> of the caller making THIS request, or <c>null</c>.</param>
+    public IMultiTurnAgent GetOrCreateAgent(
+        string threadId,
+        AgentProfile mode,
+        string? requestedProviderId,
+        string? requestResponseDumpFileName,
+        string? requestedWorkspaceId,
+        SandboxCredential? callerCredential,
+        string? ownerUserId
+    ) =>
+        GetOrCreateAgent(
+            threadId,
+            mode,
+            requestedProviderId,
+            requestResponseDumpFileName,
+            requestedWorkspaceId,
+            callerCredential,
+            ownerUserId,
+            abandonedBeforeCreate: CancellationToken.None
+        );
 
     /// <summary>
     /// Gets or creates an agent for the specified threadId using the specified mode and a
@@ -1551,6 +1584,10 @@ public sealed class MultiTurnAgentPool : IAsyncDisposable, IAgentRunActivityProb
             return new AgentRefreshResult(observed.Agent, AgentRefreshStatus.Current);
         }
 
+        // A caller that has stopped waiting must not resolve the live session: on a cache miss the resolver
+        // starts a sandbox create, and a create already started is shared and runs to completion whatever
+        // its first caller's token says, so nobody would wait for it.
+        ct.ThrowIfCancellationRequested();
         var liveSession = await _liveSessionResolver(binding, ct).ConfigureAwait(false);
         if (string.Equals(binding.SessionId, liveSession.SessionId, StringComparison.Ordinal))
         {
@@ -2110,7 +2147,7 @@ public sealed class MultiTurnAgentPool : IAsyncDisposable, IAgentRunActivityProb
     /// work in hand - from ONE entry under ONE lock (#418).
     /// </summary>
     /// <param name="threadId">The conversation.</param>
-    /// <param name="state">The facts, valid only as the input to <see cref="TryReleaseIdleAgentAsync"/>.</param>
+    /// <param name="state">The facts, valid only as the input to <see cref="TryReleaseIdleAgentAsync(string, AgentHandoffState)"/>.</param>
     /// <returns><see langword="true"/> when an entry is pooled for the thread.</returns>
     /// <remarks>
     /// Returning <see langword="false"/> for an absent entry is load-bearing and is not the same as
@@ -2175,16 +2212,38 @@ public sealed class MultiTurnAgentPool : IAsyncDisposable, IAgentRunActivityProb
     /// being torn down.
     /// </para>
     /// </remarks>
-    public ValueTask<AgentReleaseOutcome> TryReleaseIdleAgentAsync(string threadId, AgentHandoffState observed)
+    public ValueTask<AgentReleaseOutcome> TryReleaseIdleAgentAsync(string threadId, AgentHandoffState observed) =>
+        TryReleaseIdleAgentAsync(threadId, observed, CancellationToken.None);
+
+    /// <summary>
+    /// As <see cref="TryReleaseIdleAgentAsync(string, AgentHandoffState)"/>, for a caller that can stop waiting.
+    /// </summary>
+    /// <param name="threadId">The conversation.</param>
+    /// <param name="observed">The state <see cref="TryGetHandoffState"/> returned for this thread.</param>
+    /// <param name="abandoned">
+    /// Cancelled once the caller has stopped waiting. Checked under the per-thread lock, just before the
+    /// removal: a caller that already gave up (a REST turn past its deadline, which has answered 503) must not
+    /// take the idle agent away from its owner, since it will build no agent of its own to replace it.
+    /// </param>
+    /// <returns>What was actually done.</returns>
+    /// <exception cref="OperationCanceledException">
+    /// Thrown, with the entry left pooled, when the release would remove it and <paramref name="abandoned"/> is
+    /// cancelled.
+    /// </exception>
+    public ValueTask<AgentReleaseOutcome> TryReleaseIdleAgentAsync(
+        string threadId,
+        AgentHandoffState observed,
+        CancellationToken abandoned
+    )
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentException.ThrowIfNullOrEmpty(threadId);
         ArgumentNullException.ThrowIfNull(observed);
-        return ReleaseObservedEntryAsync(threadId, observed, heldWorkSeen: false, checkHeldWork: false);
+        return ReleaseObservedEntryAsync(threadId, observed, heldWorkSeen: false, checkHeldWork: false, abandoned);
     }
 
     /// <summary>
-    /// As <see cref="TryReleaseIdleAgentAsync"/>, but releases the entry only when the idle sweep
+    /// As <see cref="TryReleaseIdleAgentAsync(string, AgentHandoffState)"/>, but releases the entry only when the idle sweep
     /// (<see cref="UnloadIdleAgentsAsync"/>) would unload it too, and answers
     /// <see cref="AgentReleaseOutcome.HoldsWork"/> when the sweep would keep it for work only this process holds.
     /// </summary>
@@ -2193,7 +2252,7 @@ public sealed class MultiTurnAgentPool : IAsyncDisposable, IAgentRunActivityProb
     /// from the store loses that work, exactly as after a host restart. The work is read with the sweep's own two
     /// checks (<see cref="HoldsLiveWorkAsync"/> before the lock, <see cref="HoldsLiveWorkUnderLock"/> under it).
     /// Agent types other than <see cref="MultiTurnAgentLoop"/> expose no such work, so for them this is
-    /// <see cref="TryReleaseIdleAgentAsync"/>.
+    /// <see cref="TryReleaseIdleAgentAsync(string, AgentHandoffState)"/>.
     /// </remarks>
     public async ValueTask<AgentReleaseOutcome> TryUnloadAgentAsync(
         string threadId,
@@ -2216,7 +2275,8 @@ public sealed class MultiTurnAgentPool : IAsyncDisposable, IAgentRunActivityProb
         string threadId,
         AgentHandoffState observed,
         bool heldWorkSeen,
-        bool checkHeldWork
+        bool checkHeldWork,
+        CancellationToken abandoned = default
     )
     {
         AgentEntry removed;
@@ -2246,6 +2306,10 @@ public sealed class MultiTurnAgentPool : IAsyncDisposable, IAgentRunActivityProb
             {
                 return AgentReleaseOutcome.HoldsWork;
             }
+
+            // Last point before the removal, under the lock: a caller that gave up while it waited for the
+            // lock leaves the entry with its owner.
+            abandoned.ThrowIfCancellationRequested();
 
             // The keyed overload, so a removal that lost a race to a concurrent RemoveAgentAsync
             // takes nothing with it.

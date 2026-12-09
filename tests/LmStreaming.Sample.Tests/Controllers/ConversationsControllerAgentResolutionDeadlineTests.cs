@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Threading.Channels;
 using AchieveAi.LmDotnetTools.LmCore.Identity;
@@ -12,8 +13,8 @@ using Microsoft.Extensions.Time.Testing;
 namespace LmStreaming.Sample.Tests.Controllers;
 
 /// <summary>
-/// A REST turn's whole wait for its agent (the grantee handoff, the build, the sandbox refresh and the env reconcile)
-/// is bounded by <see cref="ConversationsController.AgentResolutionBudget"/>, so a step that outlasts it answers the
+/// A REST turn's wait for its agent (the grantee handoff, the build, the sandbox refresh and the env reconcile) is
+/// bounded by <see cref="ConversationsController.AgentResolutionBudget"/>, so a step that outlasts it answers the
 /// 503 a caller retries on instead of outliving the caller's own timeout.
 /// </summary>
 /// <remarks>
@@ -49,10 +50,12 @@ public sealed class ConversationsControllerAgentResolutionDeadlineTests
         await using var pool = factory.CreatePool();
         var time = new RecordingTimeProvider();
         var controller = CreateController(store, pool, time);
+        // What a runner sends, and resends unchanged after a 503: the same key on every attempt.
+        var request = new SendMessageRequest { Text = "hello", IdempotencyKey = "review-run-7:turn-1" };
 
         try
         {
-            var firstSend = StartSend(controller, threadId);
+            var firstSend = StartSend(controller, threadId, request);
             await factory.Entered.WaitAsync(SafetyTimeout);
             (await time.NextArmedAsync()).Should().Be(TimeSpan.FromSeconds(100), "the deadline is armed for 100s");
 
@@ -67,15 +70,24 @@ public sealed class ConversationsControllerAgentResolutionDeadlineTests
             factory.Release();
         }
 
-        // The retry finds the build the first request stopped waiting for: it was not cancelled, and no second
-        // build started.
-        var retry = await controller
-            .SendMessage(threadId, new SendMessageRequest { Text = "hello again" }, CancellationToken.None)
-            .WaitAsync(SafetyTimeout);
+        // The identical retry finds the build the first request stopped waiting for: it was not cancelled, and no
+        // second build started. The 503 admitted nothing under the key, so the retry queues the turn.
+        var retry = await controller.SendMessage(threadId, request, CancellationToken.None).WaitAsync(SafetyTimeout);
 
-        Assert.IsType<AcceptedResult>(retry);
+        var accepted = Assert.IsType<SendMessageResponse>(Assert.IsType<AcceptedResult>(retry).Value);
+        accepted.IdempotencyKeyHonored.Should().BeTrue();
+        accepted.Queued.Should().BeTrue("the 503 queued nothing, so the retry's turn is the first");
         factory.Builds.Should().Be(1);
+        factory.Sends.Should().Be(1);
         pool.HasAgent(threadId).Should().BeTrue();
+
+        // The key stays bound to that one turn: a further repeat answers with the same input and queues nothing.
+        var repeat = await controller.SendMessage(threadId, request, CancellationToken.None).WaitAsync(SafetyTimeout);
+
+        var repeated = Assert.IsType<SendMessageResponse>(Assert.IsType<AcceptedResult>(repeat).Value);
+        repeated.InputId.Should().Be(accepted.InputId);
+        repeated.Queued.Should().BeFalse();
+        factory.Sends.Should().Be(1);
     }
 
     /// <summary>
@@ -127,7 +139,8 @@ public sealed class ConversationsControllerAgentResolutionDeadlineTests
         await using var pool = factory.CreatePool(liveSessionId: "sess-2");
         _ = pool.GetOrCreateAgent(threadId, SystemChatModes.GetById(SystemChatModes.DefaultModeId)!);
         var time = new RecordingTimeProvider();
-        var controller = CreateController(store, pool, time);
+        var logger = new RecordingLogger();
+        var controller = CreateController(store, pool, time, logger);
 
         try
         {
@@ -142,6 +155,10 @@ public sealed class ConversationsControllerAgentResolutionDeadlineTests
         {
             factory.Release();
         }
+
+        // The abandoned resolution finishes the rebuild and ends without dispatching the turn it answered 503 for.
+        _ = await logger.WaitForAsync(IsAbandonedResolutionEnd);
+        factory.Sends.Should().Be(0, "the request answered 503, so nothing sends its turn");
 
         var retry = await controller
             .SendMessage(threadId, new SendMessageRequest { Text = "hello again" }, CancellationToken.None)
@@ -232,9 +249,13 @@ public sealed class ConversationsControllerAgentResolutionDeadlineTests
             factory.Release();
         }
 
-        // Both abandoned resolutions end: the first with the build's fault, then the retry once the lock is free.
-        _ = await logger.WaitForAsync(IsAbandonedResolutionEnd, count: 2);
+        // The first resolution ends with the build's fault, a warning. The retry's ends once the lock is free and
+        // it has decided whether to build, and only it logs that end at Debug.
+        var retryEnded = await logger.WaitForAsync(line =>
+            IsAbandonedResolutionEnd(line) && line.Level == LogLevel.Debug
+        );
         factory.Builds.Should().Be(1, "the retry had given up before the lock was free, so it started no build");
+        retryEnded.Should().ContainSingle().Which.Message.Should().Contain("Canceled");
         pool.HasAgent(threadId).Should().BeFalse();
 
         var third = await controller
@@ -259,7 +280,8 @@ public sealed class ConversationsControllerAgentResolutionDeadlineTests
         await using var pool = factory.CreatePool();
         var time = new RecordingTimeProvider();
         var env = new GatedEnvApplier();
-        var controller = CreateController(store, pool, time, envApplier: env);
+        var logger = new RecordingLogger();
+        var controller = CreateController(store, pool, time, logger, envApplier: env);
 
         try
         {
@@ -275,6 +297,9 @@ public sealed class ConversationsControllerAgentResolutionDeadlineTests
             env.Release();
         }
 
+        // The abandoned resolution finishes the reconcile and ends without dispatching the turn.
+        _ = await logger.WaitForAsync(IsAbandonedResolutionEnd);
+        factory.Sends.Should().Be(0, "the request answered 503, so nothing sends its turn");
         factory.Builds.Should().Be(1);
         pool.HasAgent(threadId).Should().BeTrue();
     }
@@ -313,6 +338,93 @@ public sealed class ConversationsControllerAgentResolutionDeadlineTests
         logged.Exception.Should().BeSameAs(fault);
         logged.Message.Should().Contain(threadId).And.Contain("failed");
         pool.HasAgent(threadId).Should().BeFalse();
+
+        // Counted once that line is in: the observer is the last thing this request logs, since the 503 and its own
+        // warning came before the send returned. So the fault is logged exactly once, and only these two warn.
+        var lines = logger.Snapshot();
+        lines.Where(line => line.Exception is not null).Should().ContainSingle().Which.Should().BeSameAs(logged);
+        lines.Count(line => line.Level == LogLevel.Warning).Should().Be(2, "the 503's warning and the observed fault");
+    }
+
+    /// <summary>
+    /// A grantee's send that gives up while its handoff waits behind the owner's build leaves the owner's agent pooled.
+    /// The handoff releases an idle agent bound to another user so the caller's own can be built; a request past its
+    /// deadline builds nothing, so the release would only cost the owner's next turn a fresh sandbox.
+    /// </summary>
+    [Fact]
+    public async Task A_grantee_send_that_gave_up_in_its_handoff_leaves_the_owners_agent_pooled()
+    {
+        var store = new InMemoryConversationStore();
+        const string threadId = "thread-handoff-gave-up";
+        await SeedThreadMetadataForDefaultModeAsync(store, threadId);
+        var factory = new GatedFactory();
+        await using var pool = factory.CreatePool();
+        var time = new RecordingTimeProvider();
+        var logger = new RecordingLogger();
+        var owner = CreateController(store, pool, time, logger, SignedIn("owner-1"));
+        var editor = CreateController(store, pool, time, logger, SignedIn("editor-1"));
+
+        try
+        {
+            var ownerSend = StartSend(owner, threadId);
+            await factory.Entered.WaitAsync(SafetyTimeout);
+            _ = await time.NextArmedAsync();
+
+            // The editor's handoff reads the pool's per-thread lock, which the owner's build holds.
+            var editorSend = StartSend(editor, threadId, "hello from the editor");
+            _ = await time.NextArmedAsync();
+            time.Advance(Budget);
+
+            AssertSandboxUnavailable(await ownerSend.WaitAsync(SafetyTimeout), threadId);
+            AssertSandboxUnavailable(await editorSend.WaitAsync(SafetyTimeout), threadId);
+        }
+        finally
+        {
+            factory.Release();
+        }
+
+        // The owner's resolution pools its agent; the editor's handoff then finds that agent idle, after its deadline.
+        _ = await logger.WaitForAsync(IsAbandonedResolutionEnd, count: 2);
+        pool.TryGetHandoffState(threadId, out var handoff)
+            .Should()
+            .BeTrue("the editor gave up, so it released nothing");
+        handoff.OwnerUserId.Should().Be("owner-1");
+        factory.Builds.Should().Be(1);
+    }
+
+    /// <summary>
+    /// The resolution can outlive its request, so the token it observes must stay readable after the request ends. A
+    /// send whose request was already aborted gives up at once, often before the resolution has even started.
+    /// </summary>
+    [Fact]
+    public async Task A_send_aborted_before_it_waits_leaves_its_resolution_a_readable_token()
+    {
+        var store = new InMemoryConversationStore();
+        const string threadId = "thread-aborted-before-wait";
+        await SeedThreadMetadataForDefaultModeAsync(store, threadId);
+        var factory = new GatedFactory(gatedBuild: 0);
+        await using var pool = factory.CreatePool();
+        var logger = new RecordingLogger();
+        var controller = CreateController(store, pool, new FakeTimeProvider(), logger);
+        using var aborted = new CancellationTokenSource();
+        await aborted.CancelAsync();
+
+        // Many sends, because each is a race between the request returning and its resolution starting.
+        const int Sends = 20;
+        for (var i = 0; i < Sends; i++)
+        {
+            var act = () => controller.SendMessage(threadId, new SendMessageRequest { Text = "hello" }, aborted.Token);
+            await act.Should().ThrowAsync<OperationCanceledException>();
+        }
+
+        var ended = await logger.WaitForAsync(IsAbandonedResolutionEnd, count: Sends);
+        ended
+            .Should()
+            .OnlyContain(
+                line => line.Exception == null && line.Message.Contains("Canceled"),
+                "each resolution reads a live token, sees the abort and ends cancelled, never faulting on a disposed one"
+            );
+        factory.Builds.Should().Be(0);
     }
 
     private static bool IsAbandonedResolutionEnd(LoggedLine line) =>
@@ -322,10 +434,13 @@ public sealed class ConversationsControllerAgentResolutionDeadlineTests
         ConversationsController controller,
         string threadId,
         string text = "hello"
-    ) =>
-        Task.Run(() =>
-            controller.SendMessage(threadId, new SendMessageRequest { Text = text }, CancellationToken.None)
-        );
+    ) => StartSend(controller, threadId, new SendMessageRequest { Text = text });
+
+    private static Task<IActionResult> StartSend(
+        ConversationsController controller,
+        string threadId,
+        SendMessageRequest request
+    ) => Task.Run(() => controller.SendMessage(threadId, request, CancellationToken.None));
 
     private static void AssertSandboxUnavailable(IActionResult result, string threadId)
     {
@@ -355,11 +470,15 @@ public sealed class ConversationsControllerAgentResolutionDeadlineTests
         private static readonly SandboxCredential Credential = new("owner", "key");
         private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly ConcurrentQueue<FakeMultiTurnAgent> _agents = new();
         private int _builds;
 
         public Task Entered => _entered.Task;
 
         public int Builds => Volatile.Read(ref _builds);
+
+        /// <summary>Turns sent to every agent this factory built.</summary>
+        public int Sends => _agents.Sum(agent => agent.SendCount);
 
         public void Release() => _release.TrySetResult();
 
@@ -383,7 +502,9 @@ public sealed class ConversationsControllerAgentResolutionDeadlineTests
                         }
                     }
 
-                    return new MultiTurnAgentPool.AgentCreationResult(new FakeMultiTurnAgent(context.ThreadId))
+                    var agent = new FakeMultiTurnAgent(context.ThreadId);
+                    _agents.Enqueue(agent);
+                    return new MultiTurnAgentPool.AgentCreationResult(agent)
                     {
                         StagedBinding = liveSessionId is null
                             ? null
@@ -482,6 +603,15 @@ public sealed class ConversationsControllerAgentResolutionDeadlineTests
             }
 
             reached.ForEach(r => r.TrySetResult());
+        }
+
+        /// <summary>Every line logged so far.</summary>
+        public LoggedLine[] Snapshot()
+        {
+            lock (_lines)
+            {
+                return [.. _lines];
+            }
         }
 
         /// <summary>The matching lines, once at least <paramref name="count"/> have been logged.</summary>

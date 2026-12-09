@@ -106,6 +106,50 @@ public class MultiTurnAgentPoolSandboxRefreshTests
         pooled.Should().BeSameAs(original);
     }
 
+    /// <summary>
+    /// A caller that had already given up does not even look the live session up: on a cache miss the lookup starts a
+    /// sandbox create, which is shared and runs to completion, so nobody would wait for it.
+    /// </summary>
+    [Fact]
+    public async Task EnsureCurrentAgentAsync_DoesNotLookUpTheLiveSessionForACallerThatAlreadyGaveUp()
+    {
+        var credential = new SandboxCredential("owner", "key");
+        var created = new List<FakeMultiTurnAgent>();
+        var lookups = 0;
+
+        await using var pool = CreatePool(
+            credential,
+            () => "sess-1",
+            (_, _) =>
+            {
+                _ = Interlocked.Increment(ref lookups);
+                return Task.FromResult(new SandboxSession("workspace-1", "sess-1", "workspace", "/workspace"));
+            },
+            created
+        );
+
+        var original = pool.GetOrCreateAgent(
+            "thread-already-gave-up",
+            Mode,
+            requestedProviderId: null,
+            requestResponseDumpFileName: null,
+            requestedWorkspaceId: "workspace-1",
+            callerCredential: credential
+        );
+        using var gaveUp = new CancellationTokenSource();
+        await gaveUp.CancelAsync();
+
+        await FluentActions
+            .Awaiting(() => pool.EnsureCurrentAgentAsync("thread-already-gave-up", credential, gaveUp.Token))
+            .Should()
+            .ThrowAsync<OperationCanceledException>();
+
+        lookups.Should().Be(0, "a caller that already gave up must not start the lookup that can create a sandbox");
+        created.Should().ContainSingle();
+        pool.TryGet("thread-already-gave-up", out var pooled).Should().BeTrue();
+        pooled.Should().BeSameAs(original);
+    }
+
     [Fact]
     public async Task EnsureCurrentAgentAsync_CanReportRefreshBeforeReplacingOpenSocketAgent()
     {

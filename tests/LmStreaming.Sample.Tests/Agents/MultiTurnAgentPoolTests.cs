@@ -1366,6 +1366,38 @@ public class MultiTurnAgentPoolTests
         builds.Should().Be(1);
     }
 
+    /// <summary>
+    /// The token-taking overloads were added beside the shipped ones, not in their place, so code compiled against the
+    /// shipped signatures still binds.
+    /// </summary>
+    [Fact]
+    public void The_shipped_GetOrCreateAgent_and_TryReleaseIdleAgentAsync_signatures_still_exist()
+    {
+        var getOrCreate = typeof(MultiTurnAgentPool).GetMethod(
+            nameof(MultiTurnAgentPool.GetOrCreateAgent),
+            [
+                typeof(string),
+                typeof(AgentProfile),
+                typeof(string),
+                typeof(string),
+                typeof(string),
+                typeof(SandboxCredential),
+                typeof(string),
+            ]
+        );
+        var release = typeof(MultiTurnAgentPool).GetMethod(
+            nameof(MultiTurnAgentPool.TryReleaseIdleAgentAsync),
+            [typeof(string), typeof(MultiTurnAgentPool.AgentHandoffState)]
+        );
+
+        getOrCreate.Should().NotBeNull("the shipped seven-argument GetOrCreateAgent must stay");
+        getOrCreate!.IsPublic.Should().BeTrue();
+        getOrCreate.ReturnType.Should().Be<IMultiTurnAgent>();
+        release.Should().NotBeNull("the shipped two-argument TryReleaseIdleAgentAsync must stay");
+        release!.IsPublic.Should().BeTrue();
+        release.ReturnType.Should().Be<ValueTask<MultiTurnAgentPool.AgentReleaseOutcome>>();
+    }
+
     // No timeout of its own: the workspace write is the same fire-and-forget metadata write as every
     // other property, so it inherits WaitForPersistedPropertyAsync's budget. Restating one here is how
     // this call site kept its 1s while the shared default was raised to 5s for #343 starvation.

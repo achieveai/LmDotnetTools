@@ -256,12 +256,13 @@ public class ConversationsController(
 
     /// <summary>
     /// How long a REST turn (send, compaction, freeze) waits for the conversation's current agent before it answers
-    /// <c>503 sandbox_unavailable</c>. It bounds that WHOLE wait: the grantee handoff, the build, the sandbox
-    /// refresh and the env reconcile. Set below Reviewd's 120s send timeout (<c>ReviewdConfig</c>), leaving 20s for
-    /// the rest of the request, so the 503 Reviewd retries on normally arrives before Reviewd gives up. It does not
-    /// bound the rest of the request, a mode or provider switch, or the WebSocket path. Expiry ends this request
-    /// only: a build already started carries on and pools the agent for the retry, and the request starts no new
-    /// build or rebuild of its own.
+    /// <c>503 sandbox_unavailable</c>. The clock starts when agent resolution starts, and it covers the grantee
+    /// handoff, the build, the sandbox refresh and the env reconcile. It does not cover the local store work before
+    /// that (request validation, row load, authorization, mode lookup) or after it (admission of the turn), a mode
+    /// or provider switch, or the WebSocket path. Set 20s below Reviewd's 120s send timeout (<c>ReviewdConfig</c>),
+    /// so the 503 Reviewd retries on arrives before Reviewd gives up while that uncovered local work stays fast.
+    /// Expiry ends this request only: a build already started carries on and pools the agent for the retry, and the
+    /// request releases, builds and rebuilds nothing more.
     /// </summary>
     internal static readonly TimeSpan AgentResolutionBudget = TimeSpan.FromSeconds(100);
 
@@ -1601,26 +1602,46 @@ public class ConversationsController(
         var callerCredential = TryBuildCallerCredential(HttpContext?.Request?.Headers);
         var callerUserId = CallerUserId;
 
-        // One deadline over the whole wait below. A cold build makes several gateway calls, each bounded
-        // only by the registry's per-call budget, so their sum can outlast the caller's own HTTP timeout,
-        // and then it never sees the 503 it retries on. See AgentResolutionBudget.
-        using var deadline = new CancellationTokenSource(AgentResolutionBudget, timeProvider);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
+        // One deadline over the wait for the agent, starting here. A cold build makes several gateway calls,
+        // each bounded only by the registry's per-call budget, so their sum can outlast the caller's own HTTP
+        // timeout, and then it never sees the 503 it retries on. See AgentResolutionBudget.
+        //
+        // Neither source is disposed when this method returns: the resolution below can outlive the request
+        // and observes the linked token, so both are disposed only once it has ended. The token is read here,
+        // never inside the resolution, because reading it off a disposed source throws.
+        var deadline = new CancellationTokenSource(AgentResolutionBudget, timeProvider);
+        var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
+        var token = linked.Token;
+
+        // Every step this turn waits on (handoff, build, refresh, env reconcile) runs as ONE task off the
+        // request, and only the WAIT for it is bounded: several steps block on the pool's per-thread lock or
+        // run the synchronous agent factory, and neither takes a token. A fault before the deadline is
+        // rethrown below unchanged and reaches the catches there. Past the deadline a build already started
+        // carries on and pools the agent for the retry; the resolution releases, builds and rebuilds nothing
+        // more.
+        var resolution = Task.Run(() =>
+            ResolveAgentOffRequestAsync(threadId, mode, operation, callerCredential, callerUserId, token)
+        );
+        _ = resolution.ContinueWith(
+            static (_, sources) =>
+            {
+                foreach (var source in (CancellationTokenSource[])sources!)
+                {
+                    source.Dispose();
+                }
+            },
+            new[] { linked, deadline },
+            CancellationToken.None,
+            TaskContinuationOptions.None,
+            TaskScheduler.Default
+        );
 
         try
         {
-            // Every step this turn waits on (handoff, build, refresh, env reconcile) runs as ONE task off the
-            // request, and only the WAIT for it is bounded: several steps block on the pool's per-thread lock
-            // or run the synchronous agent factory, and neither takes a token. A fault before the deadline is
-            // rethrown here unchanged and reaches the catches below. Past the deadline a build already
-            // started carries on and pools the agent for the retry, and no new build or rebuild starts.
-            var resolution = Task.Run(() =>
-                ResolveAgentOffRequestAsync(threadId, mode, operation, callerCredential, callerUserId, linked.Token)
-            );
             MultiTurnAgentPool.AgentRefreshResult refresh;
             try
             {
-                refresh = await resolution.WaitAsync(linked.Token);
+                refresh = await resolution.WaitAsync(token);
             }
             catch (OperationCanceledException)
             {
@@ -1774,8 +1795,9 @@ public class ConversationsController(
     {
         // AFTER the authorization the caller did, never before - see the helper's remarks. It can refuse a
         // cross-app handoff with the same caller_credential_conflict the pool raises below. It reads the
-        // pool's per-thread lock, which a build still running for an earlier request holds.
-        await ReleaseAgentBoundToAnotherUserAsync(threadId, operation, callerCredential, callerUserId);
+        // pool's per-thread lock, which a build still running for an earlier request holds, so the token goes
+        // with it: past the deadline it must not take the owner's idle agent away, since nothing replaces it.
+        await ReleaseAgentBoundToAnotherUserAsync(threadId, operation, callerCredential, callerUserId, ct);
 
         // Synchronous, and runs the agent factory, which takes no token. The token is checked only before a
         // build would START (under the pool's lock), so a request that gave up while queued behind another
@@ -4235,14 +4257,23 @@ public class ConversationsController(
     /// This request's <c>EffectiveUserId</c>, read by the caller before any work moved off the request, or
     /// <c>null</c> for an app-only caller.
     /// </param>
+    /// <param name="abandoned">
+    /// Cancelled once the caller has stopped waiting (a REST turn past its deadline). The pool checks it under
+    /// its lock just before it removes the entry, so a caller that gave up leaves the owner's agent pooled.
+    /// </param>
     /// <exception cref="SandboxCredentialConflictException">
     /// Thrown when this caller's app id differs from the one the thread's agent was created under.
+    /// </exception>
+    /// <exception cref="OperationCanceledException">
+    /// Thrown, with the entry left pooled, when the release would remove it and <paramref name="abandoned"/> is
+    /// cancelled.
     /// </exception>
     private async Task ReleaseAgentBoundToAnotherUserAsync(
         string threadId,
         string operation,
         SandboxCredential? callerCredential,
-        string? callerUserId
+        string? callerUserId,
+        CancellationToken abandoned = default
     )
     {
         if (callerUserId is null)
@@ -4285,7 +4316,7 @@ public class ConversationsController(
         // The pool decides and acts in one step. Answering on this outcome rather than on the read
         // above is the point: a run that started in between, or an entry that was replaced in
         // between, is reported as such instead of being torn down anyway.
-        var outcome = await agentPool.TryReleaseIdleAgentAsync(threadId, handoff);
+        var outcome = await agentPool.TryReleaseIdleAgentAsync(threadId, handoff, abandoned);
         switch (outcome)
         {
             case MultiTurnAgentPool.AgentReleaseOutcome.Released:
