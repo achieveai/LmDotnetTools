@@ -37,9 +37,11 @@ permissions:
   contents: read
   packages: read
 
+# Only a PR's first attempt joins the PR group and is cancelled by a newer push. A manual run or a
+# re-run gets its own group, so re-running an older PR run cannot cancel the newer head's run.
 concurrency:
-  group: sandbox-contract-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: sandbox-contract-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == '1' && github.ref || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
 
 env:
   # Pin the gateway + agent image tag the SDK contract is verified against.
