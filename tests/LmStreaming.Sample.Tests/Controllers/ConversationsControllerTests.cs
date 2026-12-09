@@ -39,7 +39,8 @@ public class ConversationsControllerTests
         ConversationStatusResolver? statusResolver = null,
         SandboxSessionRegistry? sandboxSessionRegistry = null,
         SandboxEnvApplier? envApplier = null,
-        ConversationAuthorizer? authorizer = null
+        ConversationAuthorizer? authorizer = null,
+        TimeProvider? timeProvider = null
     )
     {
         return new ConversationsController(
@@ -50,7 +51,7 @@ public class ConversationsControllerTests
             providerRegistry ?? new FakeProviderRegistry(defaultProviderId: "test", available: ["test"]).ToReal(),
             statusResolver
                 ?? new ConversationStatusResolver(store, store as IRunLedgerStore ?? new InMemoryConversationStore()),
-            TimeProvider.System,
+            timeProvider ?? TimeProvider.System,
             new WorkflowRunRegistry(),
             authorizer ?? TestAuthorizers.Disabled(),
             NullLogger<ConversationsController>.Instance,

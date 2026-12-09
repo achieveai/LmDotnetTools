@@ -277,15 +277,23 @@ public sealed class ConversationsControllerAgentResolutionDeadlineTests
             await factory.Entered.WaitAsync(SafetyTimeout);
             _ = await time.NextArmedAsync();
 
-            // The pool resolves the provider just before it takes the lock, so the retry's call names the thread that
-            // then blocks on the lock the build holds. Both deadlines expire only once it has.
+            // The pool resolves the provider just before it takes the lock, so the retry's check names the thread that
+            // then blocks on the lock the build holds. A blocked thread alone proves no lock: an idle pool thread is
+            // blocked too. So the retry's thread must be blocked AND a monitor must have been contended since its
+            // check, and nothing else between that check and the lock can block or contend. Both deadlines expire
+            // only once it has.
             var retry = StartSend(controller, threadId, "hello again");
             _ = await time.NextArmedAsync();
-            var parked = await providers.CallerAsync(2);
+            var parked = await providers.CheckAsync(2);
             SpinWait
-                .SpinUntil(() => (parked.ThreadState & System.Threading.ThreadState.WaitSleepJoin) != 0, SafetyTimeout)
+                .SpinUntil(
+                    () =>
+                        Monitor.LockContentionCount > parked.ContentionCount
+                        && (parked.Caller.ThreadState & System.Threading.ThreadState.WaitSleepJoin) != 0,
+                    SafetyTimeout
+                )
                 .Should()
-                .BeTrue("the retry waits on the pool's lock");
+                .BeTrue("the retry is blocked on a contended lock: the pool's, which the build holds");
             time.Advance(Budget);
 
             AssertSandboxUnavailable(await firstSend.WaitAsync(SafetyTimeout), threadId);
@@ -611,12 +619,20 @@ public sealed class ConversationsControllerAgentResolutionDeadlineTests
 
     /// <summary>
     /// A pool provider resolver where every provider is available, which records the thread of each availability
-    /// check. The pool makes one per agent lookup, just before it takes the per-thread lock.
+    /// check and the process's monitor contention count at that moment. The pool makes one check per agent lookup,
+    /// just before it takes the per-thread lock. Lock-free, so the record itself contends for no monitor.
     /// </summary>
     private sealed class CallerRecordingProviders : IProviderResolver
     {
-        private readonly List<Thread> _callers = [];
-        private readonly SemaphoreSlim _called = new(0);
+        private readonly TaskCompletionSource<AvailabilityCheck>[] _checks =
+        [
+            .. Enumerable
+                .Range(0, 8)
+                .Select(_ => new TaskCompletionSource<AvailabilityCheck>(
+                    TaskCreationOptions.RunContinuationsAsynchronously
+                )),
+        ];
+        private int _count;
 
         public string DefaultProviderId => "test";
 
@@ -624,32 +640,22 @@ public sealed class ConversationsControllerAgentResolutionDeadlineTests
 
         public bool IsAvailable(string providerId)
         {
-            lock (_callers)
+            var check = Interlocked.Increment(ref _count);
+            var contention = Monitor.LockContentionCount;
+            if (check <= _checks.Length)
             {
-                _callers.Add(Thread.CurrentThread);
+                _ = _checks[check - 1].TrySetResult(new AvailabilityCheck(Thread.CurrentThread, contention));
             }
 
-            _ = _called.Release();
             return true;
         }
 
-        /// <summary>The thread that made the <paramref name="call"/>-th check, once it has.</summary>
-        public async Task<Thread> CallerAsync(int call)
-        {
-            while (true)
-            {
-                lock (_callers)
-                {
-                    if (_callers.Count >= call)
-                    {
-                        return _callers[call - 1];
-                    }
-                }
-
-                (await _called.WaitAsync(SafetyTimeout)).Should().BeTrue($"availability check {call} was expected");
-            }
-        }
+        /// <summary>The <paramref name="check"/>-th availability check, once it has been made.</summary>
+        public Task<AvailabilityCheck> CheckAsync(int check) => _checks[check - 1].Task.WaitAsync(SafetyTimeout);
     }
+
+    /// <summary>The thread that made an availability check, and the process's monitor contention count then.</summary>
+    private sealed record AvailabilityCheck(Thread Caller, long ContentionCount);
 
     /// <summary>An env reconcile that blocks until released and takes no token, as a stuck gateway call does.</summary>
     private sealed class GatedEnvApplier : NoOpSandboxEnvApplier

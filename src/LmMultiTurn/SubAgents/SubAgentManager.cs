@@ -2627,6 +2627,11 @@ public sealed class SubAgentManager : IAsyncDisposable
     /// or ending when the child was torn down (<c>null</c>), pruned, or the caller cancelled. A borrowed-
     /// provider child never swaps instances, so it simply streams the one loop until cancellation.
     /// </para>
+    /// <para>
+    /// Each subscription to a replacement starts with one <see cref="TranscriptSettledMessage"/> for the child,
+    /// sent once that subscription is registered (#1033): see <see cref="SubscribeAndAnnounceSettledAsync"/>. The
+    /// first subscription carries none; a caller that needs one announces it itself.
+    /// </para>
     /// </summary>
     /// <param name="target">The sub-agent id or its caller-supplied name.</param>
     /// <param name="ct">Cancellation token; cancelling ends the enumeration.</param>
@@ -2636,6 +2641,7 @@ public sealed class SubAgentManager : IAsyncDisposable
         [EnumeratorCancellation] CancellationToken ct
     )
     {
+        var followedReplacement = false;
         while (!ct.IsCancellationRequested)
         {
             // Re-resolve at the loop top so a swap (or teardown) between iterations is observed against
@@ -2651,7 +2657,10 @@ public sealed class SubAgentManager : IAsyncDisposable
             // the SubscribeAsync below is delivered via `replaced` rather than lost.
             var (current, replaced) = state.SnapshotForObservation();
 
-            await foreach (var msg in SubscribeUntilDisposedAsync(current, ct))
+            var messages = followedReplacement
+                ? SubscribeAndAnnounceSettledAsync(current, ct)
+                : SubscribeUntilDisposedAsync(current, ct);
+            await foreach (var msg in messages)
             {
                 yield return msg;
             }
@@ -2700,6 +2709,62 @@ public sealed class SubAgentManager : IAsyncDisposable
             {
                 yield break;
             }
+
+            followedReplacement = true;
+        }
+    }
+
+    /// <summary>
+    /// <see cref="SubscribeUntilDisposedAsync"/>, preceded by one <see cref="TranscriptSettledMessage"/> for
+    /// <paramref name="agent"/>'s thread, handed out once the subscription is registered (#1033).
+    /// <para>
+    /// A settled notice is one-shot and reaches only a registered subscriber. An observer that follows a child
+    /// onto its replacement misses those published in between: the old instance's after the observer's stream
+    /// on it ended, and the replacement's before this subscription registers. So the reader is told to load the
+    /// transcript again, after the first <c>MoveNextAsync</c> registered the subscriber and before that call is
+    /// awaited: a row saved before then is in that load, and one saved after it is announced live.
+    /// </para>
+    /// <para>
+    /// The notice goes out while that first pull is still waiting, and an async iterator cannot be disposed in
+    /// the middle of a pull. A reader that stops at the notice therefore has the pull ended, by cancelling the
+    /// subscription's own token, and awaited before the subscription is disposed.
+    /// </para>
+    /// </summary>
+    private static async IAsyncEnumerable<IMessage> SubscribeAndAnnounceSettledAsync(
+        IMultiTurnAgent agent,
+        [EnumeratorCancellation] CancellationToken ct
+    )
+    {
+        using var subscription = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var messages = SubscribeUntilDisposedAsync(agent, subscription.Token).GetAsyncEnumerator();
+        var first = messages.MoveNextAsync();
+        var firstAwaited = false;
+        try
+        {
+            yield return new TranscriptSettledMessage(agent.ThreadId);
+
+            firstAwaited = true;
+            for (var more = await first; more; more = await messages.MoveNextAsync())
+            {
+                yield return messages.Current;
+            }
+        }
+        finally
+        {
+            if (!firstAwaited)
+            {
+                await subscription.CancelAsync();
+                try
+                {
+                    _ = await first;
+                }
+                catch (OperationCanceledException)
+                {
+                    // The cancellation just above ended the pull.
+                }
+            }
+
+            await messages.DisposeAsync();
         }
     }
 
