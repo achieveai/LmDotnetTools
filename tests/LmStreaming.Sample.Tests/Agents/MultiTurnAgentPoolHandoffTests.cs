@@ -22,7 +22,7 @@ namespace LmStreaming.Sample.Tests.Agents;
 /// The replacement is a compare-and-remove: one locked look returns every fact the decision needs
 /// (<see cref="MultiTurnAgentPool.TryGetHandoffState"/>), and the release re-validates that same
 /// entry under the same per-thread lock before it removes anything
-/// (<see cref="MultiTurnAgentPool.TryReleaseIdleAgentAsync"/>). "Idle" gained the accepted-input
+/// (<see cref="MultiTurnAgentPool.TryReleaseIdleAgentAsync(string, MultiTurnAgentPool.AgentHandoffState)"/>). "Idle" gained the accepted-input
 /// ledger, without which the queued-turn case survives the fix.
 /// </para>
 /// </remarks>

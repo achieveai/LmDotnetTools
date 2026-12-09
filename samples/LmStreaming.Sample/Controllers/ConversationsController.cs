@@ -254,6 +254,18 @@ public class ConversationsController(
     /// <summary>Reason code for an attempt to write into a thread an agent owns.</summary>
     internal const string AgentOwnedThreadWriteCode = "agent_owned_thread";
 
+    /// <summary>
+    /// How long a REST turn (send, compaction, freeze) waits for the conversation's current agent before it answers
+    /// <c>503 sandbox_unavailable</c>. The clock starts when agent resolution starts, and it covers the grantee
+    /// handoff, the build, the sandbox refresh and the env reconcile. It does not cover the local store work before
+    /// that (request validation, row load, authorization, mode lookup) or after it (admission of the turn), a mode
+    /// or provider switch, or the WebSocket path. Set 20s below Reviewd's 120s send timeout (<c>ReviewdConfig</c>),
+    /// so the 503 Reviewd retries on arrives before Reviewd gives up while that uncovered local work stays fast.
+    /// Expiry ends this request only: a build already started carries on and pools the agent for the retry, and the
+    /// request releases, builds and rebuilds nothing more.
+    /// </summary>
+    internal static readonly TimeSpan AgentResolutionBudget = TimeSpan.FromSeconds(100);
+
     private async Task<bool> BuilderModeAvailableAsync(string workspaceId, CancellationToken ct) =>
         sandboxAppCatalog is not null
         && sandboxAppModeReadiness is not null
@@ -1588,42 +1600,56 @@ public class ConversationsController(
         // unit test constructing the controller without wiring ControllerContext) — treat that the
         // same as "no caller credential" rather than dereferencing a null Request.
         var callerCredential = TryBuildCallerCredential(HttpContext?.Request?.Headers);
+        var callerUserId = CallerUserId;
+
+        // One deadline over the wait for the agent, starting here. A cold build makes several gateway calls,
+        // each bounded only by the registry's per-call budget, so their sum can outlast the caller's own HTTP
+        // timeout, and then it never sees the 503 it retries on. See AgentResolutionBudget.
+        //
+        // Neither source is disposed when this method returns: the resolution below can outlive the request
+        // and observes the linked token, so both are disposed only once it has ended. The token is read here,
+        // never inside the resolution, because reading it off a disposed source throws.
+        var deadline = new CancellationTokenSource(AgentResolutionBudget, timeProvider);
+        var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
+        var token = linked.Token;
+
+        // Every step this turn waits on (handoff, build, refresh, env reconcile) runs as ONE task off the
+        // request, and only the WAIT for it is bounded: several steps block on the pool's per-thread lock or
+        // run the synchronous agent factory, and neither takes a token. A fault before the deadline is
+        // rethrown below unchanged and reaches the catches there. Past the deadline a build already started
+        // carries on and pools the agent for the retry; the resolution releases, builds and rebuilds nothing
+        // more.
+        var resolution = Task.Run(() =>
+            ResolveAgentOffRequestAsync(threadId, mode, operation, callerCredential, callerUserId, token)
+        );
+        _ = resolution.ContinueWith(
+            static (_, sources) =>
+            {
+                foreach (var source in (CancellationTokenSource[])sources!)
+                {
+                    source.Dispose();
+                }
+            },
+            new[] { linked, deadline },
+            CancellationToken.None,
+            TaskContinuationOptions.None,
+            TaskScheduler.Default
+        );
 
         try
         {
-            // AFTER the authorization the caller did, never before - see the helper's remarks. Inside the
-            // try because it can refuse a cross-app handoff, and that refusal is the same
-            // caller_credential_conflict the pool raises a few lines below.
-            await ReleaseAgentBoundToAnotherUserAsync(threadId, operation, callerCredential);
+            MultiTurnAgentPool.AgentRefreshResult refresh;
+            try
+            {
+                refresh = await resolution.WaitAsync(token);
+            }
+            catch (OperationCanceledException)
+            {
+                // Abandoned, by the deadline or by a request abort: a later fault is logged, not left unobserved.
+                ObserveAbandonedResolution(resolution, threadId, operation);
+                throw;
+            }
 
-            _ = agentPool.GetOrCreateAgent(
-                threadId,
-                mode,
-                requestedProviderId: null,
-                requestResponseDumpFileName: null,
-                callerCredential: callerCredential,
-                ownerUserId: CallerUserId
-            );
-
-            // A pooled agent can outlive the sandbox session it was bound to — a workspace
-            // plugin-selection change replaces the session underneath it. GetOrCreateAgent returns
-            // whatever is pooled, session-liveness unexamined, so dispatching straight off it would
-            // send this turn into a destroyed session. The WebSocket setup path solves this by
-            // DISCARDING the GetOrCreateAgent result and taking the agent off the refresh instead
-            // (ChatWebSocketManager, connection setup); REST/S2S is the same one-shot situation and
-            // gets the same treatment, so both entry points agree on what "current" means.
-            //
-            // callerCredential must be threaded through even though the WebSocket call omits it:
-            // that path never passes a credential to GetOrCreateAgent, so its entries hold none and
-            // the default null matches. Here the entry is created WITH this caller's credential, so
-            // omitting it would compare a non-null app id against null and raise a bogus
-            // SandboxCredentialConflictException against the very caller that owns the thread.
-            var refresh = await agentPool.EnsureCurrentAgentAsync(
-                threadId,
-                callerCredential,
-                ct,
-                ownerUserId: CallerUserId
-            );
             if (refresh.Status == MultiTurnAgentPool.AgentRefreshStatus.RefreshDeferred)
             {
                 // RefreshDeferred means the pooled entry has an ACTIVE run, so the refresh could not
@@ -1654,16 +1680,33 @@ public class ConversationsController(
                 );
             }
 
-            // Reconcile this conversation's sandbox env before the turn is dispatched. The agent is
-            // pooled and had its env applied when it was BUILT; a sibling conversation sharing this
-            // workspace's session may have replaced that env since. Null only in tests that construct
-            // this controller without the applier. See SandboxEnvApplier.ApplyForActivationAsync.
-            if (envApplier is not null)
-            {
-                await envApplier.ApplyForActivationAsync(threadId, ct);
-            }
-
             return (refresh.Agent, null);
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
+            // Only OUR deadline: a real request abort (ct) still propagates as before, and so does a
+            // cancellation that is neither.
+            logger.LogWarning(
+                "{Operation} for thread {ThreadId} stopped waiting for its agent after {Budget}; an agent build "
+                    + "already under way carries on",
+                operation,
+                threadId,
+                AgentResolutionBudget
+            );
+            return (
+                null,
+                StatusCode(
+                    StatusCodes.Status503ServiceUnavailable,
+                    new
+                    {
+                        error = "sandbox_unavailable",
+                        code = "sandbox_unavailable",
+                        detail = $"The conversation's agent was not ready within {AgentResolutionBudget.TotalSeconds:0}s. "
+                            + "Retry shortly: an agent build already under way carries on without this request.",
+                        threadId,
+                    }
+                )
+            );
         }
         catch (ProviderUnavailableException ex)
         {
@@ -1729,6 +1772,113 @@ public class ConversationsController(
             return (null, DedicatedModeConflict(threadId, operation, ex));
         }
     }
+
+    /// <summary>
+    /// The steps <see cref="ResolveCurrentAgentAsync"/> waits on, run off the request under its deadline. Reads
+    /// nothing from <see cref="ControllerBase.HttpContext"/> or the authorizer: the caller captured both before it
+    /// started, because a resolution abandoned at the deadline can outlive its request.
+    /// </summary>
+    /// <param name="threadId">The conversation, already authorized for write and known to exist.</param>
+    /// <param name="mode">The conversation's resolved mode.</param>
+    /// <param name="operation">The route asking, for log lines.</param>
+    /// <param name="callerCredential">This request's sandbox credential, or null.</param>
+    /// <param name="callerUserId">This request's effective user, or null.</param>
+    /// <param name="ct">The deadline linked with the request abort.</param>
+    private async Task<MultiTurnAgentPool.AgentRefreshResult> ResolveAgentOffRequestAsync(
+        string threadId,
+        ChatMode mode,
+        string operation,
+        SandboxCredential? callerCredential,
+        string? callerUserId,
+        CancellationToken ct
+    )
+    {
+        // AFTER the authorization the caller did, never before - see the helper's remarks. It can refuse a
+        // cross-app handoff with the same caller_credential_conflict the pool raises below. It reads the
+        // pool's per-thread lock, which a build still running for an earlier request holds, so the token goes
+        // with it: past the deadline it must not take the owner's idle agent away, since nothing replaces it.
+        await ReleaseAgentBoundToAnotherUserAsync(threadId, operation, callerCredential, callerUserId, ct);
+
+        // Synchronous, and runs the agent factory, which takes no token. The token is checked only before a
+        // build would START (under the pool's lock), so a request that gave up while queued behind another
+        // build never starts one of its own; a build that has started always finishes and pools its agent.
+        _ = agentPool.GetOrCreateAgent(
+            threadId,
+            mode,
+            requestedProviderId: null,
+            requestResponseDumpFileName: null,
+            callerCredential: callerCredential,
+            ownerUserId: callerUserId,
+            abandonedBeforeCreate: ct
+        );
+
+        // A pooled agent can outlive the sandbox session it was bound to — a workspace
+        // plugin-selection change replaces the session underneath it. GetOrCreateAgent returns
+        // whatever is pooled, session-liveness unexamined, so dispatching straight off it would
+        // send this turn into a destroyed session. The WebSocket setup path solves this by
+        // DISCARDING the GetOrCreateAgent result and taking the agent off the refresh instead
+        // (ChatWebSocketManager, connection setup); REST/S2S is the same one-shot situation and
+        // gets the same treatment, so both entry points agree on what "current" means.
+        //
+        // callerCredential must be threaded through even though the WebSocket call omits it:
+        // that path never passes a credential to GetOrCreateAgent, so its entries hold none and
+        // the default null matches. Here the entry is created WITH this caller's credential, so
+        // omitting it would compare a non-null app id against null and raise a bogus
+        // SandboxCredentialConflictException against the very caller that owns the thread.
+        var refresh = await agentPool.EnsureCurrentAgentAsync(
+            threadId,
+            callerCredential,
+            ct,
+            ownerUserId: callerUserId
+        );
+        if (refresh.Status == MultiTurnAgentPool.AgentRefreshStatus.RefreshDeferred)
+        {
+            return refresh;
+        }
+
+        // Reconcile this conversation's sandbox env before the turn is dispatched. The agent is
+        // pooled and had its env applied when it was BUILT; a sibling conversation sharing this
+        // workspace's session may have replaced that env since. Null only in tests that construct
+        // this controller without the applier. See SandboxEnvApplier.ApplyForActivationAsync.
+        if (envApplier is not null)
+        {
+            await envApplier.ApplyForActivationAsync(threadId, ct);
+        }
+
+        return refresh;
+    }
+
+    /// <summary>
+    /// Watches an agent resolution no request is waiting for any more. A fault is logged as a warning with its
+    /// exception, so it is neither unobserved nor silent. Any other end (completed, or cancelled because the
+    /// request had already given up) is logged at debug: a completed build pooled the agent the retry will use.
+    /// </summary>
+    private void ObserveAbandonedResolution(Task resolution, string threadId, string operation) =>
+        _ = resolution.ContinueWith(
+            ended =>
+            {
+                if (ended.Exception is { } fault)
+                {
+                    logger.LogWarning(
+                        fault.InnerExceptions.Count == 1 ? fault.InnerExceptions[0] : fault,
+                        "{Operation} for thread {ThreadId}: the agent resolution it stopped waiting for failed",
+                        operation,
+                        threadId
+                    );
+                    return;
+                }
+
+                logger.LogDebug(
+                    "{Operation} for thread {ThreadId}: the agent resolution it stopped waiting for ended {Status}",
+                    operation,
+                    threadId,
+                    ended.Status
+                );
+            },
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default
+        );
 
     /// <summary>
     /// Answers the agent factory's refusal to build a dedicated thread in a mode that serves Mini Apps. Provision, mode
@@ -3496,7 +3646,7 @@ public class ConversationsController(
         {
             // AFTER the authorization above, never before - see the helper's remarks. Inside the try
             // so its cross-app refusal lands on the same caller_credential_conflict catch below.
-            await ReleaseAgentBoundToAnotherUserAsync(threadId, "Mode switch", callerCredential);
+            await ReleaseAgentBoundToAnotherUserAsync(threadId, "Mode switch", callerCredential, CallerUserId);
 
             switchKind = (await agentPool.SwitchModeAsync(threadId, mode, callerCredential, CallerUserId)).Kind;
         }
@@ -3732,7 +3882,7 @@ public class ConversationsController(
         {
             // AFTER the authorization above, never before - see the helper's remarks. Inside the try
             // so its cross-app refusal lands on the same caller_credential_conflict catch below.
-            await ReleaseAgentBoundToAnotherUserAsync(threadId, "Provider switch", callerCredential);
+            await ReleaseAgentBoundToAnotherUserAsync(threadId, "Provider switch", callerCredential, CallerUserId);
 
             switchKind = (
                 await agentPool.SwitchProviderAsync(
@@ -4106,16 +4256,29 @@ public class ConversationsController(
     /// This request's sandbox credential, or <c>null</c> for an interactive UI caller. Compared against
     /// the app id the thread is frozen to so the release cannot launder a cross-actor takeover.
     /// </param>
+    /// <param name="callerUserId">
+    /// This request's <c>EffectiveUserId</c>, read by the caller before any work moved off the request, or
+    /// <c>null</c> for an app-only caller.
+    /// </param>
+    /// <param name="abandoned">
+    /// Cancelled once the caller has stopped waiting (a REST turn past its deadline). The pool checks it under
+    /// its lock just before it removes the entry, so a caller that gave up leaves the owner's agent pooled.
+    /// </param>
     /// <exception cref="SandboxCredentialConflictException">
     /// Thrown when this caller's app id differs from the one the thread's agent was created under.
+    /// </exception>
+    /// <exception cref="OperationCanceledException">
+    /// Thrown, with the entry left pooled, when the release would remove it and <paramref name="abandoned"/> is
+    /// cancelled.
     /// </exception>
     private async Task ReleaseAgentBoundToAnotherUserAsync(
         string threadId,
         string operation,
-        SandboxCredential? callerCredential
+        SandboxCredential? callerCredential,
+        string? callerUserId,
+        CancellationToken abandoned = default
     )
     {
-        var callerUserId = CallerUserId;
         if (callerUserId is null)
         {
             // An app-only caller (or enforcement off) carries no user to compare, and the pool's
@@ -4156,7 +4319,7 @@ public class ConversationsController(
         // The pool decides and acts in one step. Answering on this outcome rather than on the read
         // above is the point: a run that started in between, or an entry that was replaced in
         // between, is reported as such instead of being torn down anyway.
-        var outcome = await agentPool.TryReleaseIdleAgentAsync(threadId, handoff);
+        var outcome = await agentPool.TryReleaseIdleAgentAsync(threadId, handoff, abandoned);
         switch (outcome)
         {
             case MultiTurnAgentPool.AgentReleaseOutcome.Released:

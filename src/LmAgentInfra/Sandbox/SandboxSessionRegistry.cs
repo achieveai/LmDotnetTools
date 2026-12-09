@@ -788,6 +788,15 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
     /// </summary>
     private static readonly TimeSpan TransportBackstopMargin = TimeSpan.FromSeconds(30);
 
+    /// <summary>
+    /// The <see cref="SandboxClientOptions.TransportTimeout"/> every per-credential client gets: the budget of ONE
+    /// gateway call (create, version probe, destroy), enforced by the SDK through a linked token. Borrowed from the
+    /// shared client's configured timeout (default 100s) so behaviour matches the pre-SDK path, and 100s when that
+    /// timeout is infinite/unset. Internal so a host's composition test can read the value its registration produced.
+    /// </summary>
+    internal TimeSpan TransportBudget =>
+        _httpClient.Timeout > TimeSpan.Zero ? _httpClient.Timeout : TimeSpan.FromSeconds(100);
+
     /// <summary>Resolves (creating on first use) the per-credential client entry. Caller MUST hold <see cref="_clientsLock"/>.</summary>
     private SandboxClientEntry GetOrCreateClientEntryLocked(SandboxCredential credential)
     {
@@ -798,10 +807,7 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
         }
 
         var serverAddress = new Uri(_gateway.GatewayBaseUrl.TrimEnd('/') + "/", UriKind.Absolute);
-        // TransportTimeout is enforced per-call by the SDK via a linked token; borrow the shared client's
-        // timeout (default 100s) so behaviour matches the pre-SDK path, and fall back to 100s when the
-        // shared client's timeout is infinite/unset.
-        var transportTimeout = _httpClient.Timeout > TimeSpan.Zero ? _httpClient.Timeout : TimeSpan.FromSeconds(100);
+        var transportTimeout = TransportBudget;
         var options = new SandboxClientOptions(
             serverAddress,
             credential.AppId,
@@ -1022,7 +1028,11 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
     /// cache entry — it creates (and owns) its own gateway session rather than sharing one.
     /// </summary>
     /// <param name="workspaceRef">The workspace identity + directory to mount.</param>
-    /// <param name="ct">Cancellation token observed by the creating call.</param>
+    /// <param name="ct">
+    /// Cancellation token of the caller. When it is already cancelled and nothing is cached for the key, no
+    /// creation starts and the returned task is cancelled. A creation already cached is shared, so it is never
+    /// cancelled or failed by this token.
+    /// </param>
     /// <param name="credential">Caller credential to create the session under, and the credential
     /// whose <c>AppId</c> partitions the session cache. <c>null</c> resolves to the process-wide
     /// default credential (unchanged behavior for interactive/daemon callers, which never pass
@@ -1043,7 +1053,9 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
 
         if (effectiveRef.OwnerThreadId is not { } owner)
         {
-            return AwaitAndEvictOnFailureAsync(key, GetOrAddSlot(key, effectiveRef, effectiveCredential));
+            return GetOrAddSlot(key, effectiveRef, effectiveCredential, ct) is { } slot
+                ? AwaitAndEvictOnFailureAsync(key, slot)
+                : Task.FromCanceled<SandboxSession>(ct);
         }
 
         // An owner's slot is looked up under the release lock, so an owner release's take-out falls wholly before
@@ -1058,34 +1070,55 @@ public sealed partial class SandboxSessionRegistry : IAsyncDisposable, ISandboxB
             if (!_ownerFences.TryGetValue(owner, out fence) || fence.IsCompleted)
             {
                 fence = null;
-                lazy = GetOrAddSlot(key, ResolveOwnerMove(effectiveRef), effectiveCredential);
+                lazy = GetOrAddSlot(key, ResolveOwnerMove(effectiveRef), effectiveCredential, ct);
             }
         }
 
-        return fence is not null
-            ? GetOrCreateAfterOwnerFenceAsync(fence, workspaceRef, ct, credential)
-            : AwaitAndEvictOnFailureAsync(key, lazy!);
+        return fence is not null ? GetOrCreateAfterOwnerFenceAsync(fence, workspaceRef, ct, credential)
+            : lazy is not null ? AwaitAndEvictOnFailureAsync(key, lazy)
+            : Task.FromCanceled<SandboxSession>(ct);
     }
 
-    /// <summary>The slot for <paramref name="key"/>, adding a creation from <paramref name="workspaceRef"/> when empty.</summary>
-    private Lazy<Task<SandboxSession>> GetOrAddSlot(
+    /// <summary>
+    /// The slot for <paramref name="key"/>, adding a creation from <paramref name="workspaceRef"/> when empty, or
+    /// <see langword="null"/> when it is empty and <paramref name="ct"/> is already cancelled.
+    /// </summary>
+    /// <remarks>
+    /// A caller that has stopped waiting (a REST turn past its deadline) must not start a create nobody waits
+    /// for, so an empty slot is left empty for it. A slot that exists is returned whatever the token says: its
+    /// creation may be shared with other callers and is never cancelled or failed on one caller's behalf.
+    /// </remarks>
+    private Lazy<Task<SandboxSession>>? GetOrAddSlot(
         (string WorkspaceId, string AppId, bool ReadOnlyEgress, string? OwnerThreadId) key,
         WorkspaceRef workspaceRef,
-        SandboxCredential credential
-    ) =>
+        SandboxCredential credential,
+        CancellationToken ct
+    )
+    {
+        if (_sessions.TryGetValue(key, out var existing))
+        {
+            return existing;
+        }
+
+        if (ct.IsCancellationRequested)
+        {
+            return null;
+        }
+
         // Use CancellationToken.None inside the single-flight Lazy factory: the shared creation task
         // must not be poisoned by the first caller's request-scoped token being cancelled (e.g. that
         // caller disconnecting), which would otherwise fail it for all concurrent waiters.
         // The creation starts on the thread pool, so the factory publishes its task at once: a create or
         // adoption that blocks on synchronous I/O (a store open) blocks no reader of the slot, such as a
         // conversation delete waiting for it, and each such reader awaits the one shared task.
-        _sessions.GetOrAdd(
+        return _sessions.GetOrAdd(
             key,
             _ => new Lazy<Task<SandboxSession>>(
                 () => Task.Run(() => CreateSessionAsync(workspaceRef, CancellationToken.None, credential)),
                 LazyThreadSafetyMode.ExecutionAndPublication
             )
         );
+    }
 
     /// <summary>
     /// Awaits the cached creation task. On failure the cached <see cref="Lazy{T}"/> is evicted so a

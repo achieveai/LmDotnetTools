@@ -24,6 +24,7 @@ internal sealed class FakeGatewayWebAppFactory : WebApplicationFactory<Program>
     private readonly bool _ownsRoot;
     private readonly TimeProvider? _timeProvider;
     private readonly Action<IServiceCollection>? _configureServices;
+    private readonly bool _productionSessionRegistry;
 
     /// <param name="gateway">Answers every sandbox gateway call: creates, deletes, liveness and operations.</param>
     /// <param name="appId">The host's sandbox gateway app id.</param>
@@ -35,17 +36,24 @@ internal sealed class FakeGatewayWebAppFactory : WebApplicationFactory<Program>
     /// <param name="timeProvider">The registry's clock (its liveness window), for a test that expires it. Null for
     /// the system clock.</param>
     /// <param name="configureServices">Last word on the host's services, for a test that swaps one. Null for none.</param>
+    /// <param name="productionSessionRegistry">
+    /// Keep <c>Program.cs</c>'s own registry registration, for a test of what that registration configures. Its
+    /// gateway client is the real one (never dialled unless a test creates a session) and
+    /// <paramref name="timeProvider"/> does not reach it. False for a registry over <paramref name="gateway"/>.
+    /// </param>
     public FakeGatewayWebAppFactory(
         HttpMessageHandler gateway,
         string appId,
         IReadOnlyDictionary<string, string>? settings = null,
         string? root = null,
         TimeProvider? timeProvider = null,
-        Action<IServiceCollection>? configureServices = null
+        Action<IServiceCollection>? configureServices = null,
+        bool productionSessionRegistry = false
     )
     {
         _timeProvider = timeProvider;
         _configureServices = configureServices;
+        _productionSessionRegistry = productionSessionRegistry;
         _ownsRoot = root is null;
         Root = root ?? NewRoot();
         _ = Directory.CreateDirectory(Root);
@@ -100,17 +108,21 @@ internal sealed class FakeGatewayWebAppFactory : WebApplicationFactory<Program>
             ));
             // Resolved through the interface, so a test can put its own over the host's store.
             services.AddSingleton<IOwnedSandboxStore>(sp => sp.GetRequiredService<ConversationOwnedSandboxes>());
-            services.RemoveAll<SandboxSessionRegistry>();
-            services.AddSingleton(sp => new SandboxSessionRegistry(
-                sp.GetRequiredService<SandboxGatewayLifetime>(),
-                sp.GetRequiredService<SandboxGatewayOptions>(),
-                sp.GetRequiredService<ILogger<SandboxSessionRegistry>>(),
-                new HttpClient(_gateway, disposeHandler: false),
-                sp.GetRequiredService<AuthOptions>(),
-                sp.GetRequiredService<SessionSecretStore>(),
-                timeProvider: _timeProvider,
-                ownedSandboxes: sp.GetRequiredService<IOwnedSandboxStore>()
-            ));
+            if (!_productionSessionRegistry)
+            {
+                services.RemoveAll<SandboxSessionRegistry>();
+                services.AddSingleton(sp => new SandboxSessionRegistry(
+                    sp.GetRequiredService<SandboxGatewayLifetime>(),
+                    sp.GetRequiredService<SandboxGatewayOptions>(),
+                    sp.GetRequiredService<ILogger<SandboxSessionRegistry>>(),
+                    new HttpClient(_gateway, disposeHandler: false),
+                    sp.GetRequiredService<AuthOptions>(),
+                    sp.GetRequiredService<SessionSecretStore>(),
+                    timeProvider: _timeProvider,
+                    ownedSandboxes: sp.GetRequiredService<IOwnedSandboxStore>()
+                ));
+            }
+
             _configureServices?.Invoke(services);
         });
     }

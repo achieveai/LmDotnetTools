@@ -6,7 +6,7 @@ namespace LmStreaming.Sample.Tests.Agents;
 /// Covers issue #153 M2's cross-actor caller-credential guard on <see cref="MultiTurnAgentPool"/>:
 /// <see cref="MultiTurnAgentPool.AgentCreationContext.CallerCredential"/> reaching the factory, the
 /// credential staying frozen across a mode/provider recreate, and the in-lock conflict guard in
-/// <see cref="MultiTurnAgentPool.GetOrCreateAgent(string, AgentProfile, string?, string?, string?, SandboxCredential?, string?)"/>
+/// <see cref="MultiTurnAgentPool.GetOrCreateAgent(string, AgentProfile, string?, string?, string?, SandboxCredential?, string?, CancellationToken)"/>
 /// matching the Cross-Actor Resume Matrix. Kept in its own file — separate from
 /// <see cref="MultiTurnAgentPoolTests"/> — per the issue's test-strategy split.
 /// </summary>
