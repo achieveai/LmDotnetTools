@@ -324,23 +324,15 @@ try
     // The pool is reached through a lookup delegate rather than injected — the pool's own registration
     // resolves this singleton, so a direct dependency would close a DI construction cycle. The delegate
     // only runs when a subscription ends, long after both singletons exist.
-    // Transcript retention (ADR 0021) is off unless TranscriptMirror:RetentionDays is a positive whole number;
-    // unset or zero, every transcript is kept, as ADR 0011 decided. A value that is not a whole number warns
-    // and leaves it off rather than stopping the host. Registered only when on, so the mirror's lookup finds
-    // none.
-    if (
-        !WorkspaceTranscriptRetention.TryParseRetentionDays(
-            builder.Configuration[WorkspaceTranscriptRetention.RetentionDaysKey],
-            out var transcriptRetentionDays
-        )
-    )
-    {
-        Log.Warning(
-            "{Key} is not a whole number of days; transcript retention stays off",
-            WorkspaceTranscriptRetention.RetentionDaysKey
-        );
-    }
-
+    // Transcript retention (ADR 0021-transcript-retention-is-opt-in) is off unless
+    // TranscriptMirror:RetentionDays is a positive whole number; unset or zero, every transcript is kept, as
+    // ADR 0011-workspace-transcript-files decided. A value that is not a whole number leaves it off rather than
+    // stopping the host, and warns once the host's logger exists (after Build). Registered only when on, so the
+    // mirror's lookup finds none.
+    var transcriptRetentionSettingInvalid = !WorkspaceTranscriptRetention.TryParseRetentionDays(
+        builder.Configuration[WorkspaceTranscriptRetention.RetentionDaysKey],
+        out var transcriptRetentionDays
+    );
     if (transcriptRetentionDays > 0)
     {
         _ = builder.Services.AddSingleton(sp => new WorkspaceTranscriptRetention(
@@ -3510,6 +3502,14 @@ try
         "Application started. Environment: {Environment}, WebSocket path: /ws",
         app.Environment.EnvironmentName
     );
+    if (transcriptRetentionSettingInvalid)
+    {
+        logger.LogWarning(
+            "{Key} must be a whole number of days from 0 to {MaxDays}; transcript retention stays off",
+            WorkspaceTranscriptRetention.RetentionDaysKey,
+            int.MaxValue
+        );
+    }
 
     // Use Serilog request logging for HTTP requests
     // The message template is overridden for ONE reason (Bug#15): Serilog's default logs {RequestPath}, and

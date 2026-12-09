@@ -49,9 +49,9 @@ namespace LmStreaming.Sample.Services;
 ///     ownership: a foreign name in the same grammar would be treated as a conversation. It refuses a
 ///     redirected directory: after <c>cd -P</c> the physical working directory must be the workspace root's
 ///     own <c>.conversations</c> (compared with any trailing newline intact), and every later step is relative
-///     to that directory, so swapping the name for a link afterwards changes nothing. <c>rm -rf</c> removes a
-///     symlink or a hard link's name; it never follows one. Both listings must succeed before anything is
-///     deleted, because a fresh file a failed listing missed would make its whole conversation look stale.
+///     to that directory, so swapping the name for a link afterwards changes nothing. Both listings must
+///     succeed before anything is deleted, because a fresh file a failed listing missed would make its whole
+///     conversation look stale.
 ///     The freshness listing skips dot-names, so a staged file the writer renames out of <c>.tmp/</c>
 ///     mid-listing cannot fail it.
 ///     </para>
@@ -60,13 +60,34 @@ namespace LmStreaming.Sample.Services;
 ///     its short id at that moment, not only the names first listed: a first <c>_agents/</c> or a retitled
 ///     file created after the listings keeps the group too. That check runs in bounded <c>find</c> calls, and
 ///     only the names first listed are removed, in bounded <c>rm</c> calls, once every check call has passed.
-///     A write landing between the check and the removal is still lost; the accepted gap below covers it.
+///     Each of those names has its type checked once more first: a file or a link goes with <c>rm -f</c>,
+///     which removes a link's own name and never follows it, and only a real directory named <c>_agents</c>
+///     or <c>_blobs</c> goes with <c>rm -rf</c>. A name replaced by the wrong type since the listing, such as
+///     a <c>.jsonl</c> that is now a directory, is kept. A write or a replacement landing between these
+///     checks and the removal is still not seen; the accepted gap below covers it.
 ///     </para>
 ///     <para>
-///     <b>A failure keeps its conversation and the sweep moves on.</b> A conversation whose check or
-///     removal fails is counted, kept, and stepped over, within the batch and across batches: each command
-///     takes the next conversations in short-id order after the last one the previous command tried. The
-///     sweep then reports failure, so the workspace is retried after <see cref="RetryInterval"/>.
+///     <b>Removal is best effort, and the sweep moves on.</b> A conversation whose check fails is kept. A
+///     removal that fails part way can leave part of the group behind; what is left keeps its old file
+///     times, so a later sweep finds it and tries again. Either way the conversation is counted and stepped
+///     over, within the batch and across batches: each command takes the next conversations in short-id
+///     order after the last one the previous command tried. The sweep then reports failure, so the workspace
+///     is retried after <see cref="RetryInterval"/>.
+///     </para>
+///     <para>
+///     <b>It stops at an operation record the gateway still holds.</b> The SDK releases the gateway's record
+///     of each command once its output is read, and reports whether it did
+///     (<see cref="SandboxCommandResult.OperationRecordReleased"/>). The gateway caps the records one session
+///     holds (256 by default, each kept an hour once finished), and the sweep runs in a session the
+///     conversation itself writes through, for up to <see cref="MaxCallsPerSweep"/> commands. So a command
+///     whose record was not released ends the sweep as failed rather than let the sweep fill that cap.
+///     </para>
+///     <para>
+///     <b>Its state lives in this process.</b> The queue, the reservation of a workspace whose sweep is
+///     queued or running, and each workspace's next due time are kept in memory, and the cursor lives only
+///     for one sweep. A restart forgets all of it, so a workspace may be swept again at its first committed
+///     splice after the restart. Stopping the host abandons the wait for the command in flight but not the
+///     command: one the gateway already accepted runs to its end, removing at most one batch.
 ///     </para>
 ///     <para>
 ///     <b>Accepted gap:</b> a conversation idle for longer than the period loses its files. If it then
@@ -76,7 +97,10 @@ namespace LmStreaming.Sample.Services;
 /// </remarks>
 public sealed class WorkspaceTranscriptRetention : IDisposable
 {
-    /// <summary>Configuration key: days without a write after which a conversation's transcripts go.</summary>
+    /// <summary>
+    ///     Configuration key: days without a write after which a conversation's transcripts go. Read once, at
+    ///     startup; the sweeps' own state is per process (see the class remarks).
+    /// </summary>
     public const string RetentionDaysKey = "TranscriptMirror:RetentionDays";
 
     /// <summary>
@@ -123,6 +147,14 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
     ///     every chunk and exits nonzero if any of them failed, and the recheck finishes all its chunks
     ///     before the first <c>rm</c>. The names reach <c>xargs</c> safely: each is <c>./</c> followed by
     ///     <c>[a-z0-9_.-]</c> only, with no quote, backslash or blank for it to interpret.
+    ///     </para>
+    ///     <para>
+    ///     The removal makes two passes over the listed names, sorting them by their type at that moment:
+    ///     files and links (tested with <c>-L</c> first, so a link is never taken for its target) to
+    ///     <c>rm -f</c>, then real directories to <c>rm -rf</c>; a name whose type no longer matches its suffix
+    ///     goes to neither. Each pass prints its names straight into <c>xargs</c> rather than collecting them
+    ///     in a variable, whose repeated copying would grow with the square of a conversation's names. A pass
+    ///     with no names may still run its <c>rm</c> once with none, which <c>-f</c> makes a success.
     ///     </para>
     /// </remarks>
     private static readonly string SweepScript =
@@ -176,8 +208,15 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
         + "    recent=$(printf '%s\\n' $now | xargs -n 64 sh -c 'find \"$@\" -maxdepth 1 ! -type d -mtime -\"$0\" -print' \"$2\")"
         + " || { failed=$((failed + 1)); continue; }\n"
         + "    [ -z \"$recent\" ] || continue\n"
-        + "    if printf '%s\\n' $names | xargs -n 64 rm -rf --; then deleted=$((deleted + 1));"
-        + " else failed=$((failed + 1)); fi\n"
+        + "    ok=1\n"
+        + "    for e in $names; do\n"
+        + "      if [ -L \"$e\" ]; then printf '%s\\n' \"$e\"\n"
+        + "      elif [ -f \"$e\" ]; then case $e in *.jsonl) printf '%s\\n' \"$e\" ;; esac; fi\n"
+        + "    done | xargs -n 64 rm -f -- || ok=\n"
+        + "    for e in $names; do\n"
+        + "      if [ ! -L \"$e\" ] && [ -d \"$e\" ]; then case $e in *_agents | *_blobs) printf '%s\\n' \"$e\" ;; esac; fi\n"
+        + "    done | xargs -n 64 rm -rf -- || ok=\n"
+        + "    if [ -n \"$ok\" ]; then deleted=$((deleted + 1)); else failed=$((failed + 1)); fi\n"
         + "  done\n"
         + "  [ -n \"$end\" ] || exit 72\n"
         + "  echo \"stale=$stale deleted=$deleted failed=$failed last=$last\"; }\n";
@@ -236,9 +275,9 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
 
     /// <summary>
     ///     Reads a raw <see cref="RetentionDaysKey"/> value without throwing. False means a value was set but
-    ///     is not a whole number of days from zero up, so the host should warn; either way
-    ///     <paramref name="days"/> is the period to use, and zero means retention is off (unset, zero or
-    ///     invalid).
+    ///     is not a whole number of days from 0 to <see cref="int.MaxValue"/>, or holds a control character,
+    ///     so the host should warn; either way <paramref name="days"/> is the period to use, and zero means
+    ///     retention is off (unset, zero or invalid).
     /// </summary>
     public static bool TryParseRetentionDays(string? raw, out int days)
     {
@@ -248,7 +287,13 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
             return true;
         }
 
-        if (!int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) || parsed < 0)
+        // int.TryParse reads "14\0" as 14 (it ignores trailing NULs) and skips a tab or a newline around the
+        // digits; a value carrying any control character was not written as a number of days.
+        if (
+            raw.Any(char.IsControl)
+            || !int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)
+            || parsed < 0
+        )
         {
             return false;
         }
@@ -282,8 +327,8 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
     /// <summary>
     ///     Deletes the stale conversations in the session's workspace, in bounded batches, until none is
     ///     left after the last one tried or <see cref="MaxCallsPerSweep"/> commands have run. Returns how
-    ///     many were deleted, or null when a command failed or any conversation could not be checked or
-    ///     removed; what was deleted stays deleted either way.
+    ///     many were deleted, or null when a command failed, left its operation record unreleased, or could not
+    ///     check or remove a conversation; what was deleted stays deleted either way.
     /// </summary>
     internal async Task<int?> SweepAsync(string sessionId, CancellationToken ct)
     {
@@ -353,6 +398,18 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
             failed += batch.Failed;
             finished = batch.Stale <= _groupsPerCall;
             cursor = batch.Last;
+
+            // An unreleased record holds one of the session's capped slots for an hour; see the class remarks.
+            if (!result.OperationRecordReleased)
+            {
+                _logger.LogWarning(
+                    "Transcript retention sweep for session {SessionId} stopped because the gateway still holds a "
+                        + "command's operation record, after deleting {Deleted} idle conversations",
+                    sessionId,
+                    deleted
+                );
+                return null;
+            }
         }
 
         if (!finished)

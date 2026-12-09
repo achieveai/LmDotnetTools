@@ -1,6 +1,7 @@
 using System.Net;
 using LmStreaming.Sample.Services;
 using Microsoft.Extensions.DependencyInjection;
+using Serilog.Events;
 
 namespace LmStreaming.Sample.Tests.Services;
 
@@ -14,17 +15,20 @@ public sealed class WorkspaceTranscriptRetentionCompositionTests
 {
     /// <summary>
     /// Unset, zero and anything that is not a whole number of days leave retention off and the host running;
-    /// only a positive number turns it on, and then the mirror holds the same sweeper the container does.
+    /// only a positive number turns it on, and then the mirror holds the same sweeper the container does. A value
+    /// that was set but is not a whole number of days is the only one the host warns about, naming the key.
     /// </summary>
     [Theory]
-    [InlineData(null, 0)]
-    [InlineData("0", 0)]
-    [InlineData("14", 14)]
-    [InlineData("fourteen", 0)]
-    [InlineData("99999999999", 0)]
+    [InlineData(null, 0, false)]
+    [InlineData("0", 0, false)]
+    [InlineData("14", 14, false)]
+    [InlineData("fourteen", 0, true)]
+    [InlineData("99999999999", 0, true)]
+    [InlineData("14\0", 0, true)]
     public async Task Host_turns_retention_on_only_for_a_positive_whole_number_of_days(
         string? configured,
-        int expectedDays
+        int expectedDays,
+        bool warns
     )
     {
         var settings = new Dictionary<string, string>();
@@ -33,7 +37,13 @@ public sealed class WorkspaceTranscriptRetentionCompositionTests
             settings[WorkspaceTranscriptRetention.RetentionDaysKey] = configured;
         }
 
-        await using var host = new FakeGatewayWebAppFactory(new NoGateway(), "lm-transcript-retention-test", settings);
+        HostLogCapture? capture = null;
+        await using var host = new FakeGatewayWebAppFactory(
+            new NoGateway(),
+            "lm-transcript-retention-test",
+            settings,
+            configureServices: services => capture = HostLogCapture.Install(services)
+        );
 
         var mirror = host.Services.GetRequiredService<WorkspaceTranscriptMirror>();
         var registered = host.Services.GetService<WorkspaceTranscriptRetention>();
@@ -48,6 +58,29 @@ public sealed class WorkspaceTranscriptRetentionCompositionTests
             _ = registered.Should().NotBeNull();
             _ = mirror.Retention.Should().BeSameAs(registered, "every writer the mirror creates gets this sweeper");
             _ = registered!.RetentionDays.Should().Be(expectedDays);
+        }
+
+        // The host warns before it starts serving, so the warning is in by the time its services are reachable.
+        var warnings = capture!
+            .Events.Where(logEvent =>
+                logEvent.Level == LogEventLevel.Warning
+                && logEvent.Properties.TryGetValue("Key", out var key)
+                && key is ScalarValue { Value: string name }
+                && name == WorkspaceTranscriptRetention.RetentionDaysKey
+            )
+            .Select(logEvent => logEvent.RenderMessage())
+            .ToList();
+        if (warns)
+        {
+            _ = warnings
+                .Should()
+                .ContainSingle("a value that is set but not a whole number of days warns once, naming the key")
+                .Which.Should()
+                .Contain("from 0 to 2147483647", "the warning says which values are accepted");
+        }
+        else
+        {
+            _ = warnings.Should().BeEmpty("an unset key or a whole number of days is not a mistake");
         }
     }
 

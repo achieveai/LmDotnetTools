@@ -11,9 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `TranscriptMirror:RetentionDays`, off by default. Set it to a positive whole number of days, and the host deletes a
   conversation's workspace transcript files once none of them has changed for that long. Unset or `0`, every transcript
   is kept, as before. Any other value also keeps every transcript; the host still starts and logs a warning naming the
-  key. It deletes only the transcript mirror's own files under each workspace's `.conversations` directory, never
-  conversation rows in the store. A workspace is swept at most once a day, after one of its conversations is written.
-  See ADR 0021.
+  key and the accepted range. It deletes only names and kinds the transcript writer creates under each workspace's
+  `.conversations` directory (a `.jsonl` file or link, an `_agents` or `_blobs` directory or link), never conversation
+  rows in the store. A workspace is swept at most once a day, after one of its conversations is written. See ADR 0021.
 
 - **LmStreaming: a conversation delete no longer races a sandbox retire, and an abandoned one holds nothing back
   (#1001).** A retire queued while a conversation delete still reads its sandbox records used to take the sandbox out

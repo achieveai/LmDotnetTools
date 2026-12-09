@@ -35,8 +35,8 @@ Three alternatives were rejected:
 **A host may set `TranscriptMirror:RetentionDays` to a positive whole number of days. When it does, a
 conversation's transcript files are deleted once none of them has changed for that many days. A host
 that leaves it unset or sets it to zero keeps every transcript forever, exactly as before.** Any other
-value, such as a negative number or a word, also keeps every transcript. The host still starts, and
-logs a warning that names the key.
+value, such as a negative number, a word or a value holding a control character, also keeps every
+transcript. The host still starts, and logs a warning that names the key and the accepted range.
 
 * **The unit is the conversation.** A conversation's transcript and sidecar names (its `.jsonl`,
   `_agents/` and `_blobs/`) all end in its short thread id. `WorkspaceTranscriptRetention` groups by that
@@ -47,7 +47,8 @@ logs a warning that names the key.
 * **It never runs on the flush path.** The writer reports a workspace only after a transcript splice
   commits there. One background loop sweeps each workspace at most once a day. A workspace whose sweep
   is queued or running is not queued again, and its next sweep is due a day after that sweep finished,
-  or an hour after if it failed. So a workspace is swept only after one of its conversations is written.
+  or an hour after if it failed. No timer runs: a sweep that has come due waits for the next committed
+  splice in that workspace. So a workspace is swept only after one of its conversations is written.
 * **Each sweep is bounded.** Each workspace command tries at most 200 conversations, in short-id order,
   starting after the last one the previous command tried. One sweep runs at most 1,000 commands.
 * **It touches only names in the writer's own grammar, with the type their suffix implies.** A name is
@@ -57,11 +58,19 @@ logs a warning that names the key.
   script with positional parameters, and deletes only the exact names it listed.
 * **It checks each conversation again just before removing it.** The check covers every entry that has
   the conversation's short id at that moment, so a file created after the listing keeps the group. It
-  refuses a `.conversations` that resolves anywhere other than the workspace root's own directory. It
-  removes links rather than following them.
-* **A failure keeps its conversation, and the sweep moves on.** A conversation whose check or removal
-  fails is kept and stepped over; later conversations are still swept. The sweep then counts as failed
-  and is retried an hour after it finished.
+  refuses a `.conversations` that resolves anywhere other than the workspace root's own directory. Just
+  before removal it checks each listed name's type again: a file or a link is removed with `rm -f`,
+  which removes the link itself and never follows it, and only a real `_agents` or `_blobs` directory is
+  removed recursively. A name whose type changed since the listing, such as a `.jsonl` that is now a
+  directory, is kept.
+* **Removal is best effort, and the sweep moves on.** A conversation whose check fails is kept. A
+  removal that fails part way can leave part of a group behind; what is left keeps its old file times,
+  so a later sweep finds it and tries again. Either way the conversation is stepped over and later
+  conversations are still swept. The sweep then counts as failed and is retried an hour after it
+  finished.
+* **It does not let the gateway's operation records pile up.** The SDK releases the gateway's record of
+  each command once it has read the output. A sweep stops, and counts as failed, at the first command
+  whose record was not released, so it cannot fill the session's record cap.
 
 ADR 0011's property 2 still holds: deleting a conversation never deletes its transcript. What changes is
 that, on an opted-in host, a transcript no longer lives forever. It ages out on its own clock, whether or
@@ -72,10 +81,15 @@ not its conversation still exists.
 * A workspace that is still written to holds roughly its retention period of writes. A workspace nobody
   writes to again is never swept, so it keeps what it has but no longer grows. On the review host, a
   one-off run of the same rule at 14 days removed 112 GB from 22 workspaces on 2026-12-05.
-* A conversation that is idle for longer than the period and then resumes starts a new file. A cold
-  writer rewrites the whole history from the store. A writer still in memory appends only what follows,
-  so its file's `parent_uid` chain starts mid-history, which a reader already has to tolerate after a
-  torn splice.
+* A conversation that is idle for longer than the period and then resumes starts a new file, and what
+  that file holds depends on the writer. A writer still in memory keeps its place, so it appends only
+  what follows; only in that case does the file's `parent_uid` chain start mid-history, which a reader
+  already has to tolerate after a torn splice. A writer created after a restart finds no file and
+  writes the whole history from the store, from the first row.
+* The sweeps' state lives in the host process: the queue, which workspaces have a sweep queued or
+  running, and when each is next due. A restart forgets it, so a workspace may be swept again at its
+  first committed splice after the restart. Stopping the host abandons the wait for a command already
+  sent, not the command: the gateway runs it to its end, which removes at most one batch.
 * The writer's "closed set of seven" filesystem calls is unchanged. Retention is the only other code in
   this host that changes `.conversations` on its own, and the writer's remarks name it. The guarantees
   above cover that automatic cleanup only: workspace file operations, such as an agent's shell or the

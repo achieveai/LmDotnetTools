@@ -6,6 +6,7 @@ using AchieveAi.LmDotnetTools.LmMultiTurn.SubAgents;
 using AchieveAi.LmDotnetTools.Sandbox;
 using LmStreaming.Sample.Services;
 using LmStreaming.Sample.Tests.TestDoubles;
+using Microsoft.Extensions.Logging;
 
 namespace LmStreaming.Sample.Tests.Services;
 
@@ -218,6 +219,53 @@ public sealed class WorkspaceTranscriptRetentionTests
 
     [SkippableFact]
     [UnsupportedOSPlatform("windows")]
+    public async Task Sweep_keeps_a_name_whose_type_changed_after_the_listings_and_removes_the_rest_of_its_group()
+    {
+        var shell = LiveShell();
+        var root = Directory.CreateTempSubdirectory("transcript-retention-").FullName;
+        var shims = Directory.CreateTempSubdirectory("transcript-retention-shims-").FullName;
+        try
+        {
+            var dir = Path.Combine(root, ConversationTranscriptWriter.TranscriptDirectory);
+            Seed(dir, "x-kkkkkkkkkk.jsonl", stale: true);
+            Seed(dir, "x-kkkkkkkkkk_agents/sub.jsonl", stale: true);
+            Seed(dir, "x-kkkkkkkkkk_blobs/b.json", stale: true);
+            Seed(dir, "y-kkkkkkkkkk.jsonl", stale: true);
+            // After the listings, the transcript becomes an empty directory and the agents directory an old
+            // regular file. Nothing in the group is fresh, so its check passes: only their types show that
+            // those two are no longer what the writer made.
+            var jsonl = Path.Combine(dir, "x-kkkkkkkkkk.jsonl");
+            var agents = Path.Combine(dir, "x-kkkkkkkkkk_agents");
+            var stamp = Old.ToString("yyyyMMddHHmm.ss", CultureInfo.InvariantCulture);
+            Shim(
+                shims,
+                "sort",
+                $"[ -d '{jsonl}' ] || {{ rm -rf '{jsonl}' '{agents}' && mkdir '{jsonl}' && : > '{agents}'"
+                    + $" && TZ=UTC0 touch -t {stamp} '{agents}'; }}"
+            );
+            using var retention = new WorkspaceTranscriptRetention(
+                new LocalShellWorkspaceBrowser(root, shell) { CommandEnvironment = WithShims(shims) },
+                14,
+                NullLogger<WorkspaceTranscriptRetention>.Instance
+            );
+
+            var deleted = await retention.SweepAsync("sess-local", CancellationToken.None);
+
+            // The names of the wrong type are kept, and the group's other names still go.
+            _ = deleted.Should().Be(1);
+            _ = Entries(dir).Should().BeEquivalentTo("x-kkkkkkkkkk.jsonl", "x-kkkkkkkkkk_agents");
+            _ = Directory.Exists(jsonl).Should().BeTrue();
+            _ = File.Exists(agents).Should().BeTrue();
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+            Directory.Delete(shims, recursive: true);
+        }
+    }
+
+    [SkippableFact]
+    [UnsupportedOSPlatform("windows")]
     public async Task Sweep_reads_age_from_files_not_directories_so_a_half_removed_conversation_still_goes()
     {
         var shell = LiveShell();
@@ -333,6 +381,113 @@ public sealed class WorkspaceTranscriptRetentionTests
         }
     }
 
+    [SkippableFact]
+    [UnsupportedOSPlatform("windows")]
+    public async Task Sweep_hands_find_and_rm_at_most_64_names_per_call()
+    {
+        var shell = LiveShell();
+        var root = Directory.CreateTempSubdirectory("transcript-retention-").FullName;
+        var shims = Directory.CreateTempSubdirectory("transcript-retention-shims-").FullName;
+        try
+        {
+            var dir = Path.Combine(root, ConversationTranscriptWriter.TranscriptDirectory);
+            // One idle conversation retitled a hundred times: more names than one call may take.
+            for (var i = 0; i < 100; i++)
+            {
+                Seed(dir, $"r{i:D3}-kkkkkkkkkk.jsonl", stale: true);
+            }
+
+            // Each shim records how many names it was handed: find's leading path operands (the listings
+            // pass "." and record nothing), and every name rm gets.
+            var log = Path.Combine(shims, "operands.log");
+            Shim(
+                shims,
+                "find",
+                "n=0; for a in \"$@\"; do case $a in ./*) n=$((n + 1)) ;; *) break ;; esac; done; "
+                    + $"[ $n -eq 0 ] || echo \"find $n\" >> '{log}'"
+            );
+            Shim(
+                shims,
+                "rm",
+                "n=0; for a in \"$@\"; do case $a in ./*) n=$((n + 1)) ;; esac; done; " + $"echo \"rm $n\" >> '{log}'"
+            );
+            using var retention = new WorkspaceTranscriptRetention(
+                new LocalShellWorkspaceBrowser(root, shell) { CommandEnvironment = WithShims(shims) },
+                14,
+                NullLogger<WorkspaceTranscriptRetention>.Instance
+            );
+
+            var deleted = await retention.SweepAsync("sess-local", CancellationToken.None);
+
+            _ = deleted.Should().Be(1);
+            _ = Entries(dir).Should().BeEmpty();
+            var calls = File.ReadAllLines(log)
+                .Select(line => line.Split(' '))
+                .Select(parts => (Tool: parts[0], Names: int.Parse(parts[1], CultureInfo.InvariantCulture)))
+                .ToList();
+            foreach (var tool in new[] { "find", "rm" })
+            {
+                var names = calls.Where(call => call.Tool == tool).Select(call => call.Names).ToList();
+                _ = names.Should().HaveCountGreaterThan(1, "a hundred names take more than one {0} call", tool);
+                _ = names.Should().OnlyContain(count => count <= 64, "no {0} call takes more than 64 names", tool);
+                _ = names.Sum().Should().Be(100, "every name reaches {0} once", tool);
+            }
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+            Directory.Delete(shims, recursive: true);
+        }
+    }
+
+    [SkippableFact]
+    [UnsupportedOSPlatform("windows")]
+    public async Task A_command_whose_every_selected_conversation_turns_fresh_still_lets_a_later_one_go()
+    {
+        var shell = LiveShell();
+        var root = Directory.CreateTempSubdirectory("transcript-retention-").FullName;
+        var shims = Directory.CreateTempSubdirectory("transcript-retention-shims-").FullName;
+        try
+        {
+            var dir = Path.Combine(root, ConversationTranscriptWriter.TranscriptDirectory);
+            foreach (var id in new[] { "aaaaaaaaaa", "bbbbbbbbbb", "cccccccccc" })
+            {
+                Seed(dir, $"g-{id}.jsonl", stale: true);
+            }
+
+            // After the first command's listings, both conversations it selected are written to: it deletes
+            // nothing, and the sweep must still go on past them.
+            Shim(
+                shims,
+                "sort",
+                $"touch '{Path.Combine(dir, "g-aaaaaaaaaa.jsonl")}' '{Path.Combine(dir, "g-bbbbbbbbbb.jsonl")}'"
+            );
+            var commands = 0;
+            var browser = new LocalShellWorkspaceBrowser(root, shell)
+            {
+                AfterCommand = _ => commands++,
+                CommandEnvironment = WithShims(shims),
+            };
+            using var retention = new WorkspaceTranscriptRetention(
+                browser,
+                14,
+                NullLogger<WorkspaceTranscriptRetention>.Instance,
+                groupsPerCall: 2
+            );
+
+            var deleted = await retention.SweepAsync("sess-local", CancellationToken.None);
+
+            _ = deleted.Should().Be(1);
+            _ = commands.Should().Be(2, "a command that deleted nothing still moves the cursor past what it tried");
+            _ = Entries(dir).Should().BeEquivalentTo("g-aaaaaaaaaa.jsonl", "g-bbbbbbbbbb.jsonl");
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+            Directory.Delete(shims, recursive: true);
+        }
+    }
+
     [SkippableTheory]
     [InlineData("find")]
     [InlineData("rm")]
@@ -401,26 +556,30 @@ public sealed class WorkspaceTranscriptRetentionTests
         );
         var writer = NewWriter(store, new FakeFileBrowser(), retention);
         var rows = 0;
+        var sentinels = 0;
 
-        async Task FlushAtAsync(TimeSpan elapsed, int expectedSweeps)
+        async Task FlushAtAsync(TimeSpan elapsed, int expectedWorkspaceSweeps)
         {
             clock.Now = Clock.Start + elapsed;
             // Every flush commits a new row: only a committed splice may ask for a sweep.
             rows++;
             await store.AppendMessagesAsync(ThreadId, [Row($"m{rows}", rows)]);
             _ = (await writer.FlushAsync()).Should().Be(TranscriptFlushOutcome.Written);
-            await WaitForAsync(() => retention.CompletedSweeps >= expectedSweeps);
+            // A sweep this flush queued runs before the sentinel queued after it, so the count is final, and
+            // the next flush sees that sweep's recorded due time.
+            sentinels++;
+            await SentinelAsync(retention, sweeps, sentinels);
+            _ = WorkspaceSweeps(sweeps).Should().HaveCount(expectedWorkspaceSweeps, "after the flush at {0}", elapsed);
         }
 
-        // Each step waits until the loop has FINISHED every sweep it expects, so the next flush sees that
-        // sweep's recorded due time.
-        await FlushAtAsync(TimeSpan.Zero, 1); // fails
-        await FlushAtAsync(TimeSpan.FromMinutes(59), 1);
-        await FlushAtAsync(TimeSpan.FromHours(1), 2); // retried, succeeds
+        // The clock stands still during a sweep, so each sweep finishes at the time of the flush that queued it.
+        var tick = TimeSpan.FromTicks(1);
+        await FlushAtAsync(TimeSpan.Zero, 1); // fails: the retry is due an hour later
+        await FlushAtAsync(TimeSpan.FromHours(1) - tick, 1);
+        await FlushAtAsync(TimeSpan.FromHours(1), 2); // retried, succeeds: the next is due a day later
         await FlushAtAsync(TimeSpan.FromHours(2), 2);
-        await FlushAtAsync(TimeSpan.FromHours(1) + TimeSpan.FromDays(1) - TimeSpan.FromMinutes(1), 2);
+        await FlushAtAsync(TimeSpan.FromHours(1) + TimeSpan.FromDays(1) - tick, 2);
         await FlushAtAsync(TimeSpan.FromHours(1) + TimeSpan.FromDays(1), 3);
-        await SentinelAsync(retention, sweeps, 4);
 
         _ = WorkspaceSweeps(sweeps).Should().HaveCount(3);
         _ = WorkspaceSweeps(sweeps)
@@ -466,7 +625,7 @@ public sealed class WorkspaceTranscriptRetentionTests
         // It failed at day two, so its retry is due an hour after that, not an hour after it started.
         clock.Now = Clock.Start + TimeSpan.FromDays(2) + TimeSpan.FromMinutes(59);
         retention.Note(WorkspaceId, "sess-1");
-        await SentinelAsync(retention, sweeps, 2);
+        await SentinelAsync(retention, sweeps);
         _ = WorkspaceSweeps(sweeps)
             .Should()
             .HaveCount(1, "neither the note during the sweep nor one before its retry is due queues another");
@@ -510,7 +669,7 @@ public sealed class WorkspaceTranscriptRetentionTests
         await store.AppendMessagesAsync(ThreadId, [Row("m1", 1)]);
         failMain = true;
         _ = (await writer.FlushAsync()).Should().Be(TranscriptFlushOutcome.Deferred);
-        await SentinelAsync(retention, sweeps, 1);
+        await SentinelAsync(retention, sweeps);
         _ = sweeps.CommandSessions.Should().Equal(SentinelSession);
 
         // The main splice commits and a sub-agent's then fails: the flush defers, and the workspace it wrote
@@ -531,6 +690,37 @@ public sealed class WorkspaceTranscriptRetentionTests
         _ = sweeps.CommandSessions.Should().Equal(SentinelSession, session, session);
     }
 
+    [Fact]
+    public async Task A_sweep_stops_at_the_first_command_whose_operation_record_was_not_released()
+    {
+        var sweeps = new FakeFileBrowser();
+        var batches = new Queue<string>([
+            "stale=3 deleted=1 failed=0 last=aaaaaaaaaa",
+            "stale=2 deleted=1 failed=0 last=bbbbbbbbbb",
+            "stale=1 deleted=1 failed=0 last=cccccccccc",
+        ]);
+        // The first command's record stays on the gateway; every later one would be released.
+        sweeps.ExecuteHandler = _ =>
+            sweeps.ExecResult with
+            {
+                StandardOutput = batches.Dequeue(),
+                OperationRecordReleased = sweeps.Commands.Count > 1,
+            };
+        var logger = new CapturingLogger<WorkspaceTranscriptRetention>();
+        using var retention = new WorkspaceTranscriptRetention(sweeps, 14, logger, groupsPerCall: 1);
+
+        var deleted = await retention.SweepAsync("sess-1", CancellationToken.None);
+
+        _ = deleted.Should().BeNull("a sweep that leaves records on the gateway fails, so it is retried in an hour");
+        _ = sweeps.Commands.Should().HaveCount(1, "no command follows one whose record was not released");
+        _ = logger
+            .Entries.Where(entry => entry.Level == LogLevel.Warning)
+            .Should()
+            .ContainSingle()
+            .Which.Message.Should()
+            .Contain("operation record");
+    }
+
     [Theory]
     [InlineData(null, true, 0)]
     [InlineData("0", true, 0)]
@@ -541,6 +731,8 @@ public sealed class WorkspaceTranscriptRetentionTests
     [InlineData("1.5", false, 0)]
     [InlineData("-3", false, 0)]
     [InlineData("99999999999", false, 0)]
+    [InlineData("14\0", false, 0)]
+    [InlineData("\t14", false, 0)]
     public void A_retention_setting_reads_as_whole_days_or_as_invalid_and_off_without_throwing(
         string? raw,
         bool valid,
@@ -704,20 +896,26 @@ public sealed class WorkspaceTranscriptRetentionTests
     }
 
     /// <summary>
-    /// Queues a sweep of another workspace and waits for it. The loop has one reader and runs sweeps in the
-    /// order they were queued, so once this one has run, every sweep queued before it has too, and a count
-    /// taken then is final.
+    /// Queues a sweep of another workspace and waits for it to finish. The loop has one reader and runs sweeps
+    /// in the order they were queued, so once this one has finished, every sweep queued before it has too, and
+    /// a count taken then is final. Every sweep in these tests runs one command, so the sentinel has finished
+    /// once its command is in and the loop has finished as many sweeps as there are commands. A test that
+    /// sends more than one passes 1, 2, 3...: each sentinel is its own workspace, because a workspace once
+    /// swept is not due again for a day.
     /// </summary>
     private static async Task SentinelAsync(
         WorkspaceTranscriptRetention retention,
         FakeFileBrowser sweeps,
-        int expectedSweeps
+        int ordinal = 1
     )
     {
-        retention.Note(SentinelWorkspace, SentinelSession);
+        retention.Note($"{SentinelWorkspace}-{ordinal}", SentinelSession);
         await WaitForAsync(() =>
-            retention.CompletedSweeps >= expectedSweeps && sweeps.CommandSessions.Contains(SentinelSession)
-        );
+        {
+            var sessions = sweeps.CommandSessions.ToArray();
+            return sessions.Count(session => session == SentinelSession) >= ordinal
+                && retention.CompletedSweeps >= sessions.Length;
+        });
     }
 
     /// <summary>The argv of every sweep command except the sentinel's.</summary>
