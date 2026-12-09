@@ -1,6 +1,7 @@
 extern alias Reviewd;
 
 using System.Text.Json.Nodes;
+using AchieveAi.LmDotnetTools.Misc.Storage;
 using AchieveAi.LmDotnetTools.Sandbox;
 using CodeReviewDaemon.Sample.Agents;
 using CodeReviewDaemon.Sample.Tests.Infrastructure;
@@ -418,9 +419,18 @@ public sealed class ReviewdOperatorOutputTests : IDisposable
         {
             await PrThreadBindings.SetAsync(database, repo, "17", "gone", CancellationToken.None);
 
+            // The removal marks the PR cleared, so the runner starts a new conversation for it (not one found by its
+            // title). A command that removes nothing marks nothing.
+            async Task<string?> ClearedAsync()
+            {
+                using var connection = PrThreadBindings.Connection(database);
+                return await new SqliteKvStore(connection).GetAsync<string>(PrThreadBindings.ClearedKey(repo, "17"));
+            }
+
             var mistyped = await UnbindAsync("other", database);
             mistyped["removed"]!.GetValue<bool>().Should().BeFalse();
             (await PrThreadBindings.GetAsync(database, repo, "17", CancellationToken.None)).Should().Be("gone");
+            (await ClearedAsync()).Should().BeNull();
 
             var cleared = await UnbindAsync("gone", database);
             cleared
@@ -428,6 +438,7 @@ public sealed class ReviewdOperatorOutputTests : IDisposable
                 .Should()
                 .Be($$"""{"repository":"{{repo.DisplayName}}","prId":"17","threadId":"gone","removed":true}""");
             (await PrThreadBindings.GetAsync(database, repo, "17", CancellationToken.None)).Should().BeNull();
+            (await ClearedAsync()).Should().Be("gone");
             (await UnbindAsync("gone", database))["removed"]!.GetValue<bool>().Should().BeFalse();
 
             var missing = Path.Combine(Path.GetTempPath(), $"reviewd-unbind-missing-{Guid.NewGuid():N}.db");

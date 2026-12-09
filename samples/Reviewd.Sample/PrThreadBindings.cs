@@ -21,19 +21,9 @@ internal static class PrThreadBindings
     )
     {
         using var connection = Connection(database);
-        var store = new SqliteKvStore(connection);
-        using var insert = connection.CreateCommand();
-        insert.CommandText = "INSERT INTO cache(key, value) VALUES (@key, @value) ON CONFLICT(key) DO NOTHING";
-        insert.Parameters.AddWithValue("@key", Key(repo, prId));
-        insert.Parameters.AddWithValue("@value", System.Text.Json.JsonSerializer.Serialize(threadId));
-        await insert.ExecuteNonQueryAsync(ct);
-        var existing = await store.GetAsync<string>(Key(repo, prId), ct);
-        if (existing != threadId)
-        {
-            throw new InvalidOperationException(
-                $"PR {prId} already has conversation '{existing}'; no binding was replaced."
-            );
-        }
+        _ = new SqliteKvStore(connection); // creates the cache table
+        await InsertIfAbsentAsync(connection, null, Key(repo, prId), threadId, ct);
+        await RequireBoundAsync(connection, null, prId, Key(repo, prId), threadId, ct);
     }
 
     /// <summary>
@@ -56,38 +46,35 @@ internal static class PrThreadBindings
         using var connection = Connection(database);
         _ = new SqliteKvStore(connection); // creates the cache table
         using var transaction = connection.BeginTransaction();
-        using var delete = connection.CreateCommand();
-        delete.Transaction = transaction;
-        delete.CommandText = "DELETE FROM cache WHERE key = @key AND value = @value";
-        delete.Parameters.AddWithValue("@key", Key(repo, prId));
-        delete.Parameters.AddWithValue("@value", System.Text.Json.JsonSerializer.Serialize(oldThread));
-        await delete.ExecuteNonQueryAsync(ct);
-        using var insert = connection.CreateCommand();
-        insert.Transaction = transaction;
-        insert.CommandText = "INSERT INTO cache(key, value) VALUES (@key, @value) ON CONFLICT(key) DO NOTHING";
-        insert.Parameters.AddWithValue("@key", Key(repo, prId));
-        insert.Parameters.AddWithValue("@value", System.Text.Json.JsonSerializer.Serialize(newThread));
-        await insert.ExecuteNonQueryAsync(ct);
-        using var read = connection.CreateCommand();
-        read.Transaction = transaction;
-        read.CommandText = "SELECT value FROM cache WHERE key = @key";
-        read.Parameters.AddWithValue("@key", Key(repo, prId));
-        var existing = await read.ExecuteScalarAsync(ct) is string json
-            ? System.Text.Json.JsonSerializer.Deserialize<string>(json)
-            : null;
-        // Not committed, so the transaction's disposal rolls the delete back and the binding stays as it was.
-        if (existing != newThread)
-        {
-            throw new InvalidOperationException(
-                $"PR {prId} already has conversation '{existing}'; no binding was replaced."
-            );
-        }
+        await ReplaceAsync(connection, transaction, repo, prId, oldThread, newThread, ct);
         await transaction.CommitAsync(ct);
     }
 
     /// <summary>
+    /// The move of <see cref="ReplaceAsync(string, RepoIdentity, string, string, string, CancellationToken)"/> inside
+    /// the caller's <paramref name="transaction"/>, which commits it with the caller's own writes or rolls it back with
+    /// them. A rejected move throws without undoing its delete, so the caller must not commit after it.
+    /// </summary>
+    public static async Task ReplaceAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        RepoIdentity repo,
+        string prId,
+        string oldThread,
+        string newThread,
+        CancellationToken ct
+    )
+    {
+        _ = await DeleteExactAsync(connection, transaction, Key(repo, prId), oldThread, ct);
+        await InsertIfAbsentAsync(connection, transaction, Key(repo, prId), newThread, ct);
+        await RequireBoundAsync(connection, transaction, prId, Key(repo, prId), newThread, ct);
+    }
+
+    /// <summary>
     /// Removes the binding only while it still names <paramref name="threadId"/>, and says whether it did. The
-    /// database must exist: a mistyped path is an error, not a new empty database.
+    /// database must exist: a mistyped path is an error, not a new empty database. A removal also marks the PR cleared
+    /// (<see cref="ClearedKey"/>) in the same transaction, so the runner starts a new conversation for it rather than
+    /// take the title fallback, which matches on the short repository name and can adopt another repository's.
     /// </summary>
     public static async Task<bool> ClearAsync(
         string database,
@@ -101,12 +88,29 @@ internal static class PrThreadBindings
             new SqliteConnectionStringBuilder { DataSource = database, Mode = SqliteOpenMode.ReadWrite }.ToString()
         );
         await connection.OpenAsync(ct);
-        using var delete = connection.CreateCommand();
-        delete.CommandText = "DELETE FROM cache WHERE key = @key AND value = @value";
-        delete.Parameters.AddWithValue("@key", Key(repo, prId));
-        delete.Parameters.AddWithValue("@value", System.Text.Json.JsonSerializer.Serialize(threadId));
-        return await delete.ExecuteNonQueryAsync(ct) > 0;
+        using var transaction = connection.BeginTransaction();
+        var removed = await DeleteExactAsync(connection, transaction, Key(repo, prId), threadId, ct) > 0;
+        if (removed)
+        {
+            // It stays once the PR is bound again, so the runner never again adopts a conversation by its title for it.
+            using var mark = connection.CreateCommand();
+            mark.Transaction = transaction;
+            mark.CommandText =
+                "INSERT INTO cache(key, value) VALUES (@key, @value) ON CONFLICT(key) DO UPDATE SET value = excluded.value";
+            mark.Parameters.AddWithValue("@key", ClearedKey(repo, prId));
+            mark.Parameters.AddWithValue("@value", System.Text.Json.JsonSerializer.Serialize(threadId));
+            _ = await mark.ExecuteNonQueryAsync(ct);
+        }
+        await transaction.CommitAsync(ct);
+        return removed;
     }
+
+    /// <summary>
+    /// Set by <see cref="ClearAsync"/> to the conversation it cleared from the PR's binding. An operator said that
+    /// conversation is gone, so the runner provisions a new one for the PR rather than adopt one by its title.
+    /// </summary>
+    internal static string ClearedKey(RepoIdentity repo, string prId) =>
+        $"reviewd/pr-thread-cleared/{repo.NormalizedKey}/{prId}";
 
     /// <summary>
     /// Opens Reviewd's database, creating it if it is missing, in WAL mode. This is the only open that may create the
@@ -133,6 +137,65 @@ internal static class PrThreadBindings
         {
             connection.Dispose();
             throw;
+        }
+    }
+
+    // Removes the binding at key only while it still names threadId: one that moved on is left alone.
+    private static async Task<int> DeleteExactAsync(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
+        string key,
+        string threadId,
+        CancellationToken ct
+    )
+    {
+        using var delete = connection.CreateCommand();
+        delete.Transaction = transaction;
+        delete.CommandText = "DELETE FROM cache WHERE key = @key AND value = @value";
+        delete.Parameters.AddWithValue("@key", key);
+        delete.Parameters.AddWithValue("@value", System.Text.Json.JsonSerializer.Serialize(threadId));
+        return await delete.ExecuteNonQueryAsync(ct);
+    }
+
+    // Binds threadId at key unless a binding is there already; RequireBoundAsync then says which conversation holds it.
+    private static async Task InsertIfAbsentAsync(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
+        string key,
+        string threadId,
+        CancellationToken ct
+    )
+    {
+        using var insert = connection.CreateCommand();
+        insert.Transaction = transaction;
+        insert.CommandText = "INSERT INTO cache(key, value) VALUES (@key, @value) ON CONFLICT(key) DO NOTHING";
+        insert.Parameters.AddWithValue("@key", key);
+        insert.Parameters.AddWithValue("@value", System.Text.Json.JsonSerializer.Serialize(threadId));
+        _ = await insert.ExecuteNonQueryAsync(ct);
+    }
+
+    // Throws unless the binding at key names threadId: a different binding is never replaced.
+    private static async Task RequireBoundAsync(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
+        string prId,
+        string key,
+        string threadId,
+        CancellationToken ct
+    )
+    {
+        using var read = connection.CreateCommand();
+        read.Transaction = transaction;
+        read.CommandText = "SELECT value FROM cache WHERE key = @key";
+        read.Parameters.AddWithValue("@key", key);
+        var existing = await read.ExecuteScalarAsync(ct) is string json
+            ? System.Text.Json.JsonSerializer.Deserialize<string>(json)
+            : null;
+        if (existing != threadId)
+        {
+            throw new InvalidOperationException(
+                $"PR {prId} already has conversation '{existing}'; no binding was replaced."
+            );
         }
     }
 
