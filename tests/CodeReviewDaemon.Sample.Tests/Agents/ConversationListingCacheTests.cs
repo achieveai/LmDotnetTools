@@ -84,7 +84,7 @@ public class ConversationListingCacheTests
         (await client.FindConversationAsync(Prefix("Nova-17-"), "ws", "m", CancellationToken.None))
             .Should()
             .Be(new S2SConversationMatch("fresh", "p", true));
-        (await client.GetClientToolsDisabledAsync("t2", CancellationToken.None)).Should().BeNull();
+        (await client.FindConversationAsync(Prefix("Nova-18-"), "ws", "m", CancellationToken.None)).Should().BeNull();
 
         // A preview write shows in the copy too, and a later title-only write keeps it.
         await client.UpdateMetadataAsync(fresh, "Nova-17", "head cccccccc", CancellationToken.None);
@@ -140,6 +140,144 @@ public class ConversationListingCacheTests
     }
 
     [Fact]
+    public async Task A_thread_the_copy_lacks_is_asked_of_the_host_before_it_reads_as_missing()
+    {
+        // Another process bound t9 after this process fetched its copy, which still trusts its miss.
+        var listing = Listing;
+        var handler = new FakeHttpMessageHandler().On(
+            r => r.Method == HttpMethod.Get && r.RequestUri!.Query.Contains("offset=", StringComparison.Ordinal),
+            _ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(listing) }
+        );
+        using var http = new HttpClient(handler) { BaseAddress = new Uri("http://localhost/") };
+        var client = new LmStreamingS2SClient(http, null, null, null, NewCache());
+        _ = await client.FindConversationAsync(Prefix("Nova-17-"), "ws", "m", CancellationToken.None);
+
+        listing = NewerListing;
+        // Within the miss age, but after the copy was fetched.
+        _now += TimeSpan.FromSeconds(1);
+        (await client.GetClientToolsDisabledAsync("t9", CancellationToken.None)).Should().BeTrue();
+        handler.CountRequests("/api/conversations?").Should().Be(2);
+    }
+
+    [Fact]
+    public async Task Lookups_that_miss_together_share_one_refresh_that_finds_a_thread_newer_than_the_copy()
+    {
+        // The copy lacks t8 and t9. Another process has since bound t9; t8 is gone.
+        var listing = Listing;
+        var refreshing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new FakeHttpMessageHandler().OnAsync(
+            r => r.Method == HttpMethod.Get && r.RequestUri!.Query.Contains("offset=", StringComparison.Ordinal),
+            async request =>
+            {
+                var page = listing;
+                if (page == NewerListing)
+                {
+                    _ = refreshing.TrySetResult();
+                    await release.Task;
+                }
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(page) };
+            }
+        );
+        using var http = new HttpClient(handler) { BaseAddress = new Uri("http://localhost/") };
+        var client = new LmStreamingS2SClient(http, null, null, null, NewCache());
+        _ = await client.FindConversationAsync(Prefix("Nova-17-"), "ws", "m", CancellationToken.None);
+        var copies = handler.CountRequests("/api/conversations?");
+
+        listing = NewerListing;
+        _now += TimeSpan.FromSeconds(1);
+        var t9 = client.GetClientToolsDisabledAsync("t9", CancellationToken.None);
+        await refreshing.Task;
+        // Starts at the instant t9's refresh did, while that refresh is still paging.
+        var t8 = client.GetClientToolsDisabledAsync("t8", CancellationToken.None);
+        t8.IsCompleted.Should().BeFalse("the miss waits for the refresh rather than trust the copy");
+        release.SetResult();
+
+        (await t9).Should().BeTrue();
+        (await t8).Should().BeNull();
+        (handler.CountRequests("/api/conversations?") - copies).Should().Be(1, "both misses share one refresh");
+    }
+
+    [Fact]
+    public async Task Misses_queued_behind_a_slow_scan_share_the_next_scan_however_many_wait()
+    {
+        // A cold copy, and scans slower than the 30 s miss age. Reviews whose threads are gone arrive while the first
+        // scan pages; it started before them, so it cannot prove their misses. The next scan does, once for all.
+        var scanning = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scans = 0;
+        var handler = new FakeHttpMessageHandler().OnAsync(
+            r => r.Method == HttpMethod.Get && r.RequestUri!.Query.Contains("offset=", StringComparison.Ordinal),
+            async request =>
+            {
+                // Each scan takes 31 s.
+                _now += TimeSpan.FromSeconds(31);
+                if (Interlocked.Increment(ref scans) == 1)
+                {
+                    _ = scanning.TrySetResult();
+                    await release.Task;
+                }
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(Listing) };
+            }
+        );
+        using var http = new HttpClient(handler) { BaseAddress = new Uri("http://localhost/") };
+        var client = new LmStreamingS2SClient(http, null, null, null, NewCache());
+
+        var first = client.GetClientToolsDisabledAsync("gone-0", CancellationToken.None);
+        await scanning.Task;
+        var queued = Enumerable
+            .Range(1, 4)
+            .Select(i => client.GetClientToolsDisabledAsync($"gone-{i}", CancellationToken.None))
+            .ToList();
+        queued.Should().OnlyContain(lookup => !lookup.IsCompleted, "each miss waits for the scan running");
+        release.SetResult();
+
+        (await first).Should().BeNull();
+        (await Task.WhenAll(queued)).Should().OnlyContain(disabled => disabled == null);
+        handler.CountRequests("/api/conversations?").Should().Be(2, "the queued misses share one scan");
+    }
+
+    [Fact]
+    public async Task A_scan_that_started_before_a_bound_thread_appeared_does_not_prove_it_absent()
+    {
+        // A scan of the old listing is still paging when another process binds t9, and this process then looks t9 up.
+        var listing = Listing;
+        var scanning = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scans = 0;
+        var handler = new FakeHttpMessageHandler().OnAsync(
+            r => r.Method == HttpMethod.Get && r.RequestUri!.Query.Contains("offset=", StringComparison.Ordinal),
+            async request =>
+            {
+                var page = listing;
+                if (Interlocked.Increment(ref scans) == 1)
+                {
+                    _ = scanning.TrySetResult();
+                    await release.Task;
+                }
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(page) };
+            }
+        );
+        using var http = new HttpClient(handler) { BaseAddress = new Uri("http://localhost/") };
+        var client = new LmStreamingS2SClient(http, null, null, null, NewCache());
+
+        var oldScan = client.FindConversationAsync(Prefix("Nova-17-"), "ws", "m", CancellationToken.None);
+        await scanning.Task;
+        _now += TimeSpan.FromSeconds(1);
+        listing = NewerListing;
+        var t9 = client.GetClientToolsDisabledAsync("t9", CancellationToken.None);
+        t9.IsCompleted.Should().BeFalse();
+        release.SetResult();
+
+        (await oldScan).Should().Be(new S2SConversationMatch("t1", "p", true));
+        (await t9).Should().BeTrue("the lookup takes a scan that started after it, not the old one");
+        handler.CountRequests("/api/conversations?").Should().Be(2);
+    }
+
+    private const string NewerListing =
+        """[{"threadId":"t9","title":"Nova-19","workspace":"ws","mode":"m","provider":"p","lastUpdated":300,"clientToolsDisabled":true}]""";
+
+    [Fact]
     public async Task A_thread_listed_on_two_pages_is_one_row_that_a_write_updates_and_a_delete_removes()
     {
         // A conversation created between the two page reads pushed t onto the second page as well.
@@ -165,7 +303,6 @@ public class ConversationListingCacheTests
             .Be(new S2SConversationMatch("t", "p", false));
 
         _ = await client.DeleteConversationAsync("t", CancellationToken.None);
-        (await client.GetClientToolsDisabledAsync("t", CancellationToken.None)).Should().BeNull();
         (await client.FindConversationAsync(Prefix("Nova-5-"), "ws", "m", CancellationToken.None)).Should().BeNull();
         handler.CountRequests("/api/conversations?").Should().Be(2);
     }

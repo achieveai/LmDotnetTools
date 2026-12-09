@@ -873,7 +873,7 @@ internal sealed class LmStreamingS2SClient
         ArgumentNullException.ThrowIfNull(matches);
         S2SConversationMatch? best = null;
         var bestUpdated = long.MinValue;
-        foreach (var row in await ListedConversationsAsync(stopAtThread: null, ct))
+        foreach (var row in await ListedConversationsAsync(ct))
         {
             if (
                 row.Title is null
@@ -905,11 +905,90 @@ internal sealed class LmStreamingS2SClient
     /// Whether the listed conversation <paramref name="threadId"/> was provisioned headless, so it has no
     /// <c>AskUserQuestion</c> or <c>NotifyClient</c>. Null when the listing does not contain the thread. A host
     /// that predates the <c>clientToolsDisabled</c> field reports every conversation as not headless.
+    /// <para>
+    /// The caller replaces a thread reported missing, so a miss is never read from a shared copy that may predate the
+    /// thread (another process can bind one after the copy was fetched): it is confirmed with a copy whose fetch
+    /// started no earlier than this lookup. A refresh already running when the lookup starts is waited for but not
+    /// used, since the caller read the thread from its binding first. Misses that queue behind one refresh share the
+    /// next one, so a burst of reviews whose threads are gone pages the host once per wave, not once per review.
+    /// </para>
     /// </summary>
     public async Task<bool?> GetClientToolsDisabledAsync(string threadId, CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(threadId);
-        return (await ListedConversationAsync(threadId, ct))?.ClientToolsDisabled;
+        var rows = _listing is null
+            ? await FetchListingAsync(threadId, ct)
+            : await _listing.RefreshedRowsAsync(token => FetchListingAsync(null, token), threadId, ct);
+        return rows.FirstOrDefault(row => row.ThreadId == threadId)?.ClientToolsDisabled;
+    }
+
+    /// <summary>
+    /// Whether the host enforces access (<c>GET api/identity/config</c>, its <c>enforce</c> flag). An enforcing host
+    /// answers a conversation another app owns as <c>unknown_thread</c>, as it does a deleted one; without enforcement
+    /// it hides nothing, so <c>unknown_thread</c> means deleted. A host that predates identity has no route (404)
+    /// and hides nothing. Any other failure throws, and a body without a boolean <c>enforce</c> is a contract error.
+    /// </summary>
+    public async Task<bool> IsAccessEnforcedAsync(CancellationToken ct)
+    {
+        using var response = await ExecuteAsync(HttpMethod.Get, "api/identity/config", body: null, ct);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            return false;
+        }
+        _ = response.EnsureSuccessStatusCode();
+        var body = await response.Content.ReadAsStringAsync(ct);
+        try
+        {
+            using var document = JsonDocument.Parse(body);
+            if (
+                document.RootElement.ValueKind == JsonValueKind.Object
+                && document.RootElement.TryGetProperty("enforce", out var enforce)
+                && enforce.ValueKind is JsonValueKind.True or JsonValueKind.False
+            )
+            {
+                return enforce.GetBoolean();
+            }
+        }
+        catch (JsonException)
+        {
+            // Not JSON: reported as the contract error below.
+        }
+        throw new ReviewHostContractException(
+            "The review host's identity configuration (GET api/identity/config) has no boolean 'enforce'."
+        );
+    }
+
+    /// <summary>
+    /// Whether the host still serves <paramref name="threadId"/>, asked through its recursive sub-agent tree
+    /// (<c>GET api/conversations/{threadId}/subagents?recursive=true</c>). That route answers 404
+    /// <c>unknown_thread</c> for a thread the host does not know; run-state and messages answer one as idle and
+    /// empty. The host answers a deleted thread and one hidden from this caller alike. A busy tree (503
+    /// <c>hierarchy_busy</c>) is reached only past authorization, so that thread is served. Any other failure
+    /// throws, a bare 404 (a host without the route) included.
+    /// </summary>
+    public async Task<bool> IsConversationServedAsync(string threadId, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(threadId);
+        using var response = await ExecuteAsync(
+            HttpMethod.Get,
+            $"api/conversations/{Uri.EscapeDataString(threadId)}/subagents?recursive=true",
+            body: null,
+            ct
+        );
+        if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.ServiceUnavailable)
+        {
+            var code = TryReadStringProperty(await response.Content.ReadAsStringAsync(ct), "code");
+            if (response.StatusCode == HttpStatusCode.NotFound && code == "unknown_thread")
+            {
+                return false;
+            }
+            if (response.StatusCode == HttpStatusCode.ServiceUnavailable && code == "hierarchy_busy")
+            {
+                return true;
+            }
+        }
+        _ = response.EnsureSuccessStatusCode();
+        return true;
     }
 
     /// <summary>
@@ -959,9 +1038,6 @@ internal sealed class LmStreamingS2SClient
         }
     }
 
-    private async Task<ConversationListingCache.Row?> ListedConversationAsync(string threadId, CancellationToken ct) =>
-        (await ListedConversationsAsync(threadId, ct)).FirstOrDefault(row => row.ThreadId == threadId);
-
     /// <summary>
     /// <paramref name="threadId"/>'s row as the host lists it now, read past the shared copy, which then takes it.
     /// A binding check must see the current workspace, mode and provider: another caller may have switched the
@@ -977,17 +1053,11 @@ internal sealed class LmStreamingS2SClient
         return current;
     }
 
-    /// <summary>
-    /// The host's conversation listing, newest first, from the shared copy when there is one. Without a copy, a
-    /// lookup for <paramref name="stopAtThread"/> stops paging at the page that holds it.
-    /// </summary>
-    private Task<IReadOnlyList<ConversationListingCache.Row>> ListedConversationsAsync(
-        string? stopAtThread,
-        CancellationToken ct
-    ) =>
+    /// <summary>The host's conversation listing, newest first, from the shared copy when there is one.</summary>
+    private Task<IReadOnlyList<ConversationListingCache.Row>> ListedConversationsAsync(CancellationToken ct) =>
         _listing is null
-            ? FetchListingAsync(stopAtThread, ct)
-            : _listing.RowsAsync(token => FetchListingAsync(null, token), stopAtThread, ct);
+            ? FetchListingAsync(stopAtThread: null, ct)
+            : _listing.RowsAsync(token => FetchListingAsync(null, token), threadId: null, ct);
 
     // The host reads every conversation's key for each created-order page, whatever its size, so the largest page
     // it allows costs the same per call as the smallest and needs a tenth of the calls.
@@ -1481,15 +1551,19 @@ internal sealed class LmStreamingS2SClient
     }
 
     /// <summary>
-    /// Like <see cref="ReadStringProperty"/> but returns null instead of throwing when the body is not JSON or
-    /// the property is missing. Used for refusal bodies, which must be surfaced, not thrown.
+    /// Like <see cref="ReadStringProperty"/> but returns null instead of throwing when the body is not a JSON object
+    /// or the property is missing. Used for refusal bodies, which must be surfaced, not thrown.
     /// </summary>
     private static string? TryReadStringProperty(string body, string propertyName)
     {
         try
         {
             using var doc = JsonDocument.Parse(body);
-            if (doc.RootElement.TryGetProperty(propertyName, out var value) && value.ValueKind == JsonValueKind.String)
+            if (
+                doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty(propertyName, out var value)
+                && value.ValueKind == JsonValueKind.String
+            )
             {
                 var text = value.GetString();
                 if (!string.IsNullOrEmpty(text))
