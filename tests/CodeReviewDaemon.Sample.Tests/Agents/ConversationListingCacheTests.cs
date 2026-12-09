@@ -278,6 +278,26 @@ public class ConversationListingCacheTests
         """[{"threadId":"t9","title":"Nova-19","workspace":"ws","mode":"m","provider":"p","lastUpdated":300,"clientToolsDisabled":true}]""";
 
     [Fact]
+    public async Task A_copy_at_its_max_age_does_not_answer_a_headless_lookup_even_for_a_thread_it_lists()
+    {
+        // The copy lists t1 as headless, and the host deletes t1 after. Once the copy reaches its max age, a lookup of
+        // t1 scans again and reads t1 as missing, rather than take the stale row as proof that t1 is still there.
+        var listing = Listing;
+        var handler = new FakeHttpMessageHandler().On(
+            r => r.Method == HttpMethod.Get && r.RequestUri!.Query.Contains("offset=", StringComparison.Ordinal),
+            _ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(listing) }
+        );
+        using var http = new HttpClient(handler) { BaseAddress = new Uri("http://localhost/") };
+        var client = new LmStreamingS2SClient(http, null, null, null, NewCache());
+        (await client.GetClientToolsDisabledAsync("t1", CancellationToken.None)).Should().BeTrue();
+
+        listing = NewerListing;
+        _now += TimeSpan.FromMinutes(10);
+        (await client.GetClientToolsDisabledAsync("t1", CancellationToken.None)).Should().BeNull();
+        handler.CountRequests("/api/conversations?").Should().Be(2, "the expired copy is scanned again");
+    }
+
+    [Fact]
     public async Task A_thread_listed_on_two_pages_is_one_row_that_a_write_updates_and_a_delete_removes()
     {
         // A conversation created between the two page reads pushed t onto the second page as well.
