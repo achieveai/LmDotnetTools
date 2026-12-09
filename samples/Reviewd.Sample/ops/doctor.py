@@ -815,11 +815,14 @@ held = None
 
 
 def publish(path, text):
-    """Replaces path with text in one step, through a staging file this run makes new beside it (mkstemp: a name no
-    file had, so it never takes another store's flag, whatever that flag is named): a reader sees the old file or the
-    new one, and two runs never write the same staging file. Each run removes its own, a stopped one too: a stop that
-    arrives while mkstemp makes the file waits until publish holds its name. publish deletes no other file, so it
-    needs no sweep that could take a flag or follow a link. Only a run killed outright (SIGKILL) leaves its file."""
+    """Replaces path with text in one step, through a staging file this run makes beside it, <flag name>.<random>.tmp.
+    mkstemp creates it exclusively, so it never takes a name that exists when staging starts, another store's flag
+    included; a flag that is configured but not yet written has no such guard. A reader sees the old file or the new
+    one, and two runs never write the same staging file. On an error or a stop, publish removes its own staging file,
+    best effort: a close or unlink that fails is ignored, so the original error is the one raised, and the file stays.
+    A SIGTERM that arrives while mkstemp makes the file waits until publish holds its name. A Ctrl-C (SIGINT, which is
+    not held) in that window, or a SIGKILL anywhere, can still leave the file. publish deletes no other file: there is
+    no sweep that could take a flag or follow a link."""
     global held
     handle = staging = None
     try:
@@ -836,7 +839,7 @@ def publish(path, text):
         os.chmod(staging, 0o644)
         os.replace(staging, path)
     except BaseException:
-        # Closed first: Windows deletes no file that is still open.
+        # Best effort, so the original error stays the one raised. Closed first: Windows deletes no file still open.
         if handle is not None:
             with contextlib.suppress(OSError):
                 os.close(handle)
@@ -923,8 +926,8 @@ def main(argv):
     if command == "check":
         return check(now, probe)
     if command == "throttle":
-        # systemd stops a run with SIGTERM. As SystemExit it unwinds through publish, which removes its staging file
-        # (one that arrives while mkstemp makes it waits until publish holds its name).
+        # systemd stops a run with SIGTERM. As SystemExit it unwinds through publish, which removes its staging file,
+        # best effort (one that arrives while mkstemp makes it waits until publish holds its name).
         previous = signal.signal(signal.SIGTERM, stopped)
         try:
             return throttle_run(argv, now, probe)

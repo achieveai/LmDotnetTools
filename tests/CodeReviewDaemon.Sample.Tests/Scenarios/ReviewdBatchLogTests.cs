@@ -296,8 +296,9 @@ public sealed class ReviewdBatchLogTests : IDisposable
         name => variables.FirstOrDefault(variable => variable.Name == name).Value;
 
     // The batch as RunBatchAsync wires it, given variables instead of the process's: REVIEWD_ROOT names a root that is
-    // not the default one, and doctor.py's flag there is on. Of two free slots one pass starts one new PR, and the
-    // other waits while it runs. Read anywhere else, the flag is missed and both start at once.
+    // not the default one, holding an active flag the test writes by hand in doctor.py's format (doctor.py does not
+    // run). Of two free slots one pass starts one new PR, and the other waits while it runs. Read anywhere else, the
+    // flag is missed and both start at once.
     [Fact]
     public async Task A_batch_under_REVIEWD_ROOT_starts_one_new_pr_while_doctors_flag_there_is_on()
     {
@@ -328,6 +329,7 @@ public sealed class ReviewdBatchLogTests : IDisposable
             }
 
             var schedule = batch.RunLiveAsync();
+            var passed = false;
             try
             {
                 await batch.UntilAsync(() => Started() >= 1);
@@ -335,17 +337,21 @@ public sealed class ReviewdBatchLogTests : IDisposable
                 Started().Should().Be(1, "a slowed batch starts a new PR only while none of its reviews runs");
                 release.SetResult();
                 await batch.UntilAsync(() => Started() == 2);
+                passed = true;
             }
             finally
             {
-                // Stopped and joined before the fixture deletes its database, when an assertion above failed too. That
-                // failure stays the one reported: the join waits, bounded, and throws nothing.
+                // Stopped and joined, with no time limit, before the fixture deletes its database, whatever happened
+                // above. After a failure above, an error from the join is dropped: that failure stays the reported one.
                 _ = release.TrySetResult();
                 batch.Cancellation.Cancel();
-                _ = await Task.WhenAny(schedule, Task.Delay(TimeSpan.FromSeconds(10)));
+                try
+                {
+                    await schedule;
+                }
+                catch (Exception) when (!passed) { }
             }
 
-            await schedule.WaitAsync(TimeSpan.FromSeconds(10));
             batch.Runs.Should().BeEquivalentTo(["1:fresh", "2:fresh"]);
             Count(_out.ToString(), $"Upstream slow mode until {until:u}").Should().Be(1);
         }

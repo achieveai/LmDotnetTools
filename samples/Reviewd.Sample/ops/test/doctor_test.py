@@ -985,6 +985,39 @@ class Throttle(unittest.TestCase):
                 self.throttle(NOW, *[("agency.internal", 503)] * 3)
             self.assertEqual(self.staged(), [], "a failed or interrupted publish removes its staging file")
 
+    def test_a_staging_file_a_failed_publish_cannot_remove_stays_and_the_next_run_still_publishes(self):
+        # Cleanup is best effort: its own failure is ignored, so the replace's error is the one raised.
+        self.slow.write_text("2026-10-21T12:10:00Z\tearlier\n")
+        full = OSError(28, "No space left on device")
+        with mock.patch.object(doctor.os, "replace", side_effect=full), \
+                mock.patch.object(doctor.os, "unlink", side_effect=PermissionError(13, "Permission denied")), \
+                self.assertRaises(OSError) as raised:
+            self.throttle(NOW, *[("agency.internal", 503)] * 3)
+        self.assertIs(raised.exception, full)
+        self.assertEqual(self.slow.read_text(), "2026-10-21T12:10:00Z\tearlier\n")
+        [left] = self.staged()
+        self.assertRegex(left, r"^ADMISSION-SLOW\.\w{8}\.tmp$")
+        # The next run publishes beside it and leaves it: nothing deletes a file by its name.
+        self.assertEqual(self.throttle(NOW, *[("agency.internal", 503)] * 3), NOW + doctor.SLOW_FOR)
+        self.assertEqual(self.slow.read_text(), "2026-10-21T12:30:00Z\t3 upstream 429/503 (Bluebird 3)\n")
+        self.assertEqual(self.staged(), [left])
+
+    def test_a_mkstemp_that_fails_raises_its_error_keeps_the_flag_and_holds_no_later_stop(self):
+        # No staging name exists yet, so there is nothing to remove, and the hold must not outlive the call.
+        self.slow.write_text("2026-10-21T12:10:00Z\tearlier\n")
+        full = OSError(28, "No space left on device")
+        with mock.patch.object(doctor.tempfile, "mkstemp", side_effect=full), self.assertRaises(OSError) as raised:
+            self.throttle(NOW, *[("agency.internal", 503)] * 3)
+        self.assertIs(raised.exception, full)
+        self.assertEqual(self.slow.read_text(), "2026-10-21T12:10:00Z\tearlier\n")
+        self.assertEqual(self.staged(), [])
+        self.assertIsNone(doctor.held)
+        with self.assertRaises(SystemExit) as stopped:
+            doctor.stopped(signal.SIGTERM, None)
+        self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM, "a later stop exits at once")
+        self.assertEqual(self.throttle(NOW, *[("agency.internal", 503)] * 3), NOW + doctor.SLOW_FOR)
+        self.assertEqual(self.slow.read_text(), "2026-10-21T12:30:00Z\t3 upstream 429/503 (Bluebird 3)\n")
+
     def test_two_flags_in_one_folder_both_publish_whichever_runs_first(self):
         # REVIEWD_SLOW_FILE can name any file beside another store's flag, a name publish once staged under included.
         for other in (".ADMISSION-SLOW.staging", "ADMISSION-SLOW.abcdefgh.tmp"):
