@@ -1701,6 +1701,76 @@ public class MultiTurnAgentLoopTests
         }
     }
 
+    [Fact]
+    public async Task A_run_completed_ahead_of_its_answer_save_tells_readers_once_the_answer_is_stored()
+    {
+        // A completion whose save wait ran out goes ahead while the answer is still on its way, so a reader that
+        // loads the transcript on it misses the answer. A store append publishes nothing, so the notice that the
+        // held saves finished is the one thing that can send that reader back for it (#1033).
+        const string ThreadId = "late-answer-notice-thread";
+        SetupMockAgentResponse([new TextMessage { Text = "answer", Role = Role.Assistant }]);
+        var store = new AppendGateStore(new InMemoryConversationStore(), holds: IsAnswer);
+        await using var loop = new MultiTurnAgentLoop(
+            _mockAgent.Object,
+            new FunctionRegistry(),
+            ThreadId,
+            store: store,
+            logger: new CapturingLogger<MultiTurnAgentLoop>()
+        );
+        var clock = new SaveWaitTestClock();
+        loop.SaveWaitClock = clock;
+        loop.IssuedSavesWaitBudget = Budget;
+        var probe = new RunCompletionProbe<bool>(loop, _ => Task.FromResult(true));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        // The notice is live-only, so the reader subscribes before the run. The first MoveNextAsync registers it
+        // before it returns; the rest of the stream is read in the background.
+        var notices = new System.Collections.Concurrent.ConcurrentQueue<TranscriptSettledMessage>();
+        var settled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var subscription = loop.SubscribeAsync(cts.Token).GetAsyncEnumerator(cts.Token);
+        var registered = subscription.MoveNextAsync();
+        _ = Task.Run(
+            async () =>
+            {
+                for (var more = await registered; more; more = await subscription.MoveNextAsync())
+                {
+                    if (subscription.Current is TranscriptSettledMessage notice)
+                    {
+                        notices.Enqueue(notice);
+                        _ = settled.TrySetResult();
+                    }
+                }
+            },
+            cts.Token
+        );
+
+        _ = loop.RunAsync(cts.Token);
+        try
+        {
+            var run = SaveWait.RunAsync(loop, "hi", cts.Token);
+            await clock.RunOutAsync(Budget, probe, publishedBefore: 0, cts.Token);
+            (await run.WaitAsync(Watchdog, cts.Token)).IsError.Should().BeFalse();
+
+            // The run is over and its answer still held, so nothing has landed and nothing may be announced. The
+            // pause is a bounded probe: a slow machine can only make it pass.
+            await Task.Delay(100, cts.Token);
+            notices.Should().BeEmpty("the answer is still held, so the transcript has not settled");
+
+            store.Release();
+            await settled.Task.WaitAsync(Watchdog, cts.Token);
+
+            notices.Should().ContainSingle().Which.ThreadId.Should().Be(ThreadId);
+            (await SaveWait.StoredTextsAsync(store, ThreadId, cts.Token))
+                .Should()
+                .Equal(["hi", "answer"], "a reader sent back by the notice finds the answer");
+        }
+        finally
+        {
+            store.Release();
+            await cts.CancelAsync();
+        }
+    }
+
     /// <summary>Passes every entry to <paramref name="inner"/>, then hands its rendered message to <paramref name="onLog"/>.</summary>
     private sealed class HookedLogger<T>(ILogger<T> inner, Action<string> onLog) : ILogger<T>
     {

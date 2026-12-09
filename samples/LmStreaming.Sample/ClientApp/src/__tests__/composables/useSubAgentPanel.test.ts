@@ -2091,3 +2091,46 @@ describe('useSubAgentPanel — an error that names the reply it is about', () =>
     expect(panel.error.value).toContain('read-only');
   });
 });
+
+describe('useSubAgentPanel — transcript_settled reloads a focus loaded before its last row landed (#1033)', () => {
+  // A child's run was reported complete while a row it issued was still on its way to the store. A focus
+  // opened in between loaded the transcript without that row, and no live frame carries it again, so the
+  // notice that the row landed is the panel's cue to read the transcript back.
+  function row(id: string, idx: number, role: 'user' | 'assistant', text: string) {
+    return {
+      id, threadId: 'subagent-a1', runId: RUN, generationId: GEN, messageOrderIdx: idx,
+      timestamp: 1000 + idx, messageType: 'text', role,
+      messageJson: JSON.stringify({ $type: MessageType.Text, role, text }),
+    };
+  }
+
+  async function focusWithHistory(...loads: ReturnType<typeof row>[][]) {
+    for (const load of loads) convMocks.loadConversationMessages.mockResolvedValueOnce(load);
+    subAgentsMocks.listSubAgents.mockResolvedValue([summary('a1', { status: 'completed' })]);
+    const panel = useSubAgentPanel(() => 'parent-1');
+    await panel.refreshChildren();
+    await panel.focusChild('a1');
+    return panel;
+  }
+
+  /** Lets the reload's fetch resolve and its rows apply. */
+  const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+  it('reads the transcript again and shows the row that landed after the run completed', async () => {
+    const panel = await focusWithHistory(
+      [row('p-user', 0, 'user', 'go')],
+      [row('p-user', 0, 'user', 'go'), row('p-asst', 1, 'assistant', 'done!')],
+    );
+    expect(assistantText(panel.focusedDisplayItems.value), 'the first read came before the answer was stored').toEqual([]);
+
+    captured[0].callbacks.onMessage({ $type: 'transcript_settled', threadId: 'subagent-a1' });
+    await settle();
+
+    expect(convMocks.loadConversationMessages).toHaveBeenCalledTimes(2);
+    expect(assistantText(panel.focusedDisplayItems.value)).toEqual(['done!']);
+    // Merged by key on top of what was shown: the row both reads returned appears once, and the notice
+    // itself renders nothing.
+    expect(panel.focusedDisplayItems.value.filter((i) => i.type === 'user-message')).toHaveLength(1);
+    expect(panel.focusedDisplayItems.value).toHaveLength(2);
+  });
+});

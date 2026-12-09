@@ -885,7 +885,8 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     /// whether they all finished. Past the budget the saves carry on in the background. While a wait that
     /// ran out is still unfinished this does not wait again: every row issued since is saved behind it.
     /// Cancellation, including one that lands as the budget runs out, is thrown. Every wait shares one join
-    /// over the saves, so a wait that ends early leaves nothing of its own behind.
+    /// over the saves, so a wait that ends early leaves nothing of its own behind. When a wait runs out, a
+    /// <see cref="TranscriptSettledMessage"/> follows once those saves finish (#1033).
     /// </summary>
     internal async Task<bool> WaitForIssuedSavesWithinBudgetAsync(string? runId, CancellationToken ct)
     {
@@ -913,7 +914,12 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
             SaveWaitExpiredForTest?.Invoke();
             // Recorded before a stop is honoured: the saves are as unfinished whatever ends this wait, and a run
             // restarted after the stop must skip its wait, not run out a second budget behind them (#1039).
-            Volatile.Write(ref _expiredSaveWait, issued);
+            // The wait that records a join also announces when it finishes, so two waits that run out on the
+            // same join send readers one notice, not two (#1033).
+            if (!ReferenceEquals(Interlocked.Exchange(ref _expiredSaveWait, issued), issued))
+            {
+                AnnounceWhenSettled(issued);
+            }
             // A stop that lands as the budget runs out still stops the run: nothing may report it completed.
             ct.ThrowIfCancellationRequested();
             Logger.LogWarning(
@@ -928,6 +934,35 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
         {
             Logger.LogWarning(ex, "Waiting for issued message saves failed for thread {ThreadId}", ThreadId);
             return false;
+        }
+    }
+
+    // #1033: a completion that went ahead of its saves left readers that loaded the transcript on it without
+    // those rows, and a store append publishes nothing, so the end of the join is announced. Off the thread
+    // that finishes the join: that is whoever completed the last save, and publishing takes locks of its own.
+    private void AnnounceWhenSettled(Task expired) =>
+        _ = expired.ContinueWith(
+            static (_, state) => ((MultiTurnAgentBase)state!).PublishTranscriptSettled(),
+            this,
+            CancellationToken.None,
+            TaskContinuationOptions.None,
+            TaskScheduler.Default
+        );
+
+    private void PublishTranscriptSettled()
+    {
+        try
+        {
+            Logger.LogInformation(
+                "Thread {ThreadId}: the message saves a run completed without have finished; telling readers",
+                ThreadId
+            );
+            _ = PublishToAllAsync(new TranscriptSettledMessage(ThreadId), CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            // Best effort, like every other live notice: a reader that misses it still has the stored rows.
+            Logger.LogDebug(ex, "Failed to publish the transcript-settled notice for thread {ThreadId}", ThreadId);
         }
     }
 

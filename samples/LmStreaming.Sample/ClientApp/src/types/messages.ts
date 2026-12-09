@@ -46,6 +46,8 @@ export const MessageType = {
   CompactionStatus: 'compaction_status',
   // Live-only provider retry frame: the model call failed (429/5xx/transport) and is being retried (#930)
   ProviderRetry: 'provider_retry',
+  // Live-only notice that row saves a run's completion stopped waiting for have finished (#1033)
+  TranscriptSettled: 'transcript_settled',
 } as const;
 
 export type MessageTypeValue = (typeof MessageType)[keyof typeof MessageType];
@@ -651,6 +653,18 @@ export interface ProviderRetryMessage extends IMessage {
 }
 
 /**
+ * TranscriptSettledMessage matching C# TranscriptSettledMessage.cs (#1033): a run was reported complete
+ * while a row it issued was still on its way to the store, and that row has now landed (or failed for
+ * good). A view that loaded the stored transcript since that completion may lack the row and should load
+ * it again. Transient and content-free: it renders nothing.
+ */
+export interface TranscriptSettledMessage extends IMessage {
+  $type: typeof MessageType.TranscriptSettled;
+  /** The thread whose transcript settled. Optional on the wire. */
+  threadId?: string | null;
+}
+
+/**
  * Union type for all message types
  */
 export type Message =
@@ -678,7 +692,8 @@ export type Message =
   | ContextPressureMessage
   | CompactionCheckpointMessage
   | CompactionStatusMessage
-  | ProviderRetryMessage;
+  | ProviderRetryMessage
+  | TranscriptSettledMessage;
 
 // Type guard functions
 
@@ -794,6 +809,10 @@ export function isContextPressureMessage(msg: IMessage): msg is ContextPressureM
 
 export function isProviderRetryMessage(msg: IMessage): msg is ProviderRetryMessage {
   return msg.$type === MessageType.ProviderRetry;
+}
+
+export function isTranscriptSettledMessage(msg: IMessage): msg is TranscriptSettledMessage {
+  return msg.$type === MessageType.TranscriptSettled;
 }
 
 export function isCompactionStatusMessage(msg: IMessage): msg is CompactionStatusMessage {

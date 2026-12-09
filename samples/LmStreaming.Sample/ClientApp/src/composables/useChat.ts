@@ -40,6 +40,7 @@ import {
   isContextPressureMessage,
   isCompactionStatusMessage,
   isProviderRetryMessage,
+  isTranscriptSettledMessage,
   normalizeReasoningVisibility,
 } from '@/types';
 import { sendChatMessage } from '@/api/chatClient';
@@ -1095,6 +1096,14 @@ export function useChat(options: UseChatOptions = {}) {
       if (!msg.threadId || !threadId.value || msg.threadId === threadId.value) {
         providerRetry.value = msg;
       }
+      return;
+    }
+
+    // A row save the server's run completion stopped waiting for has finished (#1033). This view got
+    // that row live, so there is nothing to render or reload; the frame matters to views that read the
+    // stored transcript (the sub-agent focus panel). Ignored before the retry-clearing below because it
+    // says nothing about a provider call.
+    if (isTranscriptSettledMessage(msg)) {
       return;
     }
     if (!isNotifyMessage(msg) && !isAgentMessage(msg)) {

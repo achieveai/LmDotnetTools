@@ -191,8 +191,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   run-ledger write still comes before the completion, and a store that serializes writes (SQLite) can hold it behind
   the same unfinished append.
   A store that never answers keeps every later row queued behind the held one, in memory, until the agent stops taking
-  new input at `MaxUnsavedRows` (#1038). Not yet bounded: a reader that loads the transcript after the budget ran out
-  is not told when the held row lands (#1033).
+  new input at `MaxUnsavedRows` (#1038). A reader that loads the transcript after the budget ran out is told when the
+  held rows land: the agent publishes a live `transcript_settled` notice (`TranscriptSettledMessage`), the workspace
+  transcript mirror flushes again on it, and a focused sub-agent view reloads (#1033).
 
 - **`ToolOutputSpillOptions.TimeProvider`.** The clock `SaveTimeout` is measured on; defaults to `TimeProvider.System`.
 
