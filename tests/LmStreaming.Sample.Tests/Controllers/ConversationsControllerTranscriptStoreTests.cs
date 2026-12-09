@@ -58,4 +58,54 @@ public class ConversationsControllerTranscriptStoreTests
         Assert.IsType<AcceptedResult>(retried);
         agent.SendCount.Should().Be(1, "the retry reached the agent instead of reconciling to the refused send");
     }
+
+    [Fact]
+    public async Task A_duplicate_that_arrives_while_the_first_send_is_refused_is_not_told_it_was_accepted()
+    {
+        // The first send holds the key's admission while its agent refuses it, then gives the admission back. A
+        // duplicate arriving in between found that record still pending and was answered 202 (queued: false), so
+        // its caller held an input id for a turn that never ran. No receipt exists yet, so it is told to retry.
+        const string ThreadId = "thread-send-store-behind-duplicate";
+        var store = new InMemoryConversationStore();
+        await using var pool = new MultiTurnAgentPool(
+            (threadId, _, _) => new MultiTurnAgentPool.AgentCreationResult(new BackloggedAgent(threadId)),
+            NullLogger<MultiTurnAgentPool>.Instance
+        );
+        var agent = (BackloggedAgent)
+            pool.GetOrCreateAgent(ThreadId, SystemChatModes.GetById(SystemChatModes.DefaultModeId)!);
+        await store.SaveMetadataAsync(
+            ThreadId,
+            new ThreadMetadata
+            {
+                ThreadId = ThreadId,
+                LastUpdated = 1,
+                Properties = ImmutableDictionary<string, object>.Empty.SetItem(
+                    MultiTurnAgentPool.ModePropertyKey,
+                    SystemChatModes.DefaultModeId
+                ),
+            }
+        );
+        ConversationsController Controller() =>
+            ConversationsControllerTests.CreateController(
+                store,
+                pool,
+                ConversationsControllerTests.ModeStoreResolvingSystemModes()
+            );
+        var request = new SendMessageRequest { Text = "hello", IdempotencyKey = "sent-twice" };
+        agent.SendGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var first = Controller().SendMessage(ThreadId, request, CancellationToken.None);
+        await agent.SendEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var duplicate = await Controller().SendMessage(ThreadId, request, CancellationToken.None);
+
+        var pending = duplicate.Should().BeAssignableTo<ObjectResult>().Subject;
+        pending.StatusCode.Should().Be(503, "no receipt says the input was queued, and it never will be");
+        JsonSerializer.Serialize(pending.Value).Should().Contain("\"code\":\"admission_pending\"");
+
+        agent.SendGate.SetResult();
+        var refused = (await first).Should().BeAssignableTo<ObjectResult>().Subject;
+        refused.StatusCode.Should().Be(503);
+        JsonSerializer.Serialize(refused.Value).Should().Contain("\"code\":\"transcript_store_unresponsive\"");
+        agent.SendCount.Should().Be(0, "neither send queued anything");
+    }
 }

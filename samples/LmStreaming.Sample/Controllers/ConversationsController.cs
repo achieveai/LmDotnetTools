@@ -2248,7 +2248,9 @@ public class ConversationsController(
     /// id is derived from the caller's key, the SAME answer comes back for every later retry, wedging that
     /// key for the whole of the caller's deadline. So a Pending record is resolved rather than reported:
     /// against the thread's live state first, then, only once the input is provably not live and the record
-    /// is too old to belong to a send still on its way to the queue, by re-taking it.
+    /// is too old to belong to a send still on its way to the queue, by re-taking it. Until one of those
+    /// settles it, a retry is answered 503 <see cref="AdmissionPendingCode"/>: the send still holding the
+    /// record may be refused and release it (#1038).
     /// </para>
     /// </summary>
     /// <returns>The reconciled response, or null when this caller may enqueue.</returns>
@@ -2293,17 +2295,19 @@ public class ConversationsController(
             }
 
             // Every healthy send looks abandoned for the instant between taking its admission and queueing
-            // its input. Only a record that has outlived that handoff may be re-taken.
+            // its input. Only a record that has outlived that handoff may be re-taken. Until then the first
+            // send can still be refused (#1038) and give the admission back, so this answer must not claim it
+            // was accepted.
             if (timeProvider.GetUtcNow() - granted.AcceptedAt < UnsettledAdmissionGrace)
             {
                 logger.LogInformation(
-                    "SendMessage for thread {ThreadId} reconciled to just-admitted input {InputId} that has "
-                        + "not reached the queue yet; nothing was queued",
+                    "SendMessage for thread {ThreadId} found input {InputId} admitted but not queued yet; "
+                        + "nothing was queued and the caller is asked to retry",
                     admission.ThreadId,
                     admission.InputId
                 );
 
-                return AcceptedAdmission(granted, queued: false);
+                return AdmissionPending(admission.ThreadId);
             }
 
             // Retract it under the ABANDONED reservation's own token. That is a compare-and-set on the
@@ -2322,12 +2326,13 @@ public class ConversationsController(
             {
                 logger.LogInformation(
                     "SendMessage for thread {ThreadId} left the unsettled admission for input {InputId} to "
-                        + "the caller that is already recovering it; nothing was queued",
+                        + "the caller that is already recovering it; nothing was queued and the caller is "
+                        + "asked to retry",
                     admission.ThreadId,
                     admission.InputId
                 );
 
-                return AcceptedAdmission(granted, queued: false);
+                return AdmissionPending(admission.ThreadId);
             }
 
             logger.LogWarning(
@@ -2389,6 +2394,26 @@ public class ConversationsController(
     /// to recover leaves the key as it was, which is a delay rather than a duplicate.
     /// </summary>
     private const int UnsettledAdmissionRecoveryAttempts = 3;
+
+    /// <summary>
+    /// The answer to a repeat of a key whose admission is still <see cref="InputAcceptanceState.Pending"/> and
+    /// whose input is not live: no receipt says it was queued, and the send holding the admission may yet be
+    /// refused or fail and give it back. A retryable 503, like the other refusals of this endpoint, so the caller
+    /// repeats the key until the record holds an outcome instead of holding a 202 for an input that never ran.
+    /// </summary>
+    private ObjectResult AdmissionPending(string threadId) =>
+        StatusCode(
+            StatusCodes.Status503ServiceUnavailable,
+            new
+            {
+                error = AdmissionPendingCode,
+                code = AdmissionPendingCode,
+                threadId,
+            }
+        );
+
+    /// <summary>The error code of <see cref="AdmissionPending"/>.</summary>
+    internal const string AdmissionPendingCode = "admission_pending";
 
     /// <summary>
     /// The one place a <see cref="SendMessageResponse"/> is shaped, so a fresh send and a repeat of the same

@@ -2,6 +2,7 @@ using AchieveAi.LmDotnetTools.LmTestUtils;
 using LmStreaming.Sample.Services;
 using LmStreaming.Sample.Tests.TestDoubles;
 using LmStreaming.Sample.WebSocket;
+using Microsoft.Extensions.Logging;
 
 namespace LmStreaming.Sample.Tests.WebSocket;
 
@@ -76,9 +77,63 @@ public sealed class ChatWebSocketManagerTranscriptStoreTests
         await handlerTask;
     }
 
+    [Fact]
+    public async Task The_refusal_warning_keeps_a_thread_id_with_a_line_break_on_one_log_line()
+    {
+        // The thread id is the client's own query value and the console log renders it verbatim, so a line break
+        // in it would start a line that looks like one of the host's own.
+        const string ThreadId = "forged\r\n[00:00:00 ERR] not the host";
+        var logger = new CapturingLogger<ChatWebSocketManager>();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await using var pool = new MultiTurnAgentPool(
+            (threadId, _, _) =>
+                new MultiTurnAgentPool.AgentCreationResult(
+                    new BackloggedAgent(threadId) { KeepSubscriptionOpen = true }
+                ),
+            NullLogger<MultiTurnAgentPool>.Instance
+        );
+
+        var socket = new FakeWebSocket();
+        var handlerTask = CreateManager(pool, logger)
+            .HandleConnectionAsync(
+                socket,
+                ThreadId,
+                mode: null,
+                providerId: null,
+                requestResponseDumpFileName: null,
+                recordWriter: null,
+                cancellationToken: cts.Token,
+                workspaceId: null,
+                ownerUserId: "alice"
+            );
+        await Wait.UntilAsync(
+            () => pool.HasAgent(ThreadId),
+            "the connection pooled its agent",
+            cancellationToken: cts.Token
+        );
+        socket.EnqueueTextFrame( /*lang=json,strict*/
+            """{"Message":"are you there?","ClientMessageId":"m-1"}"""
+        );
+        await socket.WaitUntilAsync(() => socket.SentContains("\"code\":\"transcript_store_unresponsive\""), cts.Token);
+
+        var warning = logger
+            .Entries.Should()
+            .ContainSingle(e =>
+                e.Level == LogLevel.Warning && e.Message.Contains(" refused: ", StringComparison.Ordinal)
+            )
+            .Subject.Message;
+        warning.Should().NotContainAny(["\r", "\n"], "one refusal is one log line").And.Contain("forged");
+
+        await cts.CancelAsync();
+        await handlerTask;
+    }
+
     private static AgentProfile DefaultMode() => SystemChatModes.GetById(SystemChatModes.DefaultModeId)!;
 
-    private static ChatWebSocketManager CreateManager(MultiTurnAgentPool pool) =>
+    private static ChatWebSocketManager CreateManager(
+        MultiTurnAgentPool pool,
+        ILogger<ChatWebSocketManager>? logger = null
+    ) =>
         new(
             pool,
             new WebSocketConnectionRegistry(),
@@ -90,6 +145,6 @@ public sealed class ChatWebSocketManagerTranscriptStoreTests
             ),
             new InMemoryConversationStore(),
             new LmStreaming.Sample.Tests.Services.NoOpSandboxEnvApplier(),
-            NullLogger<ChatWebSocketManager>.Instance
+            logger ?? NullLogger<ChatWebSocketManager>.Instance
         );
 }

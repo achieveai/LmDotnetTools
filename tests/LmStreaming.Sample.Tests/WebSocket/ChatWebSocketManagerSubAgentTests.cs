@@ -1126,6 +1126,62 @@ public sealed class ChatWebSocketManagerSubAgentTests
     }
 
     /// <summary>The error frames with this code that the socket sent, in order.</summary>
+    [Fact]
+    public async Task ReceivePump_AMessageTheChildRefusesWhileItsStoreIsBehind_GetsTheStoreErrorFrameWithItsId()
+    {
+        // The focused child refuses new input while its store is not saving its transcript (#1038). That
+        // refusal used to reach the relay's catch-all and came back as relay_failed, so the client never saw
+        // transcript_store_unresponsive. It gets the conversation socket's own frame, and the socket stays open.
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var childStore = new AppendHoldStore(new InMemoryConversationStore());
+        var provider = new ScriptedSubAgentProvider((messages, ct) => TwoMessagesThenBlock(gate.Task, ct));
+
+        await using var loop = CreateParentLoop(() => provider, childStoreFactory: _ => childStore);
+        await using var pool = CreatePoolReturning(loop);
+        RegisterParent(pool);
+
+        using var testCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        try
+        {
+            var agentId = ParseAgentId(
+                await loop.SubAgentManager!.SpawnAsync(TemplateName, "do work", name: "alpha", runInBackground: true)
+            );
+            await childStore.FirstHeld.WaitAsync(testCts.Token);
+            loop.SubAgentManager!.TryGetAgent(agentId, out var child).Should().BeTrue();
+            ((MultiTurnAgentBase)child!).MaxUnsavedRows = 1;
+
+            var manager = CreateManager(pool);
+            var socket = new FakeWebSocket();
+            socket.EnqueueTextFrame(JsonSerializer.Serialize(new ChatRequest("refused", "local-user-1")));
+
+            var handlerTask = manager.HandleSubAgentConnectionAsync(
+                socket,
+                ParentThreadId,
+                agentId,
+                mayReplayPersistedTranscript: true,
+                mayWrite: true,
+                testCts.Token
+            );
+
+            await socket.WaitUntilAsync(() => socket.SentContains("\"$type\":\"error\""), testCts.Token);
+            ErrorFrames(socket, "transcript_store_unresponsive")
+                .Select(EchoedClientMessageId)
+                .Should()
+                .Equal(["local-user-1"], "the refusal names the message it refused");
+            ErrorFrames(socket, "relay_failed").Should().BeEmpty();
+            handlerTask.IsCompleted.Should().BeFalse("a refused message does not end the connection");
+
+            await testCts.CancelAsync();
+            gate.SetResult();
+            await handlerTask;
+        }
+        finally
+        {
+            childStore.Release();
+            _ = gate.TrySetResult();
+        }
+    }
+
     private static List<string> ErrorFrames(FakeWebSocket socket, string code) =>
         [.. socket.SentFrames.Where(f => f.Contains($"\"code\":\"{code}\"", StringComparison.Ordinal))];
 
@@ -1468,7 +1524,79 @@ public sealed class ChatWebSocketManagerSubAgentTests
         }
     }
 
-    private static MultiTurnAgentLoop CreateParentLoop(Func<IStreamingAgent> childFactory, int maxConcurrent = 5)
+    /// <summary>
+    /// A store that has stopped saving: every message append waits until <see cref="Release"/> (or its caller
+    /// gives up), so the rows an agent issues stay unsaved. Everything else goes straight to the inner store.
+    /// </summary>
+    private sealed class AppendHoldStore(IConversationStore inner) : IConversationStore
+    {
+        private readonly TaskCompletionSource _held = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Completes once the first append has arrived and is being held.</summary>
+        public Task FirstHeld => _held.Task;
+
+        /// <summary>Lets every held append through, and every later one without waiting.</summary>
+        public void Release() => _release.TrySetResult();
+
+        public async Task AppendMessagesAsync(
+            string threadId,
+            IReadOnlyList<PersistedMessage> messages,
+            CancellationToken ct = default
+        )
+        {
+            _ = _held.TrySetResult();
+            await _release.Task.WaitAsync(ct);
+            await inner.AppendMessagesAsync(threadId, messages, ct);
+        }
+
+        public Task<IReadOnlyList<PersistedMessage>> LoadMessagesAsync(
+            string threadId,
+            CancellationToken ct = default
+        ) => inner.LoadMessagesAsync(threadId, ct);
+
+        public Task ReplaceMessageAsync(
+            string threadId,
+            PersistedMessage replacement,
+            CancellationToken ct = default
+        ) => inner.ReplaceMessageAsync(threadId, replacement, ct);
+
+        public Task SaveMetadataAsync(string threadId, ThreadMetadata metadata, CancellationToken ct = default) =>
+            inner.SaveMetadataAsync(threadId, metadata, ct);
+
+        public Task<ThreadMetadata?> LoadMetadataAsync(string threadId, CancellationToken ct = default) =>
+            inner.LoadMetadataAsync(threadId, ct);
+
+        public Task UpdateMetadataAsync(
+            string threadId,
+            Func<ThreadMetadata?, ThreadMetadata> update,
+            CancellationToken ct = default
+        ) => inner.UpdateMetadataAsync(threadId, update, ct);
+
+        public Task DeleteThreadAsync(string threadId, CancellationToken ct = default) =>
+            inner.DeleteThreadAsync(threadId, ct);
+
+        public Task<IReadOnlyList<ThreadMetadata>> ListThreadsAsync(
+            int limit = 50,
+            int offset = 0,
+            ConversationListOptions? options = null,
+            CancellationToken ct = default
+        ) => inner.ListThreadsAsync(limit, offset, options, ct);
+
+        public Task<IReadOnlyList<ThreadMetadata>> ListThreadsAsync(
+            ConversationListScope scope,
+            int limit = 50,
+            int offset = 0,
+            ConversationListOptions? options = null,
+            CancellationToken ct = default
+        ) => inner.ListThreadsAsync(scope, limit, offset, options, ct);
+    }
+
+    private static MultiTurnAgentLoop CreateParentLoop(
+        Func<IStreamingAgent> childFactory,
+        int maxConcurrent = 5,
+        Func<string, IConversationStore>? childStoreFactory = null
+    )
     {
         var options = new SubAgentOptions
         {
@@ -1479,6 +1607,7 @@ public sealed class ChatWebSocketManagerSubAgentTests
                     Name = TemplateName,
                     SystemPrompt = "You are a worker.",
                     AgentFactory = childFactory,
+                    ConversationStoreFactory = childStoreFactory,
                 },
             },
             MaxConcurrentSubAgents = maxConcurrent,

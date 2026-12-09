@@ -1406,10 +1406,10 @@ public sealed class ChatWebSocketManager
             // The agent refuses new input while the conversation store is not saving its transcript (#1038).
             // Nothing was queued. Unlike the handoff above, this is not cured by reconnecting, so the socket
             // stays open: the run already in progress still finishes and streams on it. The agent logs the
-            // episode itself.
+            // episode itself. The thread id is the client's own query value, so it is logged one line long.
             _logger.LogWarning(
                 "Message for thread {ThreadId} refused: {UnsavedRows} transcript rows are waiting to be saved (limit {Limit})",
-                threadId,
+                OnOneLine(threadId),
                 ex.UnsavedRows,
                 ex.Limit
             );
@@ -1446,6 +1446,14 @@ public sealed class ChatWebSocketManager
         // Best-effort: a dying connection turns this into a quiet false.
         _ = await connection.TrySendTextAsync(JsonSerializer.Serialize(payload, _jsonOptions), ct);
     }
+
+    /// <summary>
+    /// <paramref name="value"/> with each control character replaced by <c>?</c>, for a client-chosen value
+    /// written to the plain-text console log, which renders it verbatim: a line break in it would otherwise
+    /// start a line that looks like the host's own.
+    /// </summary>
+    private static string OnOneLine(string value) =>
+        value.Any(char.IsControl) ? string.Concat(value.Select(c => char.IsControl(c) ? '?' : c)) : value;
 
     /// <summary>
     /// Receives frames from the sub-agent WebSocket client and relays their text to the focused child
@@ -1540,6 +1548,21 @@ public sealed class ChatWebSocketManager
                 "subagent_unavailable"
             );
             await SendSubAgentUnavailableErrorAsync(connection, agentId, request.ClientMessageId, ct);
+        }
+        catch (TranscriptStoreUnresponsiveException ex)
+        {
+            // The child refuses new input while its store is not saving its transcript (#1038). Answered with
+            // the frame the conversation's own socket sends, not relay_failed, so the client shows the same
+            // condition under its own code; the socket stays open for the run still streaming on it.
+            _logger.LogWarning(
+                "Message ({ByteCount} bytes) for sub-agent {AgentId} refused: {UnsavedRows} transcript rows are waiting to be saved (limit {Limit})",
+                byteCount,
+                agentId,
+                ex.UnsavedRows,
+                ex.Limit
+            );
+            await SendTranscriptStoreUnresponsiveErrorAsync(connection, request.ClientMessageId, ct)
+                .ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
