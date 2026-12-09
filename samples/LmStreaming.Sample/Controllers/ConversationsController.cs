@@ -2282,7 +2282,13 @@ public class ConversationsController(
 
             // Live work beats an unsettled record every time: the admitting host got as far as queueing, it
             // just never got to write the outcome. Re-taking the id here would start the turn a second time.
-            if (await statusResolver.ResolveByInputIdAsync(admission.ThreadId, admission.InputId, ct) is not null)
+            // A run that names the input proves it was queued. An accepted-input marker alone does not while the
+            // admission is young: the agent writes it just before the enqueue and withdraws it when the queue
+            // refuses, so for that instant it reads NotStarted for input that never queues, and the grace answer
+            // below applies to it. Past the grace it is no longer that instant, and it counts as live.
+            var live = await statusResolver.ResolveByInputIdAsync(admission.ThreadId, admission.InputId, ct);
+            var withinGrace = timeProvider.GetUtcNow() - granted.AcceptedAt < UnsettledAdmissionGrace;
+            if (live is not null && (live.RunId is not null || !withinGrace))
             {
                 logger.LogInformation(
                     "SendMessage for thread {ThreadId} reconciled to in-flight input {InputId} whose "
@@ -2298,7 +2304,7 @@ public class ConversationsController(
             // its input. Only a record that has outlived that handoff may be re-taken. Until then the first
             // send can still be refused (#1038) and give the admission back, so this answer must not claim it
             // was accepted.
-            if (timeProvider.GetUtcNow() - granted.AcceptedAt < UnsettledAdmissionGrace)
+            if (withinGrace)
             {
                 logger.LogInformation(
                     "SendMessage for thread {ThreadId} found input {InputId} admitted but not queued yet; "

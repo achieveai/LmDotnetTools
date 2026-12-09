@@ -810,7 +810,7 @@ public sealed class ChatWebSocketManager
     /// <see cref="MultiTurnAgentBase.SubscribeAsync(SubscribeOptions, CancellationToken)"/> nor the restart-spanning
     /// <see cref="SubAgentManager.SubscribeToAgentAcrossRestartsAsync"/> awaits before it registers. So the notice
     /// goes out after that call returns and before its result is awaited. A child caught between instances by a
-    /// restart registers on the replacement later; that window is the restart's, as for every live frame.
+    /// restart registers on the replacement later, and the restart-spanning subscription announces that one itself.
     /// </para>
     /// </summary>
     private async IAsyncEnumerable<IMessage> AnnounceSettledOnceSubscribedAsync(
@@ -1599,11 +1599,12 @@ public sealed class ChatWebSocketManager
         {
             // The child refuses new input while its store is not saving its transcript (#1038). Answered with
             // the frame the conversation's own socket sends, not relay_failed, so the client shows the same
-            // condition under its own code; the socket stays open for the run still streaming on it.
+            // condition under its own code; the socket stays open for the run still streaming on it. The agent id
+            // is the client's own query value, and may be a child's name, so it is logged one line long.
             _logger.LogWarning(
                 "Message ({ByteCount} bytes) for sub-agent {AgentId} refused: {UnsavedRows} transcript rows are waiting to be saved (limit {Limit})",
                 byteCount,
-                agentId,
+                OnOneLine(agentId),
                 ex.UnsavedRows,
                 ex.Limit
             );
