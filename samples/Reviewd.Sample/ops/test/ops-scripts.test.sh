@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Checks the ops scripts against fake installs on Linux (or WSL): a restart signals only its own
 # install's batch, never leaves it stopped, fails closed when two batches share one database, keep-alive
-# never starts a batch during a restart, and a start refuses an empty root while the old worktree still
-# holds state, and the host starts with the question tool off. Each fake install gets its own copy of
-# the scripts in bin/, as deployed: env.sh finds the install from where it lives, never from the caller's
-# REVIEWD_HOME. Needs python3, setsid and flock.
+# never starts a batch during a restart, keep-alive reads slow mode where doctor.py throttle writes it, a
+# start refuses an empty root while the old worktree still holds state, and the host starts with the
+# question tool off. Each fake install gets its own copy of the scripts in bin/, as deployed: env.sh
+# finds the install from where it lives, never from the caller's REVIEWD_HOME. Needs python3, setsid and
+# flock.
 #   ops/test/ops-scripts.test.sh
 set -uo pipefail
 OPS=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
@@ -139,6 +140,35 @@ check "keep-alive leaves a missing batch to a restart in progress" \
 for _ in $(seq 1 50); do [ -n "$(pids D)" ] && break; sleep 0.1; done
 check "and starts it once no restart holds the lock" '[ -n "$(pids D)" ]'
 check "the batch it started does not hold the restart lock" 'flock -n "$T/D/data/safe-restart.lock" true'
+
+# Keep-alive reads slow mode where doctor.py throttle writes it: $REVIEWD_ROOT/ADMISSION-SLOW, else beside the
+# installs; an empty REVIEWD_ROOT is unset. With D's batch running and its empty selection finished, keep-alive then
+# logs the mode's end. One that missed the file finds a fresh pick stamp and exits quietly instead of picking.
+cp "$OPS/doctor.py" "$T/D/bin/"
+mkdir -p "$T/root"
+"$PYTHON" -I - "$T/gateway.log" <<'PY'
+import datetime, json, sys
+stamp = f"{datetime.datetime.now(datetime.timezone.utc):%Y-%m-%dT%H:%M:%S.%fZ}"
+row = {"timestamp": stamp, "fields": {"message": "proxy_response_evaluation", "dest": "agency.internal", "status": 503}}
+open(sys.argv[1], "w").write((json.dumps(row) + "\n") * 3)
+PY
+echo "Batch scheduling finished: nothing left to start for this selection" > "$T/D/logs/review-batch.log"
+echo '{"repositories": {}}' > "$T/D/data/selection.json"
+touch "$T/D/data/keepalive-last-pick"
+# slowed [env arguments]: doctor.py throttle, then keep-alive, both run with that environment.
+slowed() {
+    rm -f "$T/root/ADMISSION-SLOW" "$T/ADMISSION-SLOW"
+    : > "$T/D/logs/keepalive.log"
+    env -u REVIEWD_SLOW_FILE "$@" "$PYTHON" "$T/D/bin/doctor.py" throttle --from "$T/gateway.log" > /dev/null \
+        && env -u REVIEWD_SLOW_FILE "$@" "$T/D/bin/keepalive.sh" \
+        && grep -q "selection state upstream slow mode until" "$T/D/logs/keepalive.log"
+}
+check "keep-alive reads the slow mode doctor.py wrote under REVIEWD_ROOT" \
+    'slowed REVIEWD_ROOT="$T/root" && [ -e "$T/root/ADMISSION-SLOW" ] && [ ! -e "$T/ADMISSION-SLOW" ]'
+check "and beside the installs without REVIEWD_ROOT" \
+    'slowed -u REVIEWD_ROOT && [ -e "$T/ADMISSION-SLOW" ] && [ ! -e "$T/root/ADMISSION-SLOW" ]'
+check "where an empty REVIEWD_ROOT counts as unset" \
+    'slowed REVIEWD_ROOT= && [ -e "$T/ADMISSION-SLOW" ] && [ ! -e "$T/root/ADMISSION-SLOW" ]'
 
 # The review host starts with the question tool off. Its own pgrep and dotnet stand in here, so a real
 # host on :5000 is neither seen nor touched; the dotnet stand-in records only the switch, never a key.

@@ -467,6 +467,98 @@ public sealed class ReviewdShadowTests(ITestOutputHelper output) : LoggingTestBa
     }
 
     [Fact]
+    public async Task A_shadow_retry_of_a_reset_refused_at_prepare_keeps_the_reset_mark_and_is_picked_again()
+    {
+        // The reaper reset a shadow review of this head in its conversation, which the binding still names. A shadow
+        // retry sets that binding aside for a new read-only conversation, so it must find the reset through the
+        // binding itself. Refused at prepare, it then releases with the reset's mark, and pick offers the head again
+        // rather than block it behind the binding until a new push.
+        var selection = _database + ".selection.json";
+        await PutAsync(
+            $"reviewd/pr-snapshot/{Repo.NormalizedKey}",
+            new JsonObject
+            {
+                ["17"] = new JsonObject
+                {
+                    ["PrId"] = 17,
+                    ["Lifecycle"] = "Open",
+                    ["IsDraft"] = false,
+                    ["HeadSha"] = Head,
+                },
+            }
+        );
+        await PutAsync(
+            $"reviewd/review-attempt/{Repo.NormalizedKey}/17",
+            new JsonObject
+            {
+                ["repository"] = Repo.DisplayName,
+                ["prId"] = "17",
+                ["slot"] = 2,
+                ["workspaceId"] = "workspace",
+                ["shadow"] = true,
+                ["stage"] = "failed-released",
+                ["stageBeforeReclaim"] = "review-running",
+                ["resetCount"] = 1,
+                ["cleanupState"] = "released",
+                ["claimToken"] = "reset-claim",
+                ["reviewInputId"] = "earlier-input",
+                ["threadId"] = "shadow-earlier",
+                ["headSha"] = Head,
+            }
+        );
+        await PrThreadBindings.SetAsync(_database, Repo, "17", "shadow-earlier", default);
+        try
+        {
+            var run = () =>
+                RunAsync(
+                    Host(),
+                    [],
+                    ["--shadow"],
+                    beforeStep: (phase, _) =>
+                    {
+                        if (phase == "prepare")
+                        {
+                            throw new ReviewRunner.SlotNotIdleException("Native slot retains an owner.");
+                        }
+                    }
+                );
+
+            _ = await run.Should()
+                .ThrowAsync<ReviewRunner.SlotUnavailableException>()
+                .WithMessage("Native slot is not idle*");
+            var refused = await AttemptAsync();
+            refused["admissionRefused"].Should().NotBeNull("prepare refused the retry before it reviewed");
+            (refused["stageBeforeReclaim"]?.GetValue<string>()).Should().Be("review-running");
+            PrSelection
+                .IsResetForRetry(System.Text.Json.JsonSerializer.SerializeToElement(refused), "shadow-earlier", Head)
+                .Should()
+                .BeTrue();
+            await PrSelection.RunAsync(
+                CliOptions.Parse([
+                    "pr",
+                    "pick",
+                    "--repo",
+                    Repo.DisplayName,
+                    "--db",
+                    _database,
+                    "--selection-out",
+                    selection,
+                ]),
+                CancellationToken.None,
+                DateTimeOffset.UtcNow
+            );
+            JsonNode.Parse(await File.ReadAllTextAsync(selection))!["repositories"]!
+                .AsObject()
+                .Should()
+                .ContainKey(Repo.DisplayName, "the head is offered again without a new push");
+        }
+        finally
+        {
+            File.Delete(selection);
+        }
+    }
+
+    [Fact]
     public async Task Batch_shadow_arm_is_forwarded_to_fresh_and_resumed_runs_and_a_restart_cannot_change_it()
     {
         using var batch = new ReviewdRunnerTests.BatchFixture(0, 1)

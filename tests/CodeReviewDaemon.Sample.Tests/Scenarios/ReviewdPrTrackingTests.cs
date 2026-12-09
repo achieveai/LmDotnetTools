@@ -4,6 +4,7 @@ using AchieveAi.LmDotnetTools.Misc.Storage;
 using CodeReviewDaemon.Sample.Orchestration;
 using CodeReviewDaemon.Sample.Persistence.Models;
 using CodeReviewDaemon.Sample.Tests.Infrastructure;
+using Microsoft.Data.Sqlite;
 using Reviewd::Reviewd.Sample;
 
 namespace CodeReviewDaemon.Sample.Tests.Scenarios;
@@ -301,6 +302,61 @@ public sealed class ReviewdPrTrackingTests
             var conflict = () => PrThreadBindings.SetAsync(database, repo, "17", "other", CancellationToken.None);
             await conflict.Should().ThrowAsync<InvalidOperationException>();
             (await PrThreadBindings.GetAsync(database, repo, "17", CancellationToken.None)).Should().Be("thread");
+        }
+        finally
+        {
+            ReviewdSqlitePools.Clear(database);
+            File.Delete(database);
+        }
+    }
+
+    // The runner moves an outgoing binding to its replacement with one write. A failed insert (a trigger aborts it,
+    // standing in for a crash between the two writes) rolls the compare-delete back with it, so the PR keeps the old
+    // binding rather than none. A binding that names a third conversation is kept and the move refused; an absent one
+    // takes the new conversation, as a set would.
+    [Fact]
+    public async Task Replacing_a_binding_is_one_write_that_leaves_the_old_one_when_it_fails()
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"reviewd-replace-{Guid.NewGuid():N}.db");
+        var repo = PrCommands.ParseRepo("org/project/Nova");
+        async Task SqlAsync(string sql)
+        {
+            using var connection = PrThreadBindings.Connection(database);
+            using var command = connection.CreateCommand();
+            command.CommandText = sql;
+            _ = await command.ExecuteNonQueryAsync();
+        }
+        try
+        {
+            await PrThreadBindings.SetAsync(database, repo, "17", "old", CancellationToken.None);
+            await SqlAsync(
+                """
+                CREATE TRIGGER fail_new_binding BEFORE INSERT ON cache WHEN NEW.value = '"new"'
+                BEGIN SELECT RAISE(ABORT, 'binding write failed'); END;
+                """
+            );
+
+            var failing = () =>
+                PrThreadBindings.ReplaceAsync(database, repo, "17", "old", "new", CancellationToken.None);
+            _ = await failing.Should().ThrowAsync<SqliteException>().WithMessage("*binding write failed*");
+            (await PrThreadBindings.GetAsync(database, repo, "17", CancellationToken.None))
+                .Should()
+                .Be("old", "the delete rolls back with the failed insert");
+
+            await SqlAsync("DROP TRIGGER fail_new_binding");
+            await PrThreadBindings.ReplaceAsync(database, repo, "17", "old", "new", CancellationToken.None);
+            (await PrThreadBindings.GetAsync(database, repo, "17", CancellationToken.None)).Should().Be("new");
+
+            var stale = () =>
+                PrThreadBindings.ReplaceAsync(database, repo, "17", "old", "third", CancellationToken.None);
+            _ = await stale
+                .Should()
+                .ThrowAsync<InvalidOperationException>()
+                .WithMessage("*already has conversation 'new'*");
+            (await PrThreadBindings.GetAsync(database, repo, "17", CancellationToken.None)).Should().Be("new");
+
+            await PrThreadBindings.ReplaceAsync(database, repo, "18", "old", "first", CancellationToken.None);
+            (await PrThreadBindings.GetAsync(database, repo, "18", CancellationToken.None)).Should().Be("first");
         }
         finally
         {

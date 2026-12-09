@@ -40,6 +40,32 @@ internal static class PrCommands
             );
             return 0;
         }
+        // Operator recovery for a binding the runner will not replace itself: a lost conversation on a host that
+        // enforces access, where "unknown" can also mean another app's conversation. A compare-delete, so a binding
+        // that moved on since the operator looked is left alone; a run of it twice removes nothing the second time.
+        if (options.Command == "pr unbind-thread")
+        {
+            var repo = ParseRepo(options.Required("repo"));
+            var removed = await PrThreadBindings.ClearAsync(
+                options.Get("db") ?? "reviewd.db",
+                repo,
+                options.Required("pr"),
+                options.Required("thread"),
+                ct
+            );
+            Console.WriteLine(
+                JsonSerializer.Serialize(
+                    new
+                    {
+                        repository = repo.DisplayName,
+                        prId = options.Required("pr"),
+                        threadId = options.Required("thread"),
+                        removed,
+                    }
+                )
+            );
+            return 0;
+        }
         var auth =
             config.Configuration.GetSection(AuthOptions.SectionName).Get<AuthOptions>()
             ?? throw new InvalidOperationException("Configure Auth and the existing Auth:TokenStoreDir.");
