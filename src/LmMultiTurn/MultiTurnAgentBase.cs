@@ -1019,9 +1019,9 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     /// whether they all finished. Past the budget the saves carry on in the background. While a wait that
     /// ran out is still unfinished this does not wait again: every row issued since is saved behind it.
     /// Cancellation, including one that lands as the budget runs out, is thrown. Every wait shares one join
-    /// over the saves, so a wait that ends early leaves nothing of its own behind. When a wait runs out, a
-    /// <see cref="TranscriptSettledMessage"/> follows once those saves finish and no row is left waiting to be
-    /// saved (#1033).
+    /// over the saves, so a wait that ends early leaves nothing of its own behind. When a wait runs out, or
+    /// ends with a row the store refused still queued, a <see cref="TranscriptSettledMessage"/> follows once
+    /// those saves finish and no row is left waiting to be saved (#1033).
     /// </summary>
     internal async Task<bool> WaitForIssuedSavesWithinBudgetAsync(string? runId, CancellationToken ct)
     {
@@ -1038,11 +1038,32 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
             return false;
         }
 
+        Task[] covered;
+        lock (_issuedSaves)
+        {
+            covered = [.. _issuedSaves];
+        }
+
         var issued = JoinIssuedSaves();
         try
         {
             await issued.WaitAsync(IssuedSavesWaitBudget, SaveWaitClock, ct).ConfigureAwait(false);
-            return true;
+            if (Array.TrueForAll(covered, static save => save.IsCompleted))
+            {
+                return true;
+            }
+
+            // A compaction saver's drain returns once the store refuses a row again, and keeps that row queued, so
+            // the join can finish within the budget while a row issued before this wait is still waiting. The run
+            // goes ahead without that row, as after a wait that ran out, so readers are owed the same notice once
+            // it is saved (#1033).
+            Logger.LogWarning(
+                "Run {RunId} on thread {ThreadId} goes ahead with a message save the store refused still queued",
+                runId,
+                ThreadId
+            );
+            AnnounceIfSettled();
+            return false;
         }
         catch (TimeoutException)
         {

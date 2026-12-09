@@ -19,25 +19,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on work the agent already took on (a sub-agent finishing or asking a question, a workflow or a background task
   finishing) are still taken, so their results are not lost; raw re-enqueues (auto-resume, notify restore) are never
   refused. A peer agent's message or a workflow delivery refused this way is answered `target_busy_retry`, so its
-  sender tries again, and a finished sub-agent that is refused keeps its loop and the rows still waiting in it. The
-  LmStreaming sample reads `Transcript:MaxUnsavedRows` (a value below 1 fails startup) and answers a refused send with
-  a 503 carrying the code over REST, or an error frame with the code over the WebSocket (the conversation's socket and
-  a focused sub-agent's), which stays open. A REST retry of the same key while the first send still holds its
-  admission gets 503 `admission_pending` instead of a 202 for input that was never queued. A to-do nudge the store
-  refuses is logged as a Warning. The chat client shows the error, keeps the socket and a run already streaming on it,
-  and drops the refused prompt, found by the client message id its send carried and the refusal echoes, so a refusal
-  never drops or swaps another prompt; the error stays up until the next send. The sub-agent panel takes back the
-  refused reply the same way. A Stop no longer hangs while the store is behind: a deferred tool placeholder still
-  waiting for earlier rows is withdrawn and its call answered, and the Stop waits for its own rows only as long as a
-  completing run would. A Stop's own rows get a second write attempt if the first fails.
+  sender tries again, and a finished sub-agent that is refused keeps its loop and the rows still waiting in it. A loop
+  with rows still waiting to be saved counts as live work, so neither the agent pool's idle unload nor a finished
+  sub-agent's release frees it until they are saved; each idle check asks for the rows again. The LmStreaming sample
+  reads `Transcript:MaxUnsavedRows` (a value below 1 fails startup) and answers a refused send with a 503 carrying the
+  code over REST, or an error frame with the code over the WebSocket (the conversation's socket and a focused
+  sub-agent's), which stays open. A REST retry of the same key while the first send still holds its admission, or has
+  written only its provisional accepted-input marker, gets 503 `admission_pending` instead of a 202 for input that was
+  never queued. A to-do nudge the store refuses is logged as a Warning. The chat client shows the error, keeps the
+  socket and a run already streaming on it, and drops the refused prompt, found by the client message id its send
+  carried and the refusal echoes, so a refusal never drops or swaps another prompt; the error stays up until the next
+  send, through a dropped socket too, and a resumed run whose only follow-up was refused keeps its Stop. The sub-agent
+  panel takes back the refused reply the same way, even after a reload matched its text to a saved row, and leaves a
+  tool answer still in flight alone. A Stop no longer hangs while the store is behind: a deferred tool placeholder
+  still waiting for earlier rows is withdrawn and its call answered, and the Stop waits for its own rows only as long
+  as a completing run would. A Stop's own rows get a second write attempt if the first fails.
 
 - **LmMultiTurn: readers are told when transcript rows a run completion went ahead of are finally saved (#1033).**
   When a completion's wait for row saves ran out of budget, the agent now publishes a live `TranscriptSettledMessage`
   (`transcript_settled`, carrying only the thread id) once those saves finish and no row is left waiting to be saved.
+  A completion that goes ahead of a row the store refused, which compaction's saver keeps queued, owes the same notice.
+  While the notice is owed, the agent asks for the waiting rows every 5 s, so it is sent even if no new input arrives.
   The LmStreaming workspace transcript mirror flushes again on it, and a focused sub-agent view reloads the child's
   transcript: saved rows first, in saved order, then what is still live, keeping any reply not saved yet. A focused
-  sub-agent socket also sends the notice once its subscription is live, so a row saved before then is still read.
-  Other clients ignore it.
+  sub-agent socket also sends the notice once its subscription is live, and again each time it follows the child onto
+  a rebuilt instance, so a row saved before then is still read. Other clients ignore it.
 
 - **LmAgentInfra: a sandbox env PATCH that fails or is abandoned no longer leaves a stale env cache (#1043).** A
   per-session env PATCH that throws after the gateway may have applied it (transport failure, invalid env, the
