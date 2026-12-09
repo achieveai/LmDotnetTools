@@ -2078,6 +2078,39 @@ describe('useSubAgentPanel — an error that names the reply it is about', () =>
     expect(captured, 'the tab reconnected once').toHaveLength(2);
   });
 
+  it('a store-behind refusal takes back only the reply it names and leaves the tab streaming (#1038)', async () => {
+    const storeBehind = "The conversation store is not saving; the message was not sent.";
+    const panel = useSubAgentPanel(() => 'parent-1');
+    await focusRunningChild(panel);
+    expect(await panel.sendToFocusedChild('first')).toBe(true);
+    expect(await panel.sendToFocusedChild('second')).toBe(true);
+
+    captured[0].callbacks.onError(storeBehind, 'transcript_store_unresponsive', sentIds()[0]);
+
+    expect(userBubbles(panel), 'the refused reply leaves; the other stays').toEqual(['second']);
+    expect(panel.refusedText.value, 'the refused reply goes back to the composer').toBe('first');
+    expect(panel.error.value).toBe(storeBehind);
+    expect(panel.isFocusedStreaming.value, "the child's own run goes on").toBe(true);
+
+    // Not terminal: a later backpressure (clean) close still resumes the tab.
+    captured[0].callbacks.onClose!({ wasClean: true, code: 1000, reason: '' });
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+    expect(captured, 'the tab reconnected once').toHaveLength(2);
+  });
+
+  it('a store-behind refusal that names no held reply takes nothing back', async () => {
+    const panel = useSubAgentPanel(() => 'parent-1');
+    await focusRunningChild(panel);
+    expect(await panel.sendToFocusedChild('hello')).toBe(true);
+
+    captured[0].callbacks.onError('The conversation store is not saving.', 'transcript_store_unresponsive', undefined);
+
+    expect(userBubbles(panel), 'no reply is guessed at').toEqual(['hello']);
+    expect(panel.refusedText.value).toBeNull();
+    expect(panel.error.value).toContain('not saving');
+    expect(panel.isFocusedStreaming.value).toBe(true);
+  });
+
   it('a read_only naming the second of two replies takes back that reply, not the oldest', async () => {
     const panel = useSubAgentPanel(() => 'parent-1');
     await focusRunningChild(panel);

@@ -767,6 +767,17 @@ export function useSubAgentPanel(getParentThreadId: () => string | null) {
             setStickyError(err || 'This sub-agent is read-only here; the message was not sent.');
             return;
           }
+          // The child's transcript store is behind, so it refuses new input for now (#1038). The socket
+          // stays open and the child's own run goes on, so this is not terminal: the refused reply leaves
+          // the transcript and goes back to the caller to send again later. Only the reply the refusal
+          // names is taken back; without a known id nothing is guessed.
+          if (code === 'transcript_store_unresponsive') {
+            log.warn('Sub-agent refused a message while its transcript store is behind', { agentId });
+            const refused = clientMessageId === undefined ? null : takeOptimisticSend(clientMessageId);
+            if (refused !== null) refusedText.value = refused;
+            setStickyError(err || 'The sub-agent is not saving its transcript right now; the message was not sent.');
+            return;
+          }
           // The server could not relay one reply, and named it. The socket stays open, so this is not
           // terminal: that reply leaves the transcript and goes back to the caller, and the user can
           // send it again. Without a known id (an older server, or the copy is gone) nothing is

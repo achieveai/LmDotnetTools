@@ -738,7 +738,12 @@ public sealed class ChatWebSocketManager
             // The sub-agent wrapper reuses the shared frame pump (the {"$type":"done"} sentinel after
             // RunCompletedMessage) but adds failure-to-structured-error handling scoped to this path.
             // No recording on this tab.
-            var subscriptionTask = PumpSubAgentStreamAsync(connection, stream, agentId, connectionCts.Token);
+            var subscriptionTask = PumpSubAgentStreamAsync(
+                connection,
+                AnnounceSettledOnceSubscribedAsync(connection, stream, connectionCts.Token),
+                agentId,
+                connectionCts.Token
+            );
 
             // Follow-up messages relay only to an Agent-tool sub-agent and only for a caller who may write
             // the parent (#868). Every other frame - a reader's, or any on a workflow tab, which is
@@ -787,6 +792,47 @@ public sealed class ChatWebSocketManager
             parentThreadId,
             agentId
         );
+    }
+
+    /// <summary>
+    /// Passes <paramref name="source"/> through and, once its subscription is registered, sends the focus tab
+    /// one <see cref="TranscriptSettledMessage"/> for the child (#1033).
+    /// <para>
+    /// A settled notice is one-shot and reaches only a registered subscriber, but this subscription registers
+    /// lazily, on the pump's first pull: after the socket was accepted and, for a writer, after an unloaded
+    /// parent was rebuilt. The client reads the child's history when the socket opens, so it can read before a
+    /// late row lands while the notice for that row goes to nobody. This notice makes the client read again
+    /// after the subscription exists: a row saved before then is in that read, and one saved after it is
+    /// announced live. The cost is one more history read per focus.
+    /// </para>
+    /// <para>
+    /// The first <c>MoveNextAsync</c> registers the subscriber before it waits for a message: neither
+    /// <see cref="MultiTurnAgentBase.SubscribeAsync(SubscribeOptions, CancellationToken)"/> nor the restart-spanning
+    /// <see cref="SubAgentManager.SubscribeToAgentAcrossRestartsAsync"/> awaits before it registers. So the notice
+    /// goes out after that call returns and before its result is awaited. A child caught between instances by a
+    /// restart registers on the replacement later; that window is the restart's, as for every live frame.
+    /// </para>
+    /// </summary>
+    private async IAsyncEnumerable<IMessage> AnnounceSettledOnceSubscribedAsync(
+        RegisteredWebSocketConnection connection,
+        IAsyncEnumerable<IMessage> source,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct
+    )
+    {
+        await using var messages = source.GetAsyncEnumerator(ct);
+        var next = messages.MoveNextAsync();
+
+        var settled = JsonSerializer.Serialize<IMessage>(
+            new TranscriptSettledMessage(connection.ThreadId),
+            _jsonOptions
+        );
+        _ = await connection.TrySendTextAsync(settled, ct);
+
+        while (await next)
+        {
+            yield return messages.Current;
+            next = messages.MoveNextAsync();
+        }
     }
 
     /// <summary>

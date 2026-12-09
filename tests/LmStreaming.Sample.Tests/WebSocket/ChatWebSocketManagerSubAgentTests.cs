@@ -79,6 +79,69 @@ public sealed class ChatWebSocketManagerSubAgentTests
     }
 
     [Fact]
+    public async Task HandleSubAgentConnectionAsync_OnceTheChildHasTheTabsSubscriber_TellsTheTabToReadItsTranscriptAgain()
+    {
+        // #1033: a transcript_settled notice is one-shot and reaches only a registered subscriber, but the focus
+        // tab's subscription registers lazily, after the socket opened - and the client reads the child's history
+        // when the socket opens. A row that landed in between was announced to nobody. So the tab is told to read
+        // again, once: and only after the child has the tab's subscriber, so a row saved later is announced live.
+        const string settledType = "\"$type\":\"transcript_settled\"";
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var provider = new ScriptedSubAgentProvider((messages, ct) => TwoMessagesThenBlock(gate.Task, ct));
+
+        await using var loop = CreateParentLoop(() => provider);
+        await using var pool = CreatePoolReturning(loop);
+        RegisterParent(pool);
+
+        var agentId = ParseAgentId(
+            await loop.SubAgentManager!.SpawnAsync(TemplateName, "do work", name: "alpha", runInBackground: true)
+        );
+        loop.SubAgentManager.TryGetAgent(agentId, out var child).Should().BeTrue();
+        var childLoop = child.Should().BeAssignableTo<AchieveAi.LmDotnetTools.LmMultiTurn.MultiTurnAgentBase>().Subject;
+        var subscribersBefore = childLoop.SubscriberCountForTests;
+
+        var subscribersWhenTold = new List<int>();
+        var socket = new FakeWebSocket();
+        socket.OnSend = frame =>
+        {
+            if (frame.Contains(settledType, StringComparison.Ordinal))
+            {
+                subscribersWhenTold.Add(childLoop.SubscriberCountForTests);
+            }
+        };
+        var manager = CreateManager(pool);
+        using var testCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        var handlerTask = manager.HandleSubAgentConnectionAsync(
+            socket,
+            ParentThreadId,
+            agentId,
+            mayReplayPersistedTranscript: true,
+            mayWrite: true,
+            testCts.Token
+        );
+        await socket.WaitUntilAsync(() => socket.SentContains(settledType), testCts.Token);
+
+        await testCts.CancelAsync();
+        await handlerTask;
+        gate.SetResult();
+
+        var settled = socket.SentFrames.Where(f => f.Contains(settledType, StringComparison.Ordinal)).ToList();
+        settled.Should().ContainSingle("the tab is told once per subscription");
+        using var doc = JsonDocument.Parse(settled[0]);
+        doc.RootElement.GetProperty("threadId")
+            .GetString()
+            .Should()
+            .Be(AchieveAi.LmDotnetTools.LmCore.Models.SubAgentThreadIds.For(ParentThreadId, agentId));
+        subscribersWhenTold
+            .Should()
+            .Equal(
+                [subscribersBefore + 1],
+                "the tab is told only once the child holds its subscriber, so no later notice can be missed"
+            );
+    }
+
+    [Fact]
     public async Task HandleSubAgentConnectionAsync_RelaysInboundTextFrame_ToSendMessageAsync_InBackgroundMode()
     {
         // The child's first (spawn) run blocks forever, so the child stays long-running. Two inbound

@@ -13,36 +13,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `TranscriptStoreUnresponsiveException` (code `transcript_store_unresponsive`) before anything is recorded or
   announced, and keep refusing until every waiting row is saved; then they take input again on their own. While
   refusing, the agent asks for the waiting rows every 5 s, so a recovered store is noticed without new input. The run
-  already under way finishes. No row is dropped or reordered. The episode is logged once at Error when it starts and
-  at Information when it ends. Only new input is refused: reports on work the agent already took on (a sub-agent
-  finishing or asking a question, a workflow or a background task finishing) are still taken, so their results are
-  not lost; raw re-enqueues (auto-resume, notify restore) are never refused. The LmStreaming sample reads
-  `Transcript:MaxUnsavedRows` (a value below 1 fails startup) and answers a refused send with a 503 carrying the code
-  over REST, or an error frame with the code over the WebSocket, which stays open. The chat client shows the error,
-  keeps the socket and a run already streaming on it, and drops the refused prompt, found by the client message id
-  its send carried and the refusal echoes, so a refusal never drops or swaps another prompt. A Stop no longer hangs while the
-  store is behind: a deferred tool placeholder still waiting for earlier rows is withdrawn and its call answered, and
-  the Stop waits for its own rows only as long as a completing run would.
+  already under way finishes. Refusing input does not drop or reorder the rows already queued. A deferred tool
+  placeholder still waiting to be written counts toward the limit, and a sub-agent takes its parent's limit. The
+  episode is logged once at Error when it starts and at Information when it ends. Only new input is refused: reports
+  on work the agent already took on (a sub-agent finishing or asking a question, a workflow or a background task
+  finishing) are still taken, so their results are not lost; raw re-enqueues (auto-resume, notify restore) are never
+  refused. A peer agent's message or a workflow delivery refused this way is answered `target_busy_retry`, so its
+  sender tries again, and a finished sub-agent that is refused keeps its loop and the rows still waiting in it. The
+  LmStreaming sample reads `Transcript:MaxUnsavedRows` (a value below 1 fails startup) and answers a refused send with
+  a 503 carrying the code over REST, or an error frame with the code over the WebSocket (the conversation's socket and
+  a focused sub-agent's), which stays open. A REST retry of the same key while the first send still holds its
+  admission gets 503 `admission_pending` instead of a 202 for input that was never queued. A to-do nudge the store
+  refuses is logged as a Warning. The chat client shows the error, keeps the socket and a run already streaming on it,
+  and drops the refused prompt, found by the client message id its send carried and the refusal echoes, so a refusal
+  never drops or swaps another prompt; the error stays up until the next send. The sub-agent panel takes back the
+  refused reply the same way. A Stop no longer hangs while the store is behind: a deferred tool placeholder still
+  waiting for earlier rows is withdrawn and its call answered, and the Stop waits for its own rows only as long as a
+  completing run would. A Stop's own rows get a second write attempt if the first fails.
 
 - **LmMultiTurn: readers are told when transcript rows a run completion went ahead of are finally saved (#1033).**
   When a completion's wait for row saves ran out of budget, the agent now publishes a live `TranscriptSettledMessage`
-  (`transcript_settled`, carrying only the thread id) once those saves finish, failed ones included. The LmStreaming
-  workspace transcript mirror flushes again on it, and a focused sub-agent view reloads the child's transcript. Other
-  clients ignore it.
+  (`transcript_settled`, carrying only the thread id) once those saves finish and no row is left waiting to be saved.
+  The LmStreaming workspace transcript mirror flushes again on it, and a focused sub-agent view reloads the child's
+  transcript: saved rows first, in saved order, then what is still live, keeping any reply not saved yet. A focused
+  sub-agent socket also sends the notice once its subscription is live, so a row saved before then is still read.
+  Other clients ignore it.
 
 - **LmAgentInfra: a sandbox env PATCH that fails or is abandoned no longer leaves a stale env cache (#1043).** A
   per-session env PATCH that throws after the gateway may have applied it (transport failure, invalid env, the
-  caller's cancellation, or the REST agent-resolution deadline) now drops the registry's cached env for that session,
-  but not its per-session lock. The next reconcile reads the session's env back before it diffs. Before, a sibling
-  conversation whose desired env equalled the stale cache skipped its PATCH and ran its turn with the other
-  conversation's env.
+  caller's cancellation, or the REST agent-resolution deadline) now marks the registry's cached env for that session
+  unconfirmed, keeping its last confirmed activation stamp and never touching its per-session lock. The next reconcile
+  reads the session's env back before it diffs, and fails if that read fails. A workspace or mode edit still reaches
+  the session. Before, a sibling conversation whose desired env equalled the stale cache skipped its PATCH and ran its
+  turn with the other conversation's env.
 
-- **LmStreaming: transcript retention reaches every stale conversation, and a clock change moves no sweep (#1044).**
-  Each workspace's sweep now resumes after the last conversation the previous sweep reached, and starts again from the
-  first once it reaches the end, so conversations that keep failing no longer hold the rest back; a host restart
-  starts from the first. The day and the hour between sweeps are measured as elapsed time, so a change of the system
-  clock neither hurries nor delays a sweep. A conversation counts as deleted only once something was removed. Host
-  shutdown cancels the command in flight before it stops taking new sweeps. See ADR
+- **LmStreaming: transcript retention resumes where the last sweep stopped, and a clock change moves no sweep
+  (#1044).** Each workspace's sweep now resumes after the last batch a command finished and reported, and starts again
+  from the first conversation once it reaches the end, so conversations that keep failing no longer hold the rest
+  back; a host restart starts from the first. A command that fails, or whose output cannot be read, moves nothing: the
+  next sweep retries that batch, so a workspace whose command keeps failing makes no progress, and each such sweep
+  logs a warning. The day and the hour between sweeps are measured as elapsed time, so a change of the system clock
+  neither hurries nor delays a sweep. A conversation counts as deleted only when `rm` received at least one of its
+  names and every `rm` call for it succeeded. On host shutdown the sweep is cancelled before intake closes, so no new
+  command can start in between; shutdown stops waiting for the command in flight, which the gateway can keep running.
+  See ADR `0022-transcript-retention-resumes-where-it-stopped`, which supersedes part of
   `0021-transcript-retention-is-opt-in`.
 
 - **LmStreaming: mirrored transcripts can age out where a host opts in (#1037).** New setting
