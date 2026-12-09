@@ -295,6 +295,160 @@ public sealed class ReviewdBatchLogTests : IDisposable
     private static Func<string, string?> Variables(params (string Name, string Value)[] variables) =>
         name => variables.FirstOrDefault(variable => variable.Name == name).Value;
 
+    // The batch as RunBatchAsync wires it, given an environment instead of the process's: REVIEWD_ROOT names a root that
+    // is not the default one, and doctor.py's flag there is on. Of two free slots one pass starts one new PR, and the
+    // other waits while it runs. Read anywhere else, the flag is missed and both start at once.
+    [Fact]
+    public async Task A_batch_under_REVIEWD_ROOT_starts_one_new_pr_while_doctors_flag_there_is_on()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"reviewd-root-{Guid.NewGuid():N}");
+        var database = Path.Combine(root, "reviewd.db");
+        Directory.CreateDirectory(root);
+        using (var connection = PrThreadBindings.Connection(database))
+        {
+            _ = new SqliteKvStore(connection);
+        }
+
+        File.WriteAllText(
+            Path.Combine(root, "ADMISSION-SLOW"),
+            "2026-10-21T12:30:00Z\t3 upstream 429/503 (ADO 2, Bluebird 1)\n"
+        );
+        JsonNode Row(string pr) =>
+            new JsonObject
+            {
+                ["repository"] = BatchFixture.Repo,
+                ["prId"] = pr,
+                ["headSha"] = new string('a', 40),
+            };
+        var selection = new JsonObject
+        {
+            ["repositories"] = new JsonObject { [BatchFixture.Repo] = new JsonArray(Row("1"), Row("2")) },
+            ["lanes"] = BatchFixture.Lanes(0, 1),
+        }.ToJsonString();
+        var passes = 0;
+        List<string> runs = [];
+        int Started()
+        {
+            lock (runs)
+            {
+                return runs.Count;
+            }
+        }
+
+        using var config = new ReviewdConfig(new ConfigurationBuilder().Build());
+        using var cancellation = new CancellationTokenSource();
+        try
+        {
+            var schedule = ReviewBatch.ScheduleAsync(
+                CliOptions.Parse([
+                    "review",
+                    "batch",
+                    "--db",
+                    database,
+                    "--workspace",
+                    "workspace",
+                    "--session",
+                    "session",
+                    "--provider",
+                    "test",
+                    "--execute",
+                ]),
+                config,
+                token =>
+                {
+                    _ = Interlocked.Increment(ref passes);
+                    return Task.FromResult<string?>(selection);
+                },
+                (_, _) => Task.CompletedTask,
+                (_, pr, _, _, _) => Task.FromResult(BatchFixture.Live(pr)),
+                async options =>
+                {
+                    lock (runs)
+                    {
+                        runs.Add(options.Required("pr") + (options.Has("resume") ? ":resume" : ":fresh"));
+                    }
+
+                    // Each review runs until the batch stops.
+                    await Task.Delay(Timeout.InfiniteTimeSpan, cancellation.Token);
+                    return 0;
+                },
+                () => { },
+                (_, token) => Task.Delay(TimeSpan.FromMilliseconds(5), token),
+                () => new DateTimeOffset(2026, 10, 21, 12, 0, 0, TimeSpan.Zero),
+                Variables(("REVIEWD_ROOT", root)),
+                untilIdle: false,
+                cancellation.Token
+            );
+            await Until(() => Started() >= 1);
+            // A pass that starts after this one began ran whole once the next one starts: 7 whole passes.
+            var seen = Volatile.Read(ref passes);
+            await Until(() => Volatile.Read(ref passes) >= seen + 8);
+            Started().Should().Be(1, "a slowed batch starts a new PR only while none of its reviews runs");
+            cancellation.Cancel();
+            await schedule;
+
+            runs.Should().Equal("1:fresh");
+            Count(_out.ToString(), "Upstream slow mode until 2026-10-21 12:30:00Z").Should().Be(1);
+        }
+        finally
+        {
+            ReviewdSqlitePools.Clear(database);
+            Directory.Delete(root, true);
+        }
+    }
+
+    // The batch reads the slow-mode file as doctor.py and keep-alive do: UTF-8 only, with or without a byte order mark.
+    // A file they read as no slow mode, with malformed bytes or in UTF-16, is none for the batch too, never a time.
+    [Fact]
+    public void The_batch_reads_a_slow_mode_file_only_as_utf8_as_doctor_and_keep_alive_do()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"reviewd-slow-{Guid.NewGuid():N}");
+        const string line = "2026-10-21T12:30:00Z\t3 upstream 429/503 (ADO 2, Bluebird 1)\n";
+        var until = new DateTimeOffset(2026, 10, 21, 12, 30, 0, TimeSpan.Zero);
+        var utf8 = System.Text.Encoding.UTF8;
+        var utf16 = System.Text.Encoding.Unicode;
+        var utf16BigEndian = System.Text.Encoding.BigEndianUnicode;
+        try
+        {
+            foreach (
+                var (name, bytes, expected) in new (string, byte[], DateTimeOffset?)[]
+                {
+                    ("UTF-8", utf8.GetBytes(line), until),
+                    ("UTF-8 with a byte order mark", [.. utf8.Preamble, .. utf8.GetBytes(line)], until),
+                    (
+                        "malformed bytes after the tab",
+                        [.. utf8.GetBytes("2026-10-21T12:30:00Z\t3 upstream "), 0xFF, 0xC3, 0x28, (byte)'\n'],
+                        null
+                    ),
+                    ("UTF-16", [.. utf16.Preamble, .. utf16.GetBytes(line)], null),
+                    ("UTF-16 big-endian", [.. utf16BigEndian.Preamble, .. utf16BigEndian.GetBytes(line)], null),
+                }
+            )
+            {
+                File.WriteAllBytes(path, bytes);
+                ReviewBatch.SlowUntil(path).Should().Be(expected, name);
+            }
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    private static async Task Until(Func<bool> condition)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (!condition())
+        {
+            if (DateTime.UtcNow > deadline)
+            {
+                throw new TimeoutException("The awaited batch state never arrived.");
+            }
+
+            await Task.Delay(5);
+        }
+    }
+
     // A lock file this user cannot open yet is retried like a lease another batch holds: once per distinct error,
     // and scheduling starts only once the lease is held. Cancellation still ends the wait.
     [Fact]
