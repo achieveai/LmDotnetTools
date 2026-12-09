@@ -1805,6 +1805,15 @@ public class MultiTurnAgentLoopTests
         var probe = new RunCompletionProbe<bool>(loop, _ => Task.FromResult(true));
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
 
+        // Each notice is recorded inside the loop as it is published, with whether the store still held the
+        // answer then: a reader that runs late cannot hide a notice published early, before or after the
+        // completion. The loop's decision on the wait that ran out is the explicit end of the story.
+        var released = false;
+        var publishedWhileHeld = new System.Collections.Concurrent.ConcurrentQueue<bool>();
+        loop.PublishingTranscriptSettledForTest = () => publishedWhileHeld.Enqueue(!Volatile.Read(ref released));
+        var decided = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        loop.SettlementDecidedForTest = waiting => decided.TrySetResult(waiting);
+
         // The notice is live-only, so the reader subscribes before the run. The first MoveNextAsync registers it
         // before it returns; the rest of the stream is read in the background. The reader reads the store the
         // moment a notice arrives, which is what a reader the notice sends back finds.
@@ -1813,7 +1822,6 @@ public class MultiTurnAgentLoopTests
             IReadOnlyList<string> Stored
         )>();
         var settled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var completionRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var subscription = loop.SubscribeAsync(cts.Token).GetAsyncEnumerator(cts.Token);
         var registered = subscription.MoveNextAsync();
         _ = Task.Run(
@@ -1826,10 +1834,6 @@ public class MultiTurnAgentLoopTests
                         notices.Enqueue((notice.ThreadId, await SaveWait.StoredTextsAsync(store, ThreadId, cts.Token)));
                         _ = settled.TrySetResult();
                     }
-                    else if (subscription.Current is RunCompletedMessage)
-                    {
-                        _ = completionRead.TrySetResult();
-                    }
                 }
             },
             cts.Token
@@ -1841,15 +1845,23 @@ public class MultiTurnAgentLoopTests
             var run = SaveWait.RunAsync(loop, "hi", cts.Token);
             await clock.RunOutAsync(Budget, probe, publishedBefore: 0, cts.Token);
             (await run.WaitAsync(Watchdog, cts.Token)).IsError.Should().BeFalse();
+            publishedWhileHeld.Should().BeEmpty("the answer is still held, so the transcript has not settled");
 
-            // The reader has read up to the completion, so it has read any notice published before it, while the
-            // answer was held for certain. None may have been.
-            await completionRead.Task.WaitAsync(Watchdog, cts.Token);
-            notices.Should().BeEmpty("the answer is still held, so the transcript has not settled");
-
+            Volatile.Write(ref released, true);
             store.Release();
-            await settled.Task.WaitAsync(Watchdog, cts.Token);
 
+            // The wait that ran out decides once its saves have finished, after publishing. With no row left
+            // waiting it owes nothing, so no later notice can follow the one it sent.
+            (await decided.Task.WaitAsync(Watchdog, cts.Token))
+                .Should()
+                .Be(0);
+            publishedWhileHeld
+                .Should()
+                .ContainSingle("one notice, sent once the answer is saved")
+                .Which.Should()
+                .BeFalse("no notice may go out while the store still holds the answer");
+
+            await settled.Task.WaitAsync(Watchdog, cts.Token);
             var (threadId, stored) = notices.Should().ContainSingle().Subject;
             threadId.Should().Be(ThreadId);
             stored.Should().Equal(["hi", "answer"], "the answer was stored when the notice arrived");

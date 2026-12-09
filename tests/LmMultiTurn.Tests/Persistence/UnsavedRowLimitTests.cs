@@ -302,12 +302,29 @@ public class UnsavedRowLimitTests
         {
             MaxUnsavedRows = 1,
         };
+        // The store holds the placeholder before the agent has counted it: it is counted once its write returns.
+        // Probing before then would find nothing waiting, so the probe waits for the count, not the store.
+        var placeholderCounted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        agent.IssuedSaveTrackedForTest = () =>
+        {
+            if (store.FirstHeld.IsCompleted)
+            {
+                _ = placeholderCounted.TrySetResult();
+            }
+        };
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         _ = agent.RunAsync(cts.Token);
         try
         {
             _ = await agent.SendAsync([Text("start")]);
-            await store.FirstHeld.WaitAsync(Watchdog, cts.Token);
+            await placeholderCounted.Task.WaitAsync(Watchdog, cts.Token);
+            // The rows before it may still be leaving the count; the held placeholder cannot.
+            await Wait.UntilAsync(
+                () => agent.UnsavedRowsForTest == 1,
+                "only the held placeholder is waiting",
+                Watchdog,
+                cancellationToken: cts.Token
+            );
             // The placeholder waits its turn, so every row before it is saved: it is the one row waiting.
             (await store.LoadMessagesAsync(Thread, cts.Token))
                 .Select(row => row.MessageType)
@@ -419,6 +436,54 @@ public class UnsavedRowLimitTests
     }
 
     [Fact]
+    public async Task A_finished_sub_agent_is_not_released_while_a_row_waits_to_be_saved_and_is_once_it_is_saved()
+    {
+        // The idle sweep frees a finished child's loop and then disposes its store. Freed with a row still waiting,
+        // that row got only the dispose's last few attempts, and was lost if the store was still down then.
+        var holding = false;
+        var childStore = new AppendGateStore(new InMemoryConversationStore(), holds: _ => Volatile.Read(ref holding));
+        await using var parent = new MultiTurnAgentLoop(
+            Model(() => "unused"),
+            new FunctionRegistry(),
+            "release-parent"
+        );
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var (manager, child, agentId, childThread) = await FinishedChildBehindItsStoreAsync(
+            parent,
+            childStore,
+            () => Volatile.Write(ref holding, true),
+            cts.Token
+        );
+        try
+        {
+            (await manager.ReleaseFinishedAgentsAsync(DateTimeOffset.MaxValue, cts.Token))
+                .Should()
+                .Be(0, "rows of its transcript are still waiting to be saved");
+            manager.TryGetAgent(agentId, out var kept).Should().BeTrue();
+            kept.Should().BeSameAs(child, "the child kept its loop");
+
+            childStore.Release();
+            (await SaveWait.StoredTextsEventuallyAsync(childStore, childThread, 4, cts.Token))
+                .Should()
+                .Equal(["Look it up", "child done", "And then?", "child done"]);
+            await Wait.UntilAsync(
+                async () => await manager.ReleaseFinishedAgentsAsync(DateTimeOffset.MaxValue, cts.Token) == 1,
+                "the child is released once its rows are saved",
+                Watchdog,
+                cancellationToken: cts.Token
+            );
+            manager.TryGetAgent(agentId, out var released).Should().BeTrue();
+            released.Should().NotBeSameAs(child, "the released child's loop was freed");
+        }
+        finally
+        {
+            childStore.Release();
+            await Wait.ForTeardownAsync(manager, "the sub-agent manager under test");
+            await cts.CancelAsync();
+        }
+    }
+
+    [Fact]
     public async Task A_sub_agent_takes_its_parents_unsaved_row_limit_so_a_focused_send_is_refused_at_it()
     {
         // A host sets the limit on the root agents it builds. A child, sent to directly from a focused view, kept
@@ -493,6 +558,12 @@ public class UnsavedRowLimitTests
         child.SaveWaitClock = clock;
         child.IssuedSavesWaitBudget = Budget;
         var probe = new RunCompletionProbe<bool>(child, _ => Task.FromResult(true));
+        SubAgentState? settling = null;
+        manager.AfterSettlingRunCompletionForTest = (state, _) =>
+        {
+            settling = state;
+            return Task.CompletedTask;
+        };
         hold();
         var second = manager.SendMessageAsync(spawned.AgentId, "And then?", runInBackground: false, ct);
         await clock.RunOutAsync(Budget, probe, publishedBefore: 0, ct);
@@ -503,6 +574,14 @@ public class UnsavedRowLimitTests
             Watchdog,
             cancellationToken: ct
         );
+        // Settled too, so only what it holds can keep it from being released.
+        await Wait.UntilAsync(
+            () => settling is { IsSettled: true },
+            "the child's second run has settled",
+            Watchdog,
+            cancellationToken: ct
+        );
+        manager.AfterSettlingRunCompletionForTest = null;
         (await SaveWait.StoredTextsAsync(childStore, spawned.ThreadId, ct))
             .Should()
             .Equal(["Look it up", "child done"], "non-vacuity: the second run's rows are still held");

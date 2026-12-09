@@ -166,8 +166,12 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
 
     // True while a TranscriptSettledMessage is owed: a wait ran out, and its join finished with rows still
     // waiting to be saved (a compaction saver keeps a refused row queued). Paid when the last waiting row is
-    // saved (#1033). Guarded by _issuedSaves.
+    // saved (#1033); until then those rows are asked for every BacklogRetryInterval. Guarded by _issuedSaves.
     private bool _settledNoticeOwed;
+
+    // Counts the stretches a notice is owed, so a retry loop left over from a notice already paid stops rather
+    // than run alongside the next one's. Guarded by _issuedSaves.
+    private long _settlementEpisode;
 
     // Backs MaxUnsavedRows.
     private int _maxUnsavedRows = DefaultMaxUnsavedRows;
@@ -699,6 +703,8 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
             _issuedSaveCount++;
         }
 
+        IssuedSaveTrackedForTest?.Invoke();
+
         // Registered after the add, so a save that finished in between is still removed.
         _ = save.ContinueWith(
             static (done, state) => ((MultiTurnAgentBase)state!).ForgetIssuedSave(done),
@@ -747,6 +753,45 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
             );
         }
     }
+
+    /// <summary>
+    /// Whether rows this agent issued are still waiting to be saved. Until the store takes them they exist only in
+    /// this process: an owner that frees the agent meanwhile leaves them to disposal's last few attempts, and loses
+    /// them if the store is still down then.
+    /// </summary>
+    private protected bool HasUnsavedRows
+    {
+        get
+        {
+            lock (_issuedSaves)
+            {
+                return _issuedSaves.Count > 0;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Asks for the rows still waiting to be saved, for an owner that keeps the agent loaded because of them. A row
+    /// the store refused is tried again only when something asks (see <c>OrderedRowSaver</c>), and an idle agent has
+    /// nothing else that will, so without this it would stay loaded long after the store recovered. The asks share
+    /// the one join over issued saves, so a store that stays stuck holds one of them at most (#1039).
+    /// </summary>
+    private protected void AskForUnsavedRows() => _ = JoinIssuedSaves();
+
+    /// <summary>Test seam: how many issued row saves have not finished.</summary>
+    internal int UnsavedRowsForTest
+    {
+        get
+        {
+            lock (_issuedSaves)
+            {
+                return _issuedSaves.Count;
+            }
+        }
+    }
+
+    /// <summary>Test seam, null outside tests: runs once a row save has been counted as unsaved.</summary>
+    internal Action? IssuedSaveTrackedForTest { get; set; }
 
     /// <summary>The default for <see cref="MaxUnsavedRows"/>.</summary>
     public const int DefaultMaxUnsavedRows = 200;
@@ -874,25 +919,27 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
                 unsaved,
                 limit
             );
-            _ = RetryWhileBackloggedAsync(episode);
+            _ = RetryUnsavedRowsAsync(() => _storeBacklogged && _backlogEpisode == episode);
         }
 
         throw new TranscriptStoreUnresponsiveException(ThreadId, unsaved, limit);
     }
 
     /// <summary>
-    /// How often a backlog episode asks for its waiting rows again, measured on <see cref="SaveWaitClock"/>.
+    /// How often the agent asks again for rows still waiting to be saved while it refuses input or owes readers a
+    /// <see cref="TranscriptSettledMessage"/>, measured on <see cref="SaveWaitClock"/>.
     /// </summary>
     internal TimeSpan BacklogRetryInterval { get; set; } = TimeSpan.FromSeconds(5);
 
     /// <summary>
-    /// Asks for the waiting rows every <see cref="BacklogRetryInterval"/> until the episode ends. A store that
-    /// answers late needs none of this, but a row a store refused is tried again only when something asks for
-    /// the rows (see <c>OrderedRowSaver</c>), and once input is refused nothing else will: without this, a store
-    /// that had recovered would still be refused input for good. The asks share the one join over issued saves,
-    /// so a store that stays stuck holds one of them at most (#1039).
+    /// Asks for the waiting rows every <see cref="BacklogRetryInterval"/> for as long as <paramref name="needed"/>,
+    /// read under the issued-saves lock, holds. A store that answers late needs none of this, but a row a store
+    /// refused is tried again only when something asks for the rows (see <c>OrderedRowSaver</c>), and once input
+    /// is refused, or a run has completed and gone idle, nothing else will: without this, a store that had
+    /// recovered would still be refused input, or its readers never told, for good. The asks share the one join
+    /// over issued saves, so a store that stays stuck holds one of them at most (#1039).
     /// </summary>
-    private async Task RetryWhileBackloggedAsync(long episode)
+    private async Task RetryUnsavedRowsAsync(Func<bool> needed)
     {
         try
         {
@@ -901,7 +948,7 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
                 await Task.Delay(BacklogRetryInterval, SaveWaitClock, LifetimeToken).ConfigureAwait(false);
                 lock (_issuedSaves)
                 {
-                    if (!_storeBacklogged || _backlogEpisode != episode)
+                    if (!needed())
                     {
                         return;
                     }
@@ -1040,32 +1087,59 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     // A join can finish with rows still waiting: a compaction saver's drain returns once a row is refused again,
     // and keeps that row queued. Announced then, the notice reached readers before the row did, and nothing
     // announced it once it landed. So the notice waits for the last waiting row instead (ForgetIssuedSave).
+    // That refused row is tried again only when something asks for it, and below MaxUnsavedRows no input is
+    // refused, so no backlog retry asks: the rows are asked for on a schedule until the notice is paid.
     private void AnnounceIfSettled()
     {
         int waiting;
+        var episode = 0L;
         lock (_issuedSaves)
         {
             waiting = _issuedSaves.Count;
-            _settledNoticeOwed |= waiting > 0;
+            if (waiting > 0 && !_settledNoticeOwed)
+            {
+                _settledNoticeOwed = true;
+                episode = ++_settlementEpisode;
+            }
         }
 
         if (waiting == 0)
         {
             PublishTranscriptSettled();
-            return;
+        }
+        else
+        {
+            Logger.LogDebug(
+                "Thread {ThreadId}: {WaitingRows} transcript rows a run completed without are still waiting to be saved; readers are told once they are",
+                ThreadId,
+                waiting
+            );
+
+            // An owed notice already has its retry running.
+            if (episode != 0)
+            {
+                _ = RetryUnsavedRowsAsync(() => _settledNoticeOwed && _settlementEpisode == episode);
+            }
         }
 
-        Logger.LogDebug(
-            "Thread {ThreadId}: {WaitingRows} transcript rows a run completed without are still waiting to be saved; readers are told once they are",
-            ThreadId,
-            waiting
-        );
+        SettlementDecidedForTest?.Invoke(waiting);
     }
+
+    /// <summary>
+    /// Test seam, null outside tests: runs once a wait that ran out has finished its join and the agent has acted on
+    /// it, with how many rows were still waiting to be saved: none means the notice has just been published, more
+    /// means it is owed until they are saved.
+    /// </summary>
+    internal Action<int>? SettlementDecidedForTest { get; set; }
+
+    /// <summary>Test seam, null outside tests: runs as each transcript-settled notice is about to be published.</summary>
+    internal Action? PublishingTranscriptSettledForTest { get; set; }
 
     private void PublishTranscriptSettled()
     {
         try
         {
+            PublishingTranscriptSettledForTest?.Invoke();
             Logger.LogInformation(
                 "Thread {ThreadId}: the message saves a run completed without have finished; telling readers",
                 ThreadId
