@@ -164,6 +164,11 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     // saved behind it, so waiting again while it is unfinished cannot succeed sooner.
     private Task? _expiredSaveWait;
 
+    // True while a TranscriptSettledMessage is owed: a wait ran out, and its join finished with rows still
+    // waiting to be saved (a compaction saver keeps a refused row queued). Paid when the last waiting row is
+    // saved (#1033). Guarded by _issuedSaves.
+    private bool _settledNoticeOwed;
+
     // Backs MaxUnsavedRows.
     private int _maxUnsavedRows = DefaultMaxUnsavedRows;
 
@@ -632,7 +637,15 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     /// conversation is parked on an unresolved deferral, between runs). Falls back to
     /// <c>_currentRunId</c> when <paramref name="runIdOverride"/> is null.
     /// </summary>
-    protected void AddToHistory(IMessage message, string? runIdOverride)
+    protected void AddToHistory(IMessage message, string? runIdOverride) =>
+        AddToHistory(message, runIdOverride, retryFailedSave: false);
+
+    /// <summary>
+    /// <see cref="AddToHistory(IMessage, string?)"/>, and with <paramref name="retryFailedSave"/> the row's save
+    /// gets a second attempt if its first fails (see <see cref="PersistRetryingOnceAsync"/>). For a Stop's rows:
+    /// they were written with a retry before the Stop put them in the row chain (#1038).
+    /// </summary>
+    private protected void AddToHistory(IMessage message, string? runIdOverride, bool retryFailedSave)
     {
         message = BoundToolResult(message);
 
@@ -664,7 +677,11 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
 
             if (runId != null)
             {
-                TrackIssuedSave(PersistMessageAsync(message, runId, CancellationToken.None));
+                TrackIssuedSave(
+                    retryFailedSave
+                        ? PersistRetryingOnceAsync(message, runId)
+                        : PersistMessageAsync(message, runId, CancellationToken.None)
+                );
             }
         }
     }
@@ -695,6 +712,7 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     private void ForgetIssuedSave(Task save)
     {
         bool caughtUp;
+        bool settled;
         lock (_issuedSaves)
         {
             _ = _issuedSaves.Remove(save);
@@ -703,6 +721,12 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
             {
                 _storeBacklogged = false;
             }
+
+            settled = _settledNoticeOwed && _issuedSaves.Count == 0;
+            if (settled)
+            {
+                _settledNoticeOwed = false;
+            }
         }
 
         if (caughtUp)
@@ -710,6 +734,16 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
             Logger.LogInformation(
                 "Thread {ThreadId} accepts input again: every transcript row waiting to be saved is saved",
                 ThreadId
+            );
+        }
+
+        if (settled)
+        {
+            // Off this thread, for the reason AnnounceWhenSettled gives.
+            _ = ThreadPool.QueueUserWorkItem(
+                static agent => agent.PublishTranscriptSettled(),
+                this,
+                preferLocal: false
             );
         }
     }
@@ -745,6 +779,10 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     /// already took on: a sub-agent it started finishing or asking a question, a workflow or a background task
     /// it started finishing. Refused, that result would be lost for good.
     /// </para>
+    /// <para>
+    /// A sub-agent takes its parent's value when it is built, spawned or rebuilt, so setting it on a root covers the
+    /// tree. A deferred tool placeholder counts while it waits to be written, like any other row.
+    /// </para>
     /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">The value is less than 1.</exception>
     public int MaxUnsavedRows
@@ -754,6 +792,20 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
         {
             ArgumentOutOfRangeException.ThrowIfLessThan(value, 1);
             Volatile.Write(ref _maxUnsavedRows, value);
+        }
+    }
+
+    /// <summary>
+    /// Throws the <see cref="TranscriptStoreUnresponsiveException"/> a send of <paramref name="message"/> would
+    /// throw now, for a caller that must be refused before it takes anything down to make that send: a sub-agent
+    /// restart, whose failure cleanup disposes the loop and with it every row still waiting to be saved. A
+    /// disposed agent refuses nothing here; it takes no input at all, and its owner rebuilds it.
+    /// </summary>
+    internal void ThrowIfRefusingNewInput(IMessage message)
+    {
+        if (!_isDisposed)
+        {
+            ThrowIfStoreBackloggedForNewInput(new UserInput([message]));
         }
     }
 
@@ -921,7 +973,8 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     /// ran out is still unfinished this does not wait again: every row issued since is saved behind it.
     /// Cancellation, including one that lands as the budget runs out, is thrown. Every wait shares one join
     /// over the saves, so a wait that ends early leaves nothing of its own behind. When a wait runs out, a
-    /// <see cref="TranscriptSettledMessage"/> follows once those saves finish (#1033).
+    /// <see cref="TranscriptSettledMessage"/> follows once those saves finish and no row is left waiting to be
+    /// saved (#1033).
     /// </summary>
     internal async Task<bool> WaitForIssuedSavesWithinBudgetAsync(string? runId, CancellationToken ct)
     {
@@ -977,12 +1030,37 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     // that finishes the join: that is whoever completed the last save, and publishing takes locks of its own.
     private void AnnounceWhenSettled(Task expired) =>
         _ = expired.ContinueWith(
-            static (_, state) => ((MultiTurnAgentBase)state!).PublishTranscriptSettled(),
+            static (_, state) => ((MultiTurnAgentBase)state!).AnnounceIfSettled(),
             this,
             CancellationToken.None,
             TaskContinuationOptions.None,
             TaskScheduler.Default
         );
+
+    // A join can finish with rows still waiting: a compaction saver's drain returns once a row is refused again,
+    // and keeps that row queued. Announced then, the notice reached readers before the row did, and nothing
+    // announced it once it landed. So the notice waits for the last waiting row instead (ForgetIssuedSave).
+    private void AnnounceIfSettled()
+    {
+        int waiting;
+        lock (_issuedSaves)
+        {
+            waiting = _issuedSaves.Count;
+            _settledNoticeOwed |= waiting > 0;
+        }
+
+        if (waiting == 0)
+        {
+            PublishTranscriptSettled();
+            return;
+        }
+
+        Logger.LogDebug(
+            "Thread {ThreadId}: {WaitingRows} transcript rows a run completed without are still waiting to be saved; readers are told once they are",
+            ThreadId,
+            waiting
+        );
+    }
 
     private void PublishTranscriptSettled()
     {
@@ -1542,7 +1620,19 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
                 // in ConversationHistory. Letting the exception propagate is intentional —
                 // the deferred-tool guarantee is load-bearing for webhook resolution.
                 var persisted = MessagePersistenceConverter.ToPersistedMessage(message, ThreadId, runId);
-                await AppendDeferredPlaceholderAsync(persisted, ct);
+                var placing = AppendDeferredPlaceholderAsync(persisted, ct);
+                // An unsaved row like any other until it is written, fails or is withdrawn: a placeholder held
+                // behind a slow store counts toward MaxUnsavedRows (#1038). Tracked through a continuation that
+                // never faults, because the join over issued saves must not.
+                TrackIssuedSave(
+                    placing.ContinueWith(
+                        static _ => { },
+                        CancellationToken.None,
+                        TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default
+                    )
+                );
+                await placing;
             }
         }
 
@@ -1729,7 +1819,18 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     /// <param name="message">The message to persist</param>
     /// <param name="runId">The current run ID</param>
     /// <param name="ct">Cancellation token</param>
-    protected virtual Task PersistMessageAsync(IMessage message, string runId, CancellationToken ct)
+    protected virtual Task PersistMessageAsync(IMessage message, string runId, CancellationToken ct) =>
+        PersistInOrderAsync(message, runId, attempts: 1, ct);
+
+    /// <summary>
+    /// Persists a row as <see cref="PersistMessageAsync"/> does, but an append that fails is tried once more, in
+    /// the row's turn, before the next row goes. Override where <see cref="PersistMessageAsync"/> is overridden
+    /// to save rows some other way.
+    /// </summary>
+    private protected virtual Task PersistRetryingOnceAsync(IMessage message, string runId) =>
+        PersistInOrderAsync(message, runId, attempts: 2, CancellationToken.None);
+
+    private Task PersistInOrderAsync(IMessage message, string runId, int attempts, CancellationToken ct)
     {
         if (Store == null)
         {
@@ -1744,7 +1845,7 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
             _lastRowSave = saved.Task;
         }
 
-        return SaveAfterAsync(previous, message, runId, saved, ct);
+        return SaveAfterAsync(previous, message, runId, saved, attempts, ct);
     }
 
     private async Task SaveAfterAsync(
@@ -1752,6 +1853,7 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
         IMessage message,
         string runId,
         TaskCompletionSource saved,
+        int attempts,
         CancellationToken ct
     )
     {
@@ -1772,7 +1874,18 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
                 await previous.ConfigureAwait(false);
             }
 
-            await Store!.AppendMessagesAsync(ThreadId, [persisted], ct).ConfigureAwait(false);
+            for (var attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    await Store!.AppendMessagesAsync(ThreadId, [persisted], ct).ConfigureAwait(false);
+                    break;
+                }
+                catch (Exception ex) when (attempt < attempts && !ct.IsCancellationRequested)
+                {
+                    Logger.LogInformation(ex, "Saving row {RowId} failed; trying it once more", persisted.Id);
+                }
+            }
         }
         catch (Exception ex)
         {

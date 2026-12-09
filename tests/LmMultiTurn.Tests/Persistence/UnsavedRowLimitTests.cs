@@ -3,6 +3,7 @@ using AchieveAi.LmDotnetTools.LmCore.Core;
 using AchieveAi.LmDotnetTools.LmCore.Messages;
 using AchieveAi.LmDotnetTools.LmCore.Middleware;
 using AchieveAi.LmDotnetTools.LmMultiTurn;
+using AchieveAi.LmDotnetTools.LmMultiTurn.Collaboration;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Persistence;
 using AchieveAi.LmDotnetTools.LmMultiTurn.SubAgents;
 using AchieveAi.LmDotnetTools.LmTestUtils;
@@ -211,6 +212,360 @@ public class UnsavedRowLimitTests
         }
     }
 
+    [Theory]
+    [InlineData(NotifyKinds.SubAgentCompletion, true)]
+    [InlineData(NotifyKinds.DescendantQuestion, true)]
+    [InlineData(NotifyKinds.WorkflowCompletion, true)]
+    [InlineData(NotifyKinds.BackgroundTask, true)]
+    [InlineData(NotifyKinds.ContextDiscovery, false)]
+    [InlineData(NotifyKinds.ClientNotification, false)]
+    [InlineData(NotifyKinds.TodoNudge, false)]
+    [InlineData(NotifyKinds.TodoDigest, false)]
+    [InlineData(UserText, false)]
+    [InlineData(PeerMessage, false)]
+    [InlineData(ReportWithNewInput, false)]
+    public async Task While_input_is_refused_both_sends_take_only_a_report_on_work_already_accepted(
+        string source,
+        bool taken
+    )
+    {
+        // A report on work the agent took on is taken while it refuses new input, so its result is not lost;
+        // anything else is new input and refused like a user's (#1038).
+        var store = new AppendGateStore(new InMemoryConversationStore(), holds: _ => true);
+        await using var agent = new RowProbe(store, new CaughtUpLogger(new CapturingLogger<RowProbe>()))
+        {
+            MaxUnsavedRows = 1,
+        };
+        try
+        {
+            agent.Issue("held");
+            await store.FirstHeld.WaitAsync(Watchdog);
+            var user = () => agent.SendAsync([Text("refused")]).AsTask();
+            await user.Should().ThrowAsync<TranscriptStoreUnresponsiveException>("non-vacuity: input is refused");
+
+            var send = () => agent.SendAsync(MessagesFrom(source)).AsTask();
+            var trySend = () => agent.TrySendAsync(MessagesFrom(source)).AsTask();
+            if (taken)
+            {
+                await send.Should().NotThrowAsync();
+                (await trySend()).Should().NotBeNull("the queue has room");
+                agent.QueuedInputCount.Should().Be(2);
+            }
+            else
+            {
+                await send.Should().ThrowAsync<TranscriptStoreUnresponsiveException>();
+                await trySend.Should().ThrowAsync<TranscriptStoreUnresponsiveException>();
+                agent.QueuedInputCount.Should().Be(0);
+            }
+        }
+        finally
+        {
+            store.Release();
+        }
+    }
+
+    [Fact]
+    public async Task A_deferred_placeholder_held_by_the_store_counts_toward_the_limit_and_refuses_both_sends()
+    {
+        // A deferred tool's placeholder is a row like any other, but it was saved outside the count, so a store
+        // holding it let new input in at the limit (#1038).
+        const string Thread = "held-placeholder-thread";
+        var store = new AppendGateStore(
+            new InMemoryConversationStore(),
+            holds: row => row.MessageType == nameof(ToolCallResultMessage)
+        );
+        var registry = new FunctionRegistry().AddFunction(
+            new FunctionContract
+            {
+                Name = "Later",
+                Description = "Answers later",
+                Parameters = [],
+            },
+            (_, _, _) => Task.FromResult<ToolHandlerResult>(new ToolHandlerResult.Deferred())
+        );
+        await using var agent = new MultiTurnAgentLoop(
+            Model(
+                new ToolCallMessage
+                {
+                    ToolCallId = "later-1",
+                    FunctionName = "Later",
+                    FunctionArgs = "{}",
+                    Role = Role.Assistant,
+                },
+                new TextMessage { Text = "waiting", Role = Role.Assistant }
+            ),
+            registry,
+            Thread,
+            store: store,
+            logger: new CapturingLogger<MultiTurnAgentLoop>()
+        )
+        {
+            MaxUnsavedRows = 1,
+        };
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        _ = agent.RunAsync(cts.Token);
+        try
+        {
+            _ = await agent.SendAsync([Text("start")]);
+            await store.FirstHeld.WaitAsync(Watchdog, cts.Token);
+            // The placeholder waits its turn, so every row before it is saved: it is the one row waiting.
+            (await store.LoadMessagesAsync(Thread, cts.Token))
+                .Select(row => row.MessageType)
+                .Should()
+                .Equal([nameof(TextMessage), nameof(ToolCallMessage)], "non-vacuity: only the placeholder waits");
+
+            var send = () => agent.SendAsync([Text("refused")]).AsTask();
+            (await send.Should().ThrowAsync<TranscriptStoreUnresponsiveException>()).Which.UnsavedRows.Should().Be(1);
+            var trySend = () => agent.TrySendAsync([Text("refused too")]).AsTask();
+            await trySend.Should().ThrowAsync<TranscriptStoreUnresponsiveException>();
+        }
+        finally
+        {
+            store.Release();
+            await cts.CancelAsync();
+        }
+    }
+
+    [Fact]
+    public async Task A_peer_message_to_a_loop_that_refuses_new_input_is_recorded_as_a_refusal_to_retry()
+    {
+        // The loop's collaboration endpoint let the refusal escape, and the messenger recorded any escape as a
+        // delivery error, which tells the sender not to try again. The store catches up by itself (#1038).
+        var store = new AppendGateStore(new InMemoryConversationStore(), holds: _ => true);
+        await using var target = new RowProbe(store, new CaughtUpLogger(new CapturingLogger<RowProbe>()))
+        {
+            MaxUnsavedRows = 1,
+        };
+        try
+        {
+            target.Issue("held");
+            await store.FirstHeld.WaitAsync(Watchdog);
+            var bundle = new AgentCollaborationBundle("collab-1", new AgentCollaborationOptions());
+            var sender = AgentCollaborationContext.ForRoot("collab-1", "agent-sender");
+            _ = bundle.Directory.TryRegister(sender, "sender", AgentCollaborationStatuses.Running, new TakesAll());
+            _ = bundle.Directory.TryRegister(
+                sender.CreateChild("agent-target", AgentKind.SubAgent, "target", "the target"),
+                "target",
+                AgentCollaborationStatuses.Running,
+                new AgentLoopWriteEndpoint(target)
+            );
+
+            var dispatch = new AgentCollaborationMessenger(new AgentCollaborationSetup(bundle, sender, "sender")).Send(
+                "target",
+                "are you there?",
+                AgentMessageType.Question
+            );
+            dispatch.Result.Succeeded.Should().BeTrue();
+            await dispatch.Delivery.WaitAsync(Watchdog);
+
+            var entry = bundle.Ledger.Find(dispatch.Result.MessageId!)!;
+            entry.State.Should().Be(AgentMessageDeliveryState.DeliveryFailed);
+            entry.ReasonCode.Should().Be(AgentCollaborationMessenger.TargetBusyRetryReasonCode);
+            target.QueuedInputCount.Should().Be(0, "the refused message is not queued");
+        }
+        finally
+        {
+            store.Release();
+        }
+    }
+
+    [Fact]
+    public async Task A_finished_sub_agent_refusing_new_input_keeps_its_loop_and_saves_its_rows()
+    {
+        // A finished child is restarted to take a message. Refused there, the restart's failure cleanup disposed
+        // the child's loop, and every row it still had waiting went with it (#1038).
+        var holding = false;
+        var childStore = new AppendGateStore(new InMemoryConversationStore(), holds: _ => Volatile.Read(ref holding));
+        await using var parent = new MultiTurnAgentLoop(Model(() => "unused"), new FunctionRegistry(), "warm-parent");
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var (manager, child, agentId, childThread) = await FinishedChildBehindItsStoreAsync(
+            parent,
+            childStore,
+            () => Volatile.Write(ref holding, true),
+            cts.Token
+        );
+        try
+        {
+            child.MaxUnsavedRows = 1;
+
+            var refused = () =>
+                manager.SendMessageAsync(agentId, "Once more", runInBackground: false, cts.Token).WaitAsync(Watchdog);
+            await refused.Should().ThrowAsync<TranscriptStoreUnresponsiveException>();
+
+            childStore.Release();
+            (await SaveWait.StoredTextsEventuallyAsync(childStore, childThread, 4, cts.Token))
+                .Should()
+                .Equal(["Look it up", "child done", "And then?", "child done"], "the rows it had waiting are saved");
+
+            // Taken again once its store has caught up, by the same loop: nothing was torn down to refuse.
+            await Wait.UntilAsync(
+                () => manager.ListAgents().Single().Status == SubAgentStatus.Completed,
+                "the child is still finished",
+                Watchdog,
+                cancellationToken: cts.Token
+            );
+            (await manager.SendMessageAsync(agentId, "Once more", runInBackground: false, cts.Token))
+                .Should()
+                .Contain("child done");
+            manager.TryGetAgent(agentId, out var after).Should().BeTrue();
+            after.Should().BeSameAs(child, "the warm child kept its loop");
+        }
+        finally
+        {
+            childStore.Release();
+            await Wait.ForTeardownAsync(manager, "the sub-agent manager under test");
+            await cts.CancelAsync();
+        }
+    }
+
+    [Fact]
+    public async Task A_sub_agent_takes_its_parents_unsaved_row_limit_so_a_focused_send_is_refused_at_it()
+    {
+        // A host sets the limit on the root agents it builds. A child, sent to directly from a focused view, kept
+        // the default instead, so it went on taking input far past the configured limit (#1038).
+        var holding = false;
+        var childStore = new AppendGateStore(new InMemoryConversationStore(), holds: _ => Volatile.Read(ref holding));
+        await using var parent = new MultiTurnAgentLoop(Model(() => "unused"), new FunctionRegistry(), "limit-parent")
+        {
+            MaxUnsavedRows = 1,
+        };
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var (manager, child, _, _) = await FinishedChildBehindItsStoreAsync(
+            parent,
+            childStore,
+            () => Volatile.Write(ref holding, true),
+            cts.Token
+        );
+        try
+        {
+            var focused = () => child.SendAsync([Text("focused")]).AsTask();
+
+            var refused = (await focused.Should().ThrowAsync<TranscriptStoreUnresponsiveException>()).Which;
+            refused.Limit.Should().Be(1, "the child uses the limit its parent was given");
+        }
+        finally
+        {
+            childStore.Release();
+            await Wait.ForTeardownAsync(manager, "the sub-agent manager under test");
+            await cts.CancelAsync();
+        }
+    }
+
+    /// <summary>
+    /// Spawns a sub-agent of <paramref name="parent"/> and runs it twice. The second run starts after
+    /// <paramref name="hold"/>, so it completes with its rows still held by <paramref name="childStore"/>: a warm
+    /// child, finished, whose store is behind.
+    /// </summary>
+    private static async Task<(
+        SubAgentManager Manager,
+        MultiTurnAgentBase Child,
+        string AgentId,
+        string ChildThread
+    )> FinishedChildBehindItsStoreAsync(
+        MultiTurnAgentLoop parent,
+        AppendGateStore childStore,
+        Action hold,
+        CancellationToken ct
+    )
+    {
+        var templates = new Dictionary<string, SubAgentTemplate>
+        {
+            ["helper"] = new()
+            {
+                SystemPrompt = "You help.",
+                AgentFactory = () => Model(() => "child done"),
+                ConversationStoreFactory = _ => childStore,
+            },
+        };
+        var manager = new SubAgentManager(
+            parent,
+            [],
+            new Dictionary<string, ToolHandler>(),
+            new SubAgentOptions { Templates = templates },
+            new MutableSubAgentTemplateSource(templates)
+        );
+        (await manager.SpawnAsync("helper", "Look it up", ct: ct)).Should().Contain("child done");
+        var spawned = manager.ListAgents().Single();
+        manager.TryGetAgent(spawned.AgentId, out var agent).Should().BeTrue();
+        var child = (MultiTurnAgentBase)agent!;
+
+        var clock = new SaveWaitTestClock();
+        child.SaveWaitClock = clock;
+        child.IssuedSavesWaitBudget = Budget;
+        var probe = new RunCompletionProbe<bool>(child, _ => Task.FromResult(true));
+        hold();
+        var second = manager.SendMessageAsync(spawned.AgentId, "And then?", runInBackground: false, ct);
+        await clock.RunOutAsync(Budget, probe, publishedBefore: 0, ct);
+        (await second.WaitAsync(Watchdog, ct)).Should().Contain("child done");
+        await Wait.UntilAsync(
+            () => manager.ListAgents().Single().Status == SubAgentStatus.Completed,
+            "the child's second run is finished",
+            Watchdog,
+            cancellationToken: ct
+        );
+        (await SaveWait.StoredTextsAsync(childStore, spawned.ThreadId, ct))
+            .Should()
+            .Equal(["Look it up", "child done"], "non-vacuity: the second run's rows are still held");
+
+        return (manager, child, spawned.AgentId, spawned.ThreadId);
+    }
+
+    private const string UserText = "user-text";
+    private const string PeerMessage = "peer-message";
+    private const string ReportWithNewInput = "report-with-new-input";
+
+    /// <summary>The input a source sends: a notice of that kind, or text, a peer's message, or a report with text.</summary>
+    private static List<IMessage> MessagesFrom(string source) =>
+        source switch
+        {
+            UserText => [Text("new input")],
+            PeerMessage =>
+            [
+                new AgentMessage
+                {
+                    MessageId = "peer-1",
+                    AgentMessageType = AgentMessageType.Steer,
+                    FromAgentId = "agent-peer",
+                    FromName = "peer",
+                    Body = "look again",
+                },
+            ],
+            ReportWithNewInput =>
+            [
+                new NotifyMessage { NotifyKind = NotifyKinds.SubAgentCompletion, Label = "done" },
+                Text("and also this"),
+            ],
+            _ => [new NotifyMessage { NotifyKind = source, Label = "report" }],
+        };
+
+    /// <summary>A collaboration endpoint that takes every message, for the sender of a peer message.</summary>
+    private sealed class TakesAll : IAgentWriteEndpoint
+    {
+        public ValueTask<AgentDeliveryOutcome> DeliverAsync(
+            AgentMessage message,
+            CancellationToken cancellationToken = default
+        ) => ValueTask.FromResult(new AgentDeliveryOutcome(AgentDeliveryDisposition.Delivered));
+    }
+
+    /// <summary>A model that answers the requests it gets with <paramref name="replies"/> in turn, then the last.</summary>
+    private static IStreamingAgent Model(params IMessage[] replies)
+    {
+        var calls = -1;
+        var model = new Mock<IStreamingAgent>();
+        _ = model
+            .Setup(a =>
+                a.GenerateReplyStreamingAsync(
+                    It.IsAny<IEnumerable<IMessage>>(),
+                    It.IsAny<GenerateReplyOptions>(),
+                    It.IsAny<CancellationToken>()
+                )
+            )
+            .Returns(() =>
+                Task.FromResult(Stream(replies[Math.Min(Interlocked.Increment(ref calls), replies.Length - 1)]))
+            );
+        return model.Object;
+    }
+
     /// <summary>A model that answers every request with one text, taken from <paramref name="reply"/>.</summary>
     private static IStreamingAgent Model(Func<string> reply)
     {
@@ -225,12 +580,12 @@ public class UnsavedRowLimitTests
             )
             .Returns(() => Task.FromResult(Stream(new TextMessage { Text = reply(), Role = Role.Assistant })));
         return model.Object;
+    }
 
-        static async IAsyncEnumerable<IMessage> Stream(IMessage message)
-        {
-            await Task.Yield();
-            yield return message;
-        }
+    private static async IAsyncEnumerable<IMessage> Stream(IMessage message)
+    {
+        await Task.Yield();
+        yield return message;
     }
 
     /// <summary>The thread's stored texts and notice kinds, in store order, once there are <paramref name="count"/>.</summary>

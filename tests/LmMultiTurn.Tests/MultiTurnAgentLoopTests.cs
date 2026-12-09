@@ -1498,6 +1498,88 @@ public class MultiTurnAgentLoopTests
     }
 
     [Fact]
+    public async Task A_wait_sharing_an_older_join_stays_pending_until_the_row_issued_after_that_join_began_is_saved()
+    {
+        // A later completion shares the join an earlier one started (#1039). That join must still cover the rows
+        // issued since it began: the earlier row going through on its own gate must not end the later wait while
+        // its own row is still held on another.
+        const string ThreadId = "shared-join-later-row-thread";
+        SetupMockAgentResponse([new TextMessage { Text = "answer", Role = Role.Assistant }]);
+        var inner = new InMemoryConversationStore();
+        var firstGate = new AppendGateStore(inner, holds: IsAnswer);
+        var holdSecond = false;
+        var secondGate = new AppendGateStore(firstGate, holds: row => Volatile.Read(ref holdSecond) && IsAnswer(row));
+        await using var loop = new MultiTurnAgentLoop(
+            _mockAgent.Object,
+            new FunctionRegistry(),
+            ThreadId,
+            store: secondGate,
+            logger: new CapturingLogger<MultiTurnAgentLoop>()
+        );
+        // Time never moves, so no wait runs out.
+        var clock = new SaveWaitTestClock();
+        loop.SaveWaitClock = clock;
+        loop.IssuedSavesWaitBudget = Budget;
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        try
+        {
+            // The first run's completion starts the join, its answer held on the first gate. A stop ends that wait
+            // and leaves the join running.
+            var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            loop.WaitingForIssuedSavesForTest = () => waiting.TrySetResult();
+            var running = loop.RunAsync(cts.Token);
+            _ = Task.Run(() => SaveWait.RunAsync(loop, "first", cts.Token), cts.Token);
+            await waiting.Task.WaitAsync(Watchdog, cts.Token);
+            await clock.NextTimerAsync(cts.Token).WaitAsync(Watchdog, cts.Token);
+            await loop.StopAsync(Watchdog);
+            try
+            {
+                await running;
+            }
+            catch (OperationCanceledException) { }
+
+            // The second run's answer is held on a gate of its own, and its completion shares the join.
+            Volatile.Write(ref holdSecond, true);
+            var probe = new RunCompletionProbe<IReadOnlyList<string>>(
+                loop,
+                _ => SaveWait.StoredTextsAsync(inner, ThreadId)
+            );
+            _ = loop.RunAsync(cts.Token);
+            var second = SaveWait.RunAsync(loop, "second", cts.Token);
+            await probe.Waiting.WaitAsync(Watchdog, cts.Token);
+            await clock.NextTimerAsync(cts.Token).WaitAsync(Watchdog, cts.Token);
+            loop.IssuedJoinRoundsForTest.Should().Be(1, "non-vacuity: the second wait shares the first one's join");
+
+            // The first answer goes through on its own gate, and the join's first round ends with it.
+            firstGate.Release();
+            await secondGate.FirstHeld.WaitAsync(Watchdog, cts.Token);
+            await AchieveAi.LmDotnetTools.LmTestUtils.Wait.UntilAsync(
+                () => loop.IssuedJoinRoundsForTest > 1 || probe.Published.Count > 0,
+                "the shared join has finished its first round",
+                Watchdog,
+                cancellationToken: cts.Token
+            );
+            probe.Published.Should().BeEmpty("the second completion waits while its own answer is held");
+
+            secondGate.Release();
+            var completed = await second.WaitAsync(Watchdog, cts.Token);
+
+            completed.IsError.Should().BeFalse(completed.ErrorMessage);
+            probe
+                .Published.Should()
+                .ContainSingle()
+                .Which.Observed.Should()
+                .Equal(["first", "answer", "second", "answer"], "the completion waited for its own answer");
+        }
+        finally
+        {
+            firstGate.Release();
+            secondGate.Release();
+            await cts.CancelAsync();
+        }
+    }
+
+    [Fact]
     public async Task A_row_that_cannot_be_saved_still_waits_its_turn_so_the_row_after_it_cannot_overtake_a_held_one()
     {
         // A row whose conversion fails used to finish its save at once, without waiting for the row before it,
@@ -1724,9 +1806,14 @@ public class MultiTurnAgentLoopTests
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
 
         // The notice is live-only, so the reader subscribes before the run. The first MoveNextAsync registers it
-        // before it returns; the rest of the stream is read in the background.
-        var notices = new System.Collections.Concurrent.ConcurrentQueue<TranscriptSettledMessage>();
+        // before it returns; the rest of the stream is read in the background. The reader reads the store the
+        // moment a notice arrives, which is what a reader the notice sends back finds.
+        var notices = new System.Collections.Concurrent.ConcurrentQueue<(
+            string? ThreadId,
+            IReadOnlyList<string> Stored
+        )>();
         var settled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var completionRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var subscription = loop.SubscribeAsync(cts.Token).GetAsyncEnumerator(cts.Token);
         var registered = subscription.MoveNextAsync();
         _ = Task.Run(
@@ -1736,8 +1823,12 @@ public class MultiTurnAgentLoopTests
                 {
                     if (subscription.Current is TranscriptSettledMessage notice)
                     {
-                        notices.Enqueue(notice);
+                        notices.Enqueue((notice.ThreadId, await SaveWait.StoredTextsAsync(store, ThreadId, cts.Token)));
                         _ = settled.TrySetResult();
+                    }
+                    else if (subscription.Current is RunCompletedMessage)
+                    {
+                        _ = completionRead.TrySetResult();
                     }
                 }
             },
@@ -1751,18 +1842,17 @@ public class MultiTurnAgentLoopTests
             await clock.RunOutAsync(Budget, probe, publishedBefore: 0, cts.Token);
             (await run.WaitAsync(Watchdog, cts.Token)).IsError.Should().BeFalse();
 
-            // The run is over and its answer still held, so nothing has landed and nothing may be announced. The
-            // pause is a bounded probe: a slow machine can only make it pass.
-            await Task.Delay(100, cts.Token);
+            // The reader has read up to the completion, so it has read any notice published before it, while the
+            // answer was held for certain. None may have been.
+            await completionRead.Task.WaitAsync(Watchdog, cts.Token);
             notices.Should().BeEmpty("the answer is still held, so the transcript has not settled");
 
             store.Release();
             await settled.Task.WaitAsync(Watchdog, cts.Token);
 
-            notices.Should().ContainSingle().Which.ThreadId.Should().Be(ThreadId);
-            (await SaveWait.StoredTextsAsync(store, ThreadId, cts.Token))
-                .Should()
-                .Equal(["hi", "answer"], "a reader sent back by the notice finds the answer");
+            var (threadId, stored) = notices.Should().ContainSingle().Subject;
+            threadId.Should().Be(ThreadId);
+            stored.Should().Equal(["hi", "answer"], "the answer was stored when the notice arrived");
         }
         finally
         {

@@ -468,6 +468,37 @@ public class StoppedTurnTests
     }
 
     [Fact]
+    public async Task Stop_WhenItsOwnAnswerFailsToSaveOnce_SavesItOnTheSecondAttempt()
+    {
+        // A Stop wrote its answer with one retry before it put the answer in the row chain; in the chain it got a
+        // single attempt, so one transient failure left the call unanswered in the store (#1038).
+        var tool = new HoldingTool();
+        var attempts = 0;
+        var store = new HookedStore(id =>
+            id == "hold-1" && Interlocked.Increment(ref attempts) == 1
+                ? Task.FromException(new IOException("store busy"))
+                : Task.CompletedTask
+        );
+        var provider = new ScriptedProvider(call => call == 1 ? [HoldCall("hold-1")] : [Answer]);
+        using var cts = new CancellationTokenSource(Generous);
+        await using var loop = new MultiTurnAgentLoop(provider, tool.Registry, "stop-row-retried", store: store);
+        var running = loop.RunAsync(cts.Token);
+        await loop.WaitUntilReadyAsync(cts.Token);
+        _ = await loop.SendAsync([new TextMessage { Text = "go", Role = Role.User }], inputId: "input-1");
+        await tool.Entered.Task.WaitAsync(cts.Token);
+
+        await loop.StopAsync(Generous).WaitAsync(cts.Token);
+        await running.WaitAsync(cts.Token);
+
+        // The Stop waits for its own rows, so they are settled once it has returned. Reloaded from the store:
+        var stored = MessagePersistenceConverter
+            .FromPersistedMessages(await store.LoadMessagesAsync("stop-row-retried", cts.Token))
+            .OfType<ToolCallResultMessage>();
+        stored.Should().ContainSingle(r => r.ToolCallId == "hold-1").Which.IsError.Should().BeTrue();
+        attempts.Should().Be(2, "non-vacuity: the first attempt failed");
+    }
+
+    [Fact]
     public async Task Stop_WithAFinishedAWritingAndARunningTool_AnswersEachCallOnce()
     {
         var tool = new HoldingTool();

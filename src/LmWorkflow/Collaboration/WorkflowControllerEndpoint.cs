@@ -97,11 +97,23 @@ internal sealed class WorkflowControllerEndpoint : IAgentWriteEndpoint, IAgentRe
 
         // TrySendAsync (not the blocking send) so a full input channel is a visible, recoverable refusal
         // rather than a delivery task that stalls behind the controller's lifecycle.
-        var receipt = await loop.TrySendAsync([message], ct: cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var receipt = await loop.TrySendAsync([message], ct: cancellationToken).ConfigureAwait(false);
 
-        return receipt is null
-            ? new AgentDeliveryOutcome(AgentDeliveryDisposition.Refused, InputQueueFullReasonCode)
-            : new AgentDeliveryOutcome(AgentDeliveryDisposition.Delivered);
+            return receipt is null
+                ? new AgentDeliveryOutcome(AgentDeliveryDisposition.Refused, InputQueueFullReasonCode)
+                : new AgentDeliveryOutcome(AgentDeliveryDisposition.Delivered);
+        }
+        catch (TranscriptStoreUnresponsiveException)
+        {
+            // The loop refuses new input until its store catches up (#1038), which it does by itself: a
+            // refusal to try again later, not a delivery that can never work.
+            return new AgentDeliveryOutcome(
+                AgentDeliveryDisposition.Refused,
+                TranscriptStoreUnresponsiveException.ErrorCode
+            );
+        }
     }
 
     /// <inheritdoc />

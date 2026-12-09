@@ -230,10 +230,22 @@ internal sealed class AgentLoopWriteEndpoint : IAgentWriteEndpoint
     {
         ArgumentNullException.ThrowIfNull(message);
 
-        var receipt = await _agent.TrySendAsync([message], ct: cancellationToken);
+        try
+        {
+            var receipt = await _agent.TrySendAsync([message], ct: cancellationToken);
 
-        return receipt is null
-            ? new AgentDeliveryOutcome(AgentDeliveryDisposition.Refused, InputQueueFullReasonCode)
-            : new AgentDeliveryOutcome(AgentDeliveryDisposition.Delivered);
+            return receipt is null
+                ? new AgentDeliveryOutcome(AgentDeliveryDisposition.Refused, InputQueueFullReasonCode)
+                : new AgentDeliveryOutcome(AgentDeliveryDisposition.Delivered);
+        }
+        catch (TranscriptStoreUnresponsiveException)
+        {
+            // The loop refuses new input until its store catches up (#1038), which it does by itself: a
+            // refusal to try again later, not a delivery that can never work.
+            return new AgentDeliveryOutcome(
+                AgentDeliveryDisposition.Refused,
+                TranscriptStoreUnresponsiveException.ErrorCode
+            );
+        }
     }
 }
