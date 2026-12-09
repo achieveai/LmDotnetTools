@@ -48,7 +48,8 @@ exec 8>&-
 # live one), and a queue must be idle on this very selection: one the batch has not merged yet counts as
 # running. An empty selection counts as finished. In fleet slow mode (doctor.py throttle) a finished selection
 # reports the mode's end instead, so nothing picks: a pick calls ADO, and ADO or Bluebird is answering 429/503.
-state=$(python3 -I - "$DB" "$SEL" "$LOGS" "${REVIEWD_SLOW_FILE:-$(dirname "$REVIEWD_HOME")/ADMISSION-SLOW}" << 'PY'
+# The mode's file is where doctor.py writes it: REVIEWD_SLOW_FILE, else $REVIEWD_ROOT/, else beside the installs.
+state=$(python3 -I - "$DB" "$SEL" "$LOGS" "${REVIEWD_SLOW_FILE:-${REVIEWD_ROOT:-$(dirname "$REVIEWD_HOME")}/ADMISSION-SLOW}" << 'PY'
 import datetime, glob, hashlib, json, os, re, sqlite3, sys
 def finished():
     # A byte order mark is allowed; a file that is not UTF-8 (a ValueError) is no slow mode. A naive end is UTC.

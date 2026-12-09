@@ -249,6 +249,52 @@ public sealed class ReviewdBatchLogTests : IDisposable
         batch.Runs.Should().BeEquivalentTo(["1:fresh", "2:fresh", "5:fresh"]);
     }
 
+    // doctor.py throttle writes slow mode to $REVIEWD_ROOT/ADMISSION-SLOW when REVIEWD_ROOT is set, so the batch reads
+    // it there too; REVIEWD_SLOW_FILE still comes first. Read anywhere else, slow mode is on and no batch sees it.
+    // doctor_test.py and ops-scripts.test.sh hold doctor.py and keep-alive to the same rule.
+    [Fact]
+    public void The_batch_reads_slow_mode_under_REVIEWD_ROOT_where_doctor_writes_it()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"reviewd-root-{Guid.NewGuid():N}");
+        var profile = Path.Combine(root, "profile");
+        Directory.CreateDirectory(root);
+        try
+        {
+            var path = ReviewBatch.ResolveSlowFilePath(Variables(("REVIEWD_ROOT", root)), profile);
+
+            path.Should().Be(Path.Combine(root, "ADMISSION-SLOW"));
+            File.WriteAllText(path, "2026-10-21T12:30:00Z\t3 upstream 429/503 (ADO 2, Bluebird 1)\n");
+            ReviewBatch.SlowUntil(path).Should().Be(new DateTimeOffset(2026, 10, 21, 12, 30, 0, TimeSpan.Zero));
+            var own = Path.Combine(root, "own");
+            ReviewBatch
+                .ResolveSlowFilePath(Variables(("REVIEWD_SLOW_FILE", own), ("REVIEWD_ROOT", root)), profile)
+                .Should()
+                .Be(own);
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    // Without REVIEWD_ROOT, or with an empty one as in the scripts, the batch reads the default root's file, as it did
+    // before REVIEWD_ROOT counted: Nova's installs live there.
+    [Fact]
+    public void The_batch_reads_slow_mode_from_the_default_root_without_REVIEWD_ROOT()
+    {
+        var profile = Path.Combine(Path.GetTempPath(), "profile");
+        var expected = Path.Combine(profile, ".local", "share", "lmdotnettools-review-daemon", "ADMISSION-SLOW");
+
+        ReviewBatch.ResolveSlowFilePath(Variables(), profile).Should().Be(expected);
+        ReviewBatch
+            .ResolveSlowFilePath(Variables(("REVIEWD_ROOT", ""), ("REVIEWD_SLOW_FILE", "")), profile)
+            .Should()
+            .Be(expected);
+    }
+
+    private static Func<string, string?> Variables(params (string Name, string Value)[] variables) =>
+        name => variables.FirstOrDefault(variable => variable.Name == name).Value;
+
     // A lock file this user cannot open yet is retried like a lease another batch holds: once per distinct error,
     // and scheduling starts only once the lease is held. Cancellation still ends the wait.
     [Fact]
