@@ -1,4 +1,4 @@
-import { ref, computed, toRaw } from 'vue';
+import { ref, computed } from 'vue';
 import type {
   Message,
   TextMessage,
@@ -398,6 +398,11 @@ export function useChat(options: UseChatOptions = {}) {
     epoch: number;
     /** The run the server has assigned to this socket, or null before it has assigned one. */
     runId: string | null;
+    /**
+     * A `run_assignment` arrived on this socket and its `done` has not. Unlike `runId`, a send does
+     * not reset it: a prompt sent mid-run leaves the run it was sent during still streaming.
+     */
+    runAssigned: boolean;
     doneReceived: boolean;
     resyncRequested: boolean;
     closedByClient: boolean;
@@ -418,12 +423,6 @@ export function useChat(options: UseChatOptions = {}) {
   }
   let activeSocketState: StreamSocketState | null = null;
   let socketSequence = 0;
-
-  /**
-   * Prompts sent while a run was already streaming. Only one that was not can undo the send's
-   * optimistic start when the server refuses it (see `refuseNewestSend`).
-   */
-  const sentDuringARun = new WeakSet<InternalChatMessage>();
 
   /**
    * The in-place history fill started by a `replay_truncated` advisory, and the frames that arrived
@@ -554,6 +553,8 @@ export function useChat(options: UseChatOptions = {}) {
     // A socket that has already asked for recovery is detached and being replaced. Re-arming it
     // would let a second signal from the same corpse start a SECOND recovery for one physical drop.
     if (state.resyncRequested) return;
+    // Only a `run_assignment` names a run; a send (null) has not started one yet.
+    if (runId !== null) state.runAssigned = true;
     // The same run re-announcing itself is not a new run: the backend replays `run_assignment` at
     // the head of every resumed stream, so a replacement socket sees the id it is already carrying.
     if (runId !== null && state.runId === runId) return;
@@ -1341,7 +1342,6 @@ export function useChat(options: UseChatOptions = {}) {
     isSending.value = true;
 
     // Only set isLoading if not already streaming (backward compatibility)
-    const runWasStreaming = isLoading.value;
     if (!isLoading.value) {
       isLoading.value = true;
     }
@@ -1366,7 +1366,6 @@ export function useChat(options: UseChatOptions = {}) {
     };
 
     // Add to pending queue
-    if (runWasStreaming) sentDuringARun.add(userMessage);
     pendingMessages.value.push(userMessage);
     log.debug('Added message to pending queue', { tempId, text: displayText.substring(0, 50) });
 
@@ -1374,8 +1373,9 @@ export function useChat(options: UseChatOptions = {}) {
 
     try {
       if (transport.value === 'websocket') {
-        // Use persistent connection or create new one
-        await sendMessageViaWebSocket(text, callbacks);
+        // Use persistent connection or create new one. The temporary id goes out as the frame's
+        // `clientMessageId`, so a refusal about this prompt names it (see `refuseSend`).
+        await sendMessageViaWebSocket(text, callbacks, false, tempId);
       } else {
         await sendChatMessage(text, callbacks);
       }
@@ -1481,20 +1481,26 @@ export function useChat(options: UseChatOptions = {}) {
   }
 
   /**
-   * The server refused the newest prompt because its transcript store is not saving (#1038), and kept
-   * the socket open. The refused prompt starts no run, so it leaves the queue: the next run's
-   * `run_assignment` would otherwise take it as that run's input. The server answers frames in order
-   * and keeps refusing until the store has caught up, so the refused prompt is the newest one queued.
-   * A run already streaming goes on; with none, the send's optimistic start is undone, and the socket
-   * again carries no run, so a later close is not a drop to recover from.
+   * The server refused one prompt because its transcript store is not saving (#1038), and kept the
+   * socket open. The refused prompt starts no run, so it leaves the queue: the queue is consumed by
+   * position against the next `run_assignment`'s input ids, which would otherwise hand the refused
+   * text to another prompt's run. It is found by the `clientMessageId` the refusal echoes from its
+   * send, never by position: two quick sends can straddle the store catching up, so the refused prompt
+   * need not be the newest, and dropping the newest would swap the user's two messages. A frame that
+   * names no prompt drops none, since any guess can be that swap.
+   *
+   * The send's optimistic start is undone only when nothing else will end it: no prompt is left
+   * waiting for a run and no run is streaming on the socket. Then the socket again carries no run, so
+   * a later close is not a drop to recover from.
    */
-  function refuseNewestSend(socketState: StreamSocketState, message: string): void {
+  function refuseSend(socketState: StreamSocketState, message: string, clientMessageId: string | undefined): void {
     error.value = message;
-    const refused = pendingMessages.value[pendingMessages.value.length - 1];
-    if (!refused) return;
-    pendingMessages.value = pendingMessages.value.filter((msg) => msg !== refused);
-    // The queue is reactive, so it hands back a proxy of the message `sendMessage` recorded.
-    if (sentDuringARun.has(toRaw(refused))) return;
+    if (clientMessageId === undefined) {
+      log.warn('A store-behind refusal named no prompt; the pending queue is left as it is');
+    } else {
+      pendingMessages.value = pendingMessages.value.filter((msg) => msg.id !== clientMessageId);
+    }
+    if (pendingMessages.value.length > 0 || socketState.runAssigned) return;
     socketState.doneReceived = true;
     isLoading.value = false;
   }
@@ -1631,6 +1637,7 @@ export function useChat(options: UseChatOptions = {}) {
       threadId: effectiveThreadId,
       epoch: conversationEpoch,
       runId: null,
+      runAssigned: false,
       doneReceived: false,
       resyncRequested: false,
       closedByClient: false,
@@ -1684,6 +1691,7 @@ export function useChat(options: UseChatOptions = {}) {
         // The run completed on this socket: a later close is a normal shutdown, not a drop, and the
         // resync attempt budget starts fresh for whatever comes next.
         socketState.doneReceived = true;
+        socketState.runAssigned = false;
         // `doneReceived` is per-socket and safe to record either way, but the coordinator is SHARED:
         // only the live socket may reset it. A `done` from a socket whose recovery already opened a
         // replacement would otherwise abandon that replacement's in-flight rehydrate — and a socket
@@ -1717,11 +1725,13 @@ export function useChat(options: UseChatOptions = {}) {
         }
         // Keep connection open for next message (don't close)
       },
-      onError: async (error, code) => {
+      onError: async (error, code, clientMessageId) => {
         log.error('WebSocket error', { error, code });
         if (code === TRANSCRIPT_STORE_UNRESPONSIVE) {
           // Not terminal and not a drop: only the prompt was refused. Same live-socket guard as below.
-          if (activeSocketState === socketState && !socketState.resyncRequested) refuseNewestSend(socketState, error);
+          if (activeSocketState === socketState && !socketState.resyncRequested) {
+            refuseSend(socketState, error, clientMessageId);
+          }
           return;
         }
         // A `code` means the SERVER sent a structured error frame: the run is over and the banner is
@@ -1847,7 +1857,8 @@ export function useChat(options: UseChatOptions = {}) {
   async function sendMessageViaWebSocket(
     text: string,
     callbacks: { onMessage: (msg: Message) => void; onDone: () => void; onError: (err: string) => void },
-    sandboxRefreshRetried = false
+    sandboxRefreshRetried = false,
+    clientMessageId?: string
   ): Promise<void> {
     const effectiveThreadId = await ensureThreadId();
 
@@ -1856,7 +1867,7 @@ export function useChat(options: UseChatOptions = {}) {
       ? null
       : () =>
           threadId.value === effectiveThreadId
-            ? sendMessageViaWebSocket(text, callbacks, true)
+            ? sendMessageViaWebSocket(text, callbacks, true, clientMessageId)
             : Promise.resolve();
     pendingSandboxRefreshFailure = sandboxRefreshRetried
       ? () => callbacks.onError('The sandbox session changed again while reconnecting. Please retry.')
@@ -1882,7 +1893,7 @@ export function useChat(options: UseChatOptions = {}) {
 
       // Send message on existing connection
       const { sendWebSocketMessage } = await loadWsClient();
-      sendWebSocketMessage(wsConnection, text);
+      sendWebSocketMessage(wsConnection, text, clientMessageId);
     } else {
       const route = streamRoute(effectiveThreadId, getModeId?.(), getProviderId?.(), getWorkspaceId?.());
       const opened = await openStreamConnection(effectiveThreadId, callbacks);
@@ -1900,7 +1911,7 @@ export function useChat(options: UseChatOptions = {}) {
 
       // Send message on new connection
       const { sendWebSocketMessage } = await loadWsClient();
-      sendWebSocketMessage(connection, text);
+      sendWebSocketMessage(connection, text, clientMessageId);
     }
   }
 

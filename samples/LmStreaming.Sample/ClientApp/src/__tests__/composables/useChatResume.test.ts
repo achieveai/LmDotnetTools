@@ -1187,20 +1187,41 @@ describe('useChat — automatic resync when the stream drops before done (TASK 4
   // open. Only the prompt was refused: the run already on the socket, the socket, and the next send stay.
   const STORE_BEHIND = 'The conversation store is not saving this conversation right now';
 
+  /** The `clientMessageId` the send of `prompt` carried, which the server echoes on a refusal of it. */
+  const sentId = (prompt: string): string => {
+    const call = wsMocks.sendWebSocketMessage.mock.calls.find((c: unknown[]) => c[1] === prompt);
+    expect(call?.[2], `the send of "${prompt}" carried a client message id`).toEqual(expect.any(String));
+    return call![2] as string;
+  };
+  /** The server's refusal of `prompt`, naming it the way the real frame does. */
+  const refuse = (prompt: string) =>
+    captured[0].onError(STORE_BEHIND, 'transcript_store_unresponsive', sentId(prompt));
+  /** A `run_assignment` that activates queued prompts as `inputIds` (the suite's default activates none). */
+  const assignInputs = (runId: string, ...inputIds: string[]) => ({
+    $type: MessageType.RunAssignment,
+    Assignment: { runId, generationId: GEN, inputIds },
+  });
+  const pendingTexts = (chat: ReturnType<typeof useChat>) => chat.pendingMessages.value.map((m) => m.content.text);
+  const userTexts = (chat: ReturnType<typeof useChat>) =>
+    chat.displayItems.value
+      .filter((i) => i.type === 'user-message')
+      .map((i) => (i as { content: { text?: string } }).content.text ?? '');
+
   it('keeps the socket and the streaming run when the server refuses a prompt because its store is behind', async () => {
     const chat = await startStreaming();
+    captured[0].onMessage(assignInputs(RUN, 'in-hi'));
     await chat.sendMessage('follow-up');
 
-    captured[0].onError(STORE_BEHIND, 'transcript_store_unresponsive');
+    refuse('follow-up');
     await settle();
 
     expect(chat.error.value, 'the user is told why the prompt was not sent').toBe(STORE_BEHIND);
     expect(wsMocks.closeWebSocketConnection, 'the server kept the socket open').not.toHaveBeenCalled();
-    expect(chat.isLoading.value, 'the run already on the socket is still streaming').toBe(true);
     expect(
-      chat.pendingMessages.value.map((m) => m.content.text),
-      'the refused prompt starts no run, so no run_assignment may take it',
-    ).toEqual(['hi']);
+      chat.isLoading.value,
+      'the run already on the socket is still streaming, though no prompt is left waiting',
+    ).toBe(true);
+    expect(pendingTexts(chat), 'the refused prompt starts no run, so no run_assignment may take it').toEqual([]);
 
     captured[0].onMessage(text('lo'));
     captured[0].onDone();
@@ -1221,7 +1242,7 @@ describe('useChat — automatic resync when the stream drops before done (TASK 4
     const chat = await startStreaming();
     await chat.sendMessage('follow-up');
 
-    captured[0].onError(STORE_BEHIND, 'transcript_store_unresponsive');
+    refuse('follow-up');
     captured[0].onClose(recoveryClose());
 
     await vi.waitFor(() =>
@@ -1232,10 +1253,11 @@ describe('useChat — automatic resync when the stream drops before done (TASK 4
 
   it('goes idle when the refused prompt was the only work on the socket', async () => {
     const chat = await startStreaming();
+    captured[0].onMessage(assignInputs(RUN, 'in-hi'));
     captured[0].onDone();
     await chat.sendMessage('follow-up');
 
-    captured[0].onError(STORE_BEHIND, 'transcript_store_unresponsive');
+    refuse('follow-up');
     await settle();
 
     expect(chat.isLoading.value, 'no run is coming for a refused prompt').toBe(false);
@@ -1245,6 +1267,44 @@ describe('useChat — automatic resync when the stream drops before done (TASK 4
     captured[0].onClose({ wasClean: true, code: 1000, reason: '' });
     await settle();
     expect(convMocks.loadConversationMessages, 'with no run on it, its close is not a drop').not.toHaveBeenCalled();
+  });
+
+  // Two prompts sent before the server has answered either can straddle the store catching up: the
+  // first is refused, the second taken. The pending queue is consumed by position, so dropping the
+  // NEWEST on the refusal would leave the refused text queued and hand it to the second prompt's run.
+  it('drops the prompt the refusal names, not the newest, when two sends straddle the store catching up', async () => {
+    const chat = await startStreaming();
+    captured[0].onMessage(assignInputs(RUN, 'in-hi'));
+    captured[0].onDone();
+    await chat.sendMessage('refused one');
+    await chat.sendMessage('accepted one');
+
+    refuse('refused one');
+    await settle();
+
+    expect(chat.error.value).toBe(STORE_BEHIND);
+    expect(pendingTexts(chat), 'only the refused prompt left the queue').toEqual(['accepted one']);
+    expect(chat.isLoading.value, 'the accepted prompt still has its run to come').toBe(true);
+
+    captured[0].onMessage(assignInputs('run-2', 'in-accepted'));
+    expect(userTexts(chat), "the accepted prompt's run carries the accepted text").toEqual(['hi', 'accepted one']);
+    expect(pendingTexts(chat)).toEqual([]);
+    captured[0].onDone();
+    expect(chat.isLoading.value).toBe(false);
+  });
+
+  it('drops no prompt when a refusal names none, rather than guess which one it was', async () => {
+    const chat = await startStreaming();
+    captured[0].onMessage(assignInputs(RUN, 'in-hi'));
+    captured[0].onDone();
+    await chat.sendMessage('first');
+    await chat.sendMessage('second');
+
+    captured[0].onError(STORE_BEHIND, 'transcript_store_unresponsive');
+    await settle();
+
+    expect(chat.error.value).toBe(STORE_BEHIND);
+    expect(pendingTexts(chat)).toEqual(['first', 'second']);
   });
 
   // C2. The coordinator can abandon an operation mid-flight, but the REST load it already started
@@ -1842,6 +1902,7 @@ describe('useChat — automatic resync when the stream drops before done (TASK 4
     expect(sends[1], 'the raced prompt goes out on the connection that owns the thread').toEqual([
       winner,
       'second prompt',
+      expect.any(String),
     ]);
 
     const closed = wsMocks.closeWebSocketConnection.mock.calls.map((call: unknown[]) => call[0]);

@@ -19,7 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not lost; raw re-enqueues (auto-resume, notify restore) are never refused. The LmStreaming sample reads
   `Transcript:MaxUnsavedRows` (a value below 1 fails startup) and answers a refused send with a 503 carrying the code
   over REST, or an error frame with the code over the WebSocket, which stays open. The chat client shows the error,
-  keeps the socket and a run already streaming on it, and drops the refused prompt. A Stop no longer hangs while the
+  keeps the socket and a run already streaming on it, and drops the refused prompt, found by the client message id
+  its send carried and the refusal echoes, so a refusal never drops or swaps another prompt. A Stop no longer hangs while the
   store is behind: a deferred tool placeholder still waiting for earlier rows is withdrawn and its call answered, and
   the Stop waits for its own rows only as long as a completing run would.
 
