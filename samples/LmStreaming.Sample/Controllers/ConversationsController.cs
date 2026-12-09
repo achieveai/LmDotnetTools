@@ -1564,6 +1564,14 @@ public class ConversationsController(
     }
 
     /// <summary>
+    /// Test seam only (<see langword="null"/> in production, one null check per agent resolution): awaited by the
+    /// resolution <see cref="ResolveCurrentAgentAsync"/> starts, before its first step. A test holds it until the
+    /// request has returned, so a resolution that outlives its request runs after the request's cleanup every time
+    /// instead of when the scheduler happens to start it late.
+    /// </summary>
+    internal Func<Task>? AgentResolutionStartGate { get; set; }
+
+    /// <summary>
     /// Resolves the conversation's mode and returns its current pooled agent, creating it when it is not pooled and
     /// refreshing it when its sandbox session was replaced. Returns the response to send instead when it cannot.
     /// </summary>
@@ -1619,9 +1627,16 @@ public class ConversationsController(
         // rethrown below unchanged and reaches the catches there. Past the deadline a build already started
         // carries on and pools the agent for the retry; the resolution releases, builds and rebuilds nothing
         // more.
-        var resolution = Task.Run(() =>
-            ResolveAgentOffRequestAsync(threadId, mode, operation, callerCredential, callerUserId, token)
-        );
+        var startGate = AgentResolutionStartGate;
+        var resolution = Task.Run(async () =>
+        {
+            if (startGate is not null)
+            {
+                await startGate();
+            }
+
+            return await ResolveAgentOffRequestAsync(threadId, mode, operation, callerCredential, callerUserId, token);
+        });
         _ = resolution.ContinueWith(
             static (_, sources) =>
             {

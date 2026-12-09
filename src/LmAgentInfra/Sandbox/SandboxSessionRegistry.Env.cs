@@ -175,8 +175,9 @@ public sealed partial class SandboxSessionRegistry
     /// <summary>
     /// Reports the thread id that most recently caused this session's env to be confirmed unchanged or
     /// patched via <see cref="EnsureSessionEnvAsync"/>. Returns <see langword="false"/> when the session
-    /// has no cache entry at all (never created here, already evicted, or the process restarted and
-    /// <see cref="EnsureSessionEnvAsync"/> has not been called for it yet) — distinct from a
+    /// has no cache entry at all (never created here, already evicted, the process restarted and
+    /// <see cref="EnsureSessionEnvAsync"/> has not been called for it yet, or its last PATCH failed or was
+    /// abandoned without an answer) — distinct from a
     /// <see langword="true"/> result with a <see langword="null"/> <paramref name="threadId"/>, which means
     /// the session's env was seeded (at create) but no thread has activated it since.
     /// </summary>
@@ -321,10 +322,20 @@ public sealed partial class SandboxSessionRegistry
                 ForgetSessionEnvState(sessionId);
                 return SandboxEnvApplyResult.SessionGone;
             }
+            catch
+            {
+                // Every other failure (InvalidEnv, transport, the caller's cancellation) propagates — the caller
+                // is expected to catch and decide (e.g. InvalidEnv means ITS desired map is malformed, which
+                // retrying here could never fix). But the gateway may have applied the PATCH before the reply
+                // was lost or the caller stopped waiting, so LastApplied no longer says what the session
+                // carries: a sibling whose desired map equals that stale entry would diff to nothing and leave
+                // the session holding this map. Dropping the entry makes the next call read the session's env
+                // back first. Only the entry, never the mutex: a caller already queued on it and a later one
+                // taking a fresh mutex would then reconcile side by side (see _sessionEnvLocks).
+                _ = _sessionEnv.TryRemove(sessionId, out _);
+                throw;
+            }
 
-            // Every other SandboxException (InvalidEnv, transport, ...)
-            // deliberately propagates uncaught — the caller is expected to catch and decide (e.g. InvalidEnv
-            // means ITS desired map is malformed, which retrying here could never fix).
             _sessionEnv[sessionId] = new SessionEnvState(
                 new Dictionary<string, string>(patched, StringComparer.Ordinal),
                 threadId,

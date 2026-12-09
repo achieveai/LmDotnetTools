@@ -169,6 +169,45 @@ public sealed class ConversationsControllerAgentResolutionDeadlineTests
     }
 
     /// <summary>
+    /// The refresh carries the deadline into the pool. Its liveness probe can outlast the budget; once the probe
+    /// answers that the bound session was evicted, a request that already answered 503 must neither recreate the
+    /// session nor rebuild the agent, since nobody waits for either.
+    /// </summary>
+    [Fact]
+    public async Task A_refresh_whose_liveness_probe_outlasts_the_budget_recreates_and_rebuilds_nothing()
+    {
+        var store = new InMemoryConversationStore();
+        const string threadId = "thread-slow-liveness-probe";
+        await SeedThreadMetadataForDefaultModeAsync(store, threadId);
+        var factory = new GatedFactory(gatedBuild: 0);
+        var probe = new GatedLivenessProbe();
+        await using var pool = factory.CreatePool(probe: probe);
+        _ = pool.GetOrCreateAgent(threadId, SystemChatModes.GetById(SystemChatModes.DefaultModeId)!);
+        var time = new RecordingTimeProvider();
+        var logger = new RecordingLogger();
+        var controller = CreateController(store, pool, time, logger);
+
+        try
+        {
+            var send = StartSend(controller, threadId);
+            await probe.Entered.WaitAsync(SafetyTimeout);
+
+            time.Advance(Budget);
+
+            AssertSandboxUnavailable(await send.WaitAsync(SafetyTimeout), threadId);
+        }
+        finally
+        {
+            probe.Release();
+        }
+
+        var ended = await logger.WaitForAsync(IsAbandonedResolutionEnd);
+        probe.Creates.Should().Be(0, "the probe answered after the deadline, so nothing recreated the session");
+        factory.Builds.Should().Be(1, "nothing rebuilt the agent either");
+        ended.Should().ContainSingle().Which.Message.Should().Contain("Canceled");
+    }
+
+    /// <summary>
     /// The grantee handoff is inside the bound. It reads the pool's per-thread lock, which a build still running for
     /// an earlier request holds, so a retry that arrives during that build waits in the handoff, and that wait
     /// answers 503 at the budget too. Only the one build ever runs.
@@ -214,9 +253,10 @@ public sealed class ConversationsControllerAgentResolutionDeadlineTests
     }
 
     /// <summary>
-    /// A request that gave up never starts a build. A retry queued behind a build that then fails reaches the pool's
-    /// lock with no agent pooled; it has already answered 503, so it must not start a sandbox create nobody waits
-    /// for. The next live request builds.
+    /// A request that gave up never starts a build. A retry parked on the pool's lock behind a build that then fails
+    /// gets the lock with no agent pooled; it has already answered 503, so it must not start a sandbox create nobody
+    /// waits for. It parks before its deadline, so only a check made once it holds the lock can stop it. The next
+    /// live request builds.
     /// </summary>
     [Fact]
     public async Task A_retry_that_gave_up_behind_a_failed_build_never_starts_a_build_of_its_own()
@@ -225,7 +265,8 @@ public sealed class ConversationsControllerAgentResolutionDeadlineTests
         const string threadId = "thread-retry-behind-failed-build";
         await SeedThreadMetadataForDefaultModeAsync(store, threadId);
         var factory = new GatedFactory(gatedBuildFault: new InvalidOperationException("simulated create failure"));
-        await using var pool = factory.CreatePool();
+        var providers = new CallerRecordingProviders();
+        await using var pool = factory.CreatePool(providers: providers);
         var time = new RecordingTimeProvider();
         var logger = new RecordingLogger();
         var controller = CreateController(store, pool, time, logger);
@@ -234,14 +275,20 @@ public sealed class ConversationsControllerAgentResolutionDeadlineTests
         {
             var firstSend = StartSend(controller, threadId);
             await factory.Entered.WaitAsync(SafetyTimeout);
-            time.Advance(Budget);
-            AssertSandboxUnavailable(await firstSend.WaitAsync(SafetyTimeout), threadId);
             _ = await time.NextArmedAsync();
 
+            // The pool resolves the provider just before it takes the lock, so the retry's call names the thread that
+            // then blocks on the lock the build holds. Both deadlines expire only once it has.
             var retry = StartSend(controller, threadId, "hello again");
             _ = await time.NextArmedAsync();
+            var parked = await providers.CallerAsync(2);
+            SpinWait
+                .SpinUntil(() => (parked.ThreadState & System.Threading.ThreadState.WaitSleepJoin) != 0, SafetyTimeout)
+                .Should()
+                .BeTrue("the retry waits on the pool's lock");
             time.Advance(Budget);
 
+            AssertSandboxUnavailable(await firstSend.WaitAsync(SafetyTimeout), threadId);
             AssertSandboxUnavailable(await retry.WaitAsync(SafetyTimeout), threadId);
         }
         finally
@@ -339,11 +386,14 @@ public sealed class ConversationsControllerAgentResolutionDeadlineTests
         logged.Message.Should().Contain(threadId).And.Contain("failed");
         pool.HasAgent(threadId).Should().BeFalse();
 
-        // Counted once that line is in: the observer is the last thing this request logs, since the 503 and its own
-        // warning came before the send returned. So the fault is logged exactly once, and only these two warn.
+        // Only the first warnings are asserted, not how many follow: the observer is not exposed, so a count taken now
+        // could miss a duplicate it logs later. The 503's warning came before the send returned; the observed fault is
+        // the next warning, and the first line carrying an exception.
         var lines = logger.Snapshot();
-        lines.Where(line => line.Exception is not null).Should().ContainSingle().Which.Should().BeSameAs(logged);
-        lines.Count(line => line.Level == LogLevel.Warning).Should().Be(2, "the 503's warning and the observed fault");
+        var warnings = lines.Where(line => line.Level == LogLevel.Warning).ToArray();
+        warnings[0].Message.Should().Contain("stopped waiting for its agent");
+        warnings[1].Should().BeSameAs(logged);
+        lines.First(line => line.Exception is not null).Should().BeSameAs(logged);
     }
 
     /// <summary>
@@ -394,7 +444,8 @@ public sealed class ConversationsControllerAgentResolutionDeadlineTests
 
     /// <summary>
     /// The resolution can outlive its request, so the token it observes must stay readable after the request ends. A
-    /// send whose request was already aborted gives up at once, often before the resolution has even started.
+    /// send whose request was already aborted gives up at once; its resolution is held until the request has
+    /// returned, so it starts after everything the request cleans up on its way out.
     /// </summary>
     [Fact]
     public async Task A_send_aborted_before_it_waits_leaves_its_resolution_a_readable_token()
@@ -406,24 +457,19 @@ public sealed class ConversationsControllerAgentResolutionDeadlineTests
         await using var pool = factory.CreatePool();
         var logger = new RecordingLogger();
         var controller = CreateController(store, pool, new FakeTimeProvider(), logger);
+        var requestReturned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        controller.AgentResolutionStartGate = () => requestReturned.Task.WaitAsync(GateTimeout);
         using var aborted = new CancellationTokenSource();
         await aborted.CancelAsync();
 
-        // Many sends, because each is a race between the request returning and its resolution starting.
-        const int Sends = 20;
-        for (var i = 0; i < Sends; i++)
-        {
-            var act = () => controller.SendMessage(threadId, new SendMessageRequest { Text = "hello" }, aborted.Token);
-            await act.Should().ThrowAsync<OperationCanceledException>();
-        }
+        var act = () => controller.SendMessage(threadId, new SendMessageRequest { Text = "hello" }, aborted.Token);
+        await act.Should().ThrowAsync<OperationCanceledException>();
+        requestReturned.SetResult();
 
-        var ended = await logger.WaitForAsync(IsAbandonedResolutionEnd, count: Sends);
-        ended
-            .Should()
-            .OnlyContain(
-                line => line.Exception == null && line.Message.Contains("Canceled"),
-                "each resolution reads a live token, sees the abort and ends cancelled, never faulting on a disposed one"
-            );
+        var ended = (await logger.WaitForAsync(IsAbandonedResolutionEnd)).Single();
+        ended.Exception.Should().BeNull("the resolution read a live token, never faulting on a disposed one");
+        ended.Level.Should().Be(LogLevel.Debug);
+        ended.Message.Should().Contain("Canceled", "it saw the abort and ended cancelled");
         factory.Builds.Should().Be(0);
     }
 
@@ -486,7 +532,15 @@ public sealed class ConversationsControllerAgentResolutionDeadlineTests
         /// When set, build N binds sandbox session <c>sess-N</c> and the registry reports this one as live, so a
         /// pooled agent bound to any other session is rebuilt before a turn.
         /// </param>
-        public MultiTurnAgentPool CreatePool(string? liveSessionId = null) =>
+        /// <param name="probe">
+        /// When set, build N binds sandbox session <c>sess-N</c> and the registry's liveness check is this probe.
+        /// </param>
+        /// <param name="providers">The pool's provider resolver; none when null.</param>
+        public MultiTurnAgentPool CreatePool(
+            string? liveSessionId = null,
+            GatedLivenessProbe? probe = null,
+            IProviderResolver? providers = null
+        ) =>
             new(
                 context =>
                 {
@@ -506,24 +560,95 @@ public sealed class ConversationsControllerAgentResolutionDeadlineTests
                     _agents.Enqueue(agent);
                     return new MultiTurnAgentPool.AgentCreationResult(agent)
                     {
-                        StagedBinding = liveSessionId is null
-                            ? null
-                            : new SandboxEstablishedBinding(
-                                new WorkspaceRef("workspace-1"),
-                                Credential,
-                                Credential,
-                                $"sess-{build}"
-                            ),
+                        StagedBinding =
+                            liveSessionId is null && probe is null
+                                ? null
+                                : new SandboxEstablishedBinding(
+                                    new WorkspaceRef("workspace-1"),
+                                    Credential,
+                                    Credential,
+                                    $"sess-{build}"
+                                ),
                     };
                 },
-                providerRegistry: null,
+                providers,
                 conversationStore: null,
                 NullLogger<MultiTurnAgentPool>.Instance,
-                liveSessionResolver: liveSessionId is null
-                    ? null
+                liveSessionResolver: probe is not null ? probe.ResolveAsync
+                    : liveSessionId is null ? null
                     : (_, _) =>
                         Task.FromResult(new SandboxSession("workspace-1", liveSessionId, "workspace", "/workspace"))
             );
+    }
+
+    /// <summary>
+    /// The registry's liveness check of a pooled agent's session. The probe blocks until released and takes no token,
+    /// as a stuck gateway call does, then finds the session evicted. The registry recreates an evicted session only
+    /// for a caller still waiting (it stops at a cancelled token before the create), and counts each recreate here.
+    /// </summary>
+    private sealed class GatedLivenessProbe
+    {
+        private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _creates;
+
+        public Task Entered => _entered.Task;
+
+        /// <summary>Sessions recreated after a probe found theirs evicted.</summary>
+        public int Creates => Volatile.Read(ref _creates);
+
+        public void Release() => _release.TrySetResult();
+
+        public async Task<SandboxSession> ResolveAsync(SandboxEstablishedBinding binding, CancellationToken ct)
+        {
+            _entered.TrySetResult();
+            await _release.Task.WaitAsync(GateTimeout);
+            ct.ThrowIfCancellationRequested();
+            var created = Interlocked.Increment(ref _creates);
+            return new SandboxSession("workspace-1", $"recreated-{created}", "workspace", "/workspace");
+        }
+    }
+
+    /// <summary>
+    /// A pool provider resolver where every provider is available, which records the thread of each availability
+    /// check. The pool makes one per agent lookup, just before it takes the per-thread lock.
+    /// </summary>
+    private sealed class CallerRecordingProviders : IProviderResolver
+    {
+        private readonly List<Thread> _callers = [];
+        private readonly SemaphoreSlim _called = new(0);
+
+        public string DefaultProviderId => "test";
+
+        public bool IsKnown(string providerId) => true;
+
+        public bool IsAvailable(string providerId)
+        {
+            lock (_callers)
+            {
+                _callers.Add(Thread.CurrentThread);
+            }
+
+            _ = _called.Release();
+            return true;
+        }
+
+        /// <summary>The thread that made the <paramref name="call"/>-th check, once it has.</summary>
+        public async Task<Thread> CallerAsync(int call)
+        {
+            while (true)
+            {
+                lock (_callers)
+                {
+                    if (_callers.Count >= call)
+                    {
+                        return _callers[call - 1];
+                    }
+                }
+
+                (await _called.WaitAsync(SafetyTimeout)).Should().BeTrue($"availability check {call} was expected");
+            }
+        }
     }
 
     /// <summary>An env reconcile that blocks until released and takes no token, as a stuck gateway call does.</summary>
