@@ -2133,4 +2133,94 @@ describe('useSubAgentPanel — transcript_settled reloads a focus loaded before 
     expect(panel.focusedDisplayItems.value.filter((i) => i.type === 'user-message')).toHaveLength(1);
     expect(panel.focusedDisplayItems.value).toHaveLength(2);
   });
+
+  // The reload runs while the socket is live, so the user can reply and the child can stream a newer
+  // turn while it reads.
+
+  /** The focused transcript in display order, one `role: text` line per bubble. */
+  const lines = (panel: ReturnType<typeof useSubAgentPanel>) =>
+    panel.focusedDisplayItems.value
+      .filter((i) => i.type === 'user-message' || i.type === 'assistant-message')
+      .map((i) => `${i.type === 'user-message' ? 'user' : 'assistant'}: ${(i as { content?: { text?: string } }).content?.text}`);
+
+  /** Parks the next transcript read until the returned function hands it its rows. */
+  function parkNextRead(): (rows: ReturnType<typeof row>[]) => void {
+    let release: (rows: ReturnType<typeof row>[]) => void = () => {};
+    convMocks.loadConversationMessages.mockImplementationOnce(
+      () => new Promise((resolve) => { release = resolve; }),
+    );
+    return (rows) => release(rows);
+  }
+
+  const settled = { $type: 'transcript_settled', threadId: 'subagent-a1' };
+
+  it('shows an answer saved late before the newer turn the child is streaming live', async () => {
+    const panel = await focusWithHistory(
+      [row('p-user', 0, 'user', 'go')],
+      [row('p-user', 0, 'user', 'go'), row('p-asst', 1, 'assistant', 'done!')],
+    );
+    await panel.sendToFocusedChild('next');
+    captured[0].callbacks.onMessage({
+      $type: MessageType.RunAssignment,
+      Assignment: { runId: 'run-child-2', generationId: 'gen-child-2', inputIds: [] },
+    });
+    captured[0].callbacks.onMessage({
+      $type: MessageType.TextUpdate, text: 'second answer', role: 'assistant', generationId: 'gen-child-2', messageOrderIdx: 0,
+    });
+
+    captured[0].callbacks.onMessage(settled);
+    await settle();
+
+    expect(lines(panel), 'saved rows in saved order, then what the read does not hold yet').toEqual([
+      'user: go',
+      'assistant: done!',
+      'user: next',
+      'assistant: second answer',
+    ]);
+  });
+
+  it('keeps a reply sent while the reload reads, so a refusal of it can still take it back', async () => {
+    const panel = await focusWithHistory([row('p-user', 0, 'user', 'go')]);
+    const release = parkNextRead();
+    captured[0].callbacks.onMessage(settled);
+
+    expect(await panel.sendToFocusedChild('sent mid-read')).toBe(true);
+    release([row('p-user', 0, 'user', 'go'), row('p-asst', 1, 'assistant', 'done!')]);
+    await settle();
+
+    expect(lines(panel), 'the read could not hold the reply, so it stays').toEqual([
+      'user: go',
+      'assistant: done!',
+      'user: sent mid-read',
+    ]);
+
+    const sentId = wsMocks.sendWebSocketMessage.mock.calls[0][2] as string;
+    captured[0].callbacks.onError("Failed to relay the message to sub-agent 'a1'. Please retry.", 'relay_failed', sentId);
+    expect(panel.refusedText.value, 'the refused reply goes back to the composer').toBe('sent mid-read');
+    expect(lines(panel)).toEqual(['user: go', 'assistant: done!']);
+  });
+
+  it('retires a reply once a read holds its saved copy, and not for an earlier row with the same text', async () => {
+    const panel = await focusWithHistory([row('p-user', 0, 'user', 'go')]);
+    const release = parkNextRead();
+    captured[0].callbacks.onMessage(settled);
+    await panel.sendToFocusedChild('go');
+    release([row('p-user', 0, 'user', 'go'), row('p-asst', 1, 'assistant', 'done!')]);
+    await settle();
+
+    expect(lines(panel), 'the earlier "go" is not the reply').toEqual(['user: go', 'assistant: done!', 'user: go']);
+
+    convMocks.loadConversationMessages.mockResolvedValueOnce([
+      row('p-user', 0, 'user', 'go'),
+      row('p-asst', 1, 'assistant', 'done!'),
+      { ...row('p-reply', 0, 'user', 'go'), runId: 'run-child-2', generationId: 'gen-child-2' },
+    ]);
+    captured[0].callbacks.onMessage(settled);
+    await settle();
+
+    expect(lines(panel), 'its saved copy replaces it, once').toEqual(['user: go', 'assistant: done!', 'user: go']);
+    captured[0].callbacks.onError("Failed to relay the message to sub-agent 'a1'. Please retry.", 'relay_failed',
+      wsMocks.sendWebSocketMessage.mock.calls[0][2] as string);
+    expect(panel.refusedText.value, 'nothing optimistic is left to take back').toBeNull();
+  });
 });

@@ -1238,6 +1238,27 @@ describe('useChat — automatic resync when the stream drops before done (TASK 4
     expect(chat.error.value, 'the next send clears the banner').toBeNull();
   });
 
+  // The refusal often lands while an earlier run is still streaming. Its banner is the user's only record
+  // of the prompt it dropped, so that run ending cleanly must not take it down, as it takes down a banner
+  // a failed run left. It stays until the user's next send.
+  it('keeps the refusal banner when the run streaming at the time ends cleanly, until the next send', async () => {
+    const chat = await startStreaming();
+    captured[0].onMessage(assignInputs(RUN, 'in-hi'));
+    await chat.sendMessage('follow-up');
+    refuse('follow-up');
+    await settle();
+
+    captured[0].onMessage({ $type: MessageType.RunCompleted, completedRunId: RUN, hasPendingMessages: false });
+    captured[0].onDone();
+    await settle();
+
+    expect(chat.isLoading.value).toBe(false);
+    expect(chat.error.value, "another run's clean end does not hide the refusal").toBe(STORE_BEHIND);
+
+    await chat.sendMessage('again');
+    expect(chat.error.value, "the user's next send clears it").toBeNull();
+  });
+
   it('still recovers a drop of the streaming run after the server refused a prompt because its store is behind', async () => {
     const chat = await startStreaming();
     await chat.sendMessage('follow-up');
@@ -1249,6 +1270,7 @@ describe('useChat — automatic resync when the stream drops before done (TASK 4
       expect(wsMocks.createWebSocketConnection, 'the refusal did not end the run').toHaveBeenCalledTimes(2),
     );
     expect(chat.isLoading.value).toBe(true);
+    expect(chat.error.value, 'recovering the drop does not hide the refusal').toBe(STORE_BEHIND);
   });
 
   it('goes idle when the refused prompt was the only work on the socket', async () => {
@@ -1293,14 +1315,18 @@ describe('useChat — automatic resync when the stream drops before done (TASK 4
     expect(chat.isLoading.value).toBe(false);
   });
 
-  it('drops no prompt when a refusal names none, rather than guess which one it was', async () => {
+  // A refusal that names no prompt, or one no longer waiting, cannot say which prompt it was about.
+  it.each([
+    ['names none', undefined],
+    ['names a prompt that is not waiting', 'temp-not-waiting'],
+  ])('drops no prompt when a refusal %s, rather than guess which one it was', async (_case, clientMessageId) => {
     const chat = await startStreaming();
     captured[0].onMessage(assignInputs(RUN, 'in-hi'));
     captured[0].onDone();
     await chat.sendMessage('first');
     await chat.sendMessage('second');
 
-    captured[0].onError(STORE_BEHIND, 'transcript_store_unresponsive');
+    captured[0].onError(STORE_BEHIND, 'transcript_store_unresponsive', clientMessageId);
     await settle();
 
     expect(chat.error.value).toBe(STORE_BEHIND);
