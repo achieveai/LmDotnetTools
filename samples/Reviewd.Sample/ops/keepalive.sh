@@ -51,12 +51,15 @@ exec 8>&-
 state=$(python3 -I - "$DB" "$SEL" "$LOGS" "${REVIEWD_SLOW_FILE:-$(dirname "$REVIEWD_HOME")/ADMISSION-SLOW}" << 'PY'
 import datetime, glob, hashlib, json, os, re, sqlite3, sys
 def finished():
+    # A byte order mark is allowed; a file that is not UTF-8 (a ValueError) is no slow mode. A naive end is UTC.
     try:
-        end = datetime.datetime.fromisoformat(open(sys.argv[4]).read().split("\t", 1)[0].strip().replace("Z", "+00:00"))
+        with open(sys.argv[4], encoding="utf-8-sig") as file:
+            end = datetime.datetime.fromisoformat(file.read().split("\t", 1)[0].strip().replace("Z", "+00:00"))
+        end = end if end.tzinfo else end.replace(tzinfo=datetime.timezone.utc)
     except (OSError, ValueError):
         end = None
-    if end and (end if end.tzinfo else end.replace(tzinfo=datetime.timezone.utc)) > datetime.datetime.now(datetime.timezone.utc):
-        print(f"upstream slow mode until {end:%Y-%m-%dT%H:%M:%SZ}")
+    if end and end > datetime.datetime.now(datetime.timezone.utc):
+        print(f"upstream slow mode until {end.astimezone(datetime.timezone.utc):%Y-%m-%dT%H:%M:%SZ}")
     else:
         print("finished")
     sys.exit()

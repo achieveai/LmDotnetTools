@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for ops/doctor.py over fixture installs (temp dirs with a cache-table database and logs).
   python3 samples/Reviewd.Sample/ops/test/doctor_test.py"""
+import collections
 import contextlib
 import datetime
 import io
@@ -9,18 +10,26 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import doctor  # noqa: E402
 
 NOW = datetime.datetime(2026, 10, 21, 12, 0, tzinfo=datetime.timezone.utc)
 FINISHED = "Batch scheduling finished. OAuth callback remains running.\n"
+POPEN = subprocess.Popen
 
 
 def minutes(n):
     return datetime.timedelta(minutes=n)
+
+
+def utcnow():
+    return datetime.datetime.now(datetime.timezone.utc)
 
 
 class FakeProbe(doctor.Probe):
@@ -120,10 +129,21 @@ class Checks(unittest.TestCase):
         memory, slow, file = {}, doctor.SLOW_FILE, Path(self.root) / "ADMISSION-SLOW"
         doctor.SLOW_FILE = file
         try:
-            file.write_text("2026-10-21T12:20:00Z\t3 upstream 429/503 (dev.azure.com)\n")
+            file.write_text("2026-10-21T12:20:00Z\t3 upstream 429/503 (ADO 3)\n")
             self.check(install, memory)
             self.assertEqual(self.check(install, memory, NOW + minutes(15)), [], "keep-alive picks nothing on purpose")
             self.assertEqual(kinds(self.check(install, memory, NOW + minutes(20))), ["no-pick"])
+        finally:
+            doctor.SLOW_FILE = slow
+
+    def test_a_slow_mode_file_that_is_not_utf8_does_not_hide_a_missing_pick(self):
+        install = make_install(self.root, batch_log=FINISHED, keepalive_log=picked(NOW - minutes(70)))
+        memory, slow, file = {}, doctor.SLOW_FILE, Path(self.root) / "ADMISSION-SLOW"
+        doctor.SLOW_FILE = file
+        try:
+            file.write_bytes(b"\xff\xfe garbage\n")
+            self.check(install, memory)
+            self.assertEqual(kinds(self.check(install, memory, NOW + minutes(15))), ["no-pick"])
         finally:
             doctor.SLOW_FILE = slow
 
@@ -590,24 +610,54 @@ class Ticks(unittest.TestCase):
         self.assertIn("doctor.py readmit", text)
 
 
+def gateway_line(at, dest=None, status=429):
+    """One gateway log line stamped at; with a dest, a proxied answer with that status."""
+    fields = {"message": "proxy_response_evaluation", "dest": dest, "port": 443, "status": status} if dest else {}
+    return json.dumps({"timestamp": f"{at:%Y-%m-%dT%H:%M:%S.%fZ}", "level": "INFO", "fields": fields})
+
+
+class Gateway:
+    """Stands in for docker in Probe.gateway_log: `docker logs --tail N` becomes a Python child that prints text (or
+    text(N)), then sleeps and exits with code. Every other Popen argument passes through, so the probe's real
+    streaming, watchdog and exit-code paths run."""
+
+    def __init__(self, text, code=0, stderr="", sleep=0):
+        self.text, self.code, self.stderr, self.sleep, self.tails = text, code, stderr, sleep, []
+
+    def __call__(self, args, **kwargs):
+        self.tails.append(int(args[args.index("--tail") + 1]))
+        text = self.text(self.tails[-1]) if callable(self.text) else self.text
+        script = (f"import sys, time; sys.stdout.write({text!r}); sys.stdout.flush(); sys.stderr.write("
+                  f"{self.stderr!r}); time.sleep({self.sleep}); sys.exit({self.code})")
+        return POPEN([sys.executable, "-I", "-S", "-c", script], **kwargs)  # -S: no site, a third of the startup
+
+
 class Throttle(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         (self.root / "logs").mkdir()
-        self.home = doctor.HOME
-        doctor.HOME = self.root
         self.slow = self.root / "ADMISSION-SLOW"
+        self.saved = doctor.HOME, doctor.SLOW_FILE, doctor.Probe
+        doctor.HOME, doctor.SLOW_FILE = self.root, self.slow
 
     def tearDown(self):
-        doctor.HOME = self.home
+        doctor.HOME, doctor.SLOW_FILE, doctor.Probe = self.saved
         self.tmp.cleanup()
 
     def throttle(self, now, *answers):
-        lines = [json.dumps({"fields": {"message": "proxy_response_evaluation", "dest": dest, "status": status}})
-                 for dest, status in answers]
+        # Answers stamped at now, counted by the same scan the gateway's log goes through.
+        lines = [gateway_line(now, dest, status) for dest, status in answers] + ["not json"]
         with contextlib.redirect_stdout(io.StringIO()):
-            return doctor.throttle(now, lines + ["not json"], self.slow)
+            return doctor.throttle(now, doctor.scan(lines, now - doctor.THROTTLE_WINDOW, now).answers, self.slow)
+
+    def main(self, *args, gateway=None):
+        """doctor.py throttle with the real Probe, docker replaced by gateway. Returns the exit code and stderr."""
+        err = io.StringIO()
+        with mock.patch.object(doctor.subprocess, "Popen", gateway or Gateway("")), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = doctor.main(["doctor.py", "throttle", *args])
+        return code, err.getvalue()
 
     def test_three_ado_or_bluebird_429_or_503_set_slow_mode_whose_end_only_moves_later(self):
         # Two, a 500 and ADO's telemetry host are not throttling.
@@ -617,52 +667,156 @@ class Throttle(unittest.TestCase):
         self.assertFalse(self.slow.exists())
         three = [("dev.azure.com", 429), ("o365exchange.visualstudio.com", 429), ("agency.internal", 503)]
         self.assertEqual(self.throttle(NOW, *three), NOW + doctor.SLOW_FOR)
-        self.assertEqual(self.slow.read_text(), "2026-10-21T12:30:00Z\t3 upstream 429/503 "
-                         "(agency.internal, dev.azure.com, o365exchange.visualstudio.com)\n")
+        self.assertEqual(self.slow.read_text(), "2026-10-21T12:30:00Z\t3 upstream 429/503 (ADO 2, Bluebird 1)\n")
+        self.assertNotIn("visualstudio", (self.root / "logs" / "doctor.log").read_text(),
+                         "a destination can carry credentials, so only provider counts are written")
         # A run that would end sooner keeps the later end; an unreadable file is replaced.
         self.assertEqual(self.throttle(NOW - minutes(10), *three), NOW + doctor.SLOW_FOR)
         self.slow.write_text("garbage\n")
         self.assertEqual(self.throttle(NOW - minutes(10), *three), NOW + minutes(20))
 
-    def test_only_lines_stamped_in_the_last_five_minutes_of_the_gateway_tail_count(self):
+    def test_only_answers_stamped_in_the_last_five_minutes_count(self):
         def line(minutes_ago):
-            return json.dumps({"timestamp": f"{NOW - minutes(minutes_ago):%Y-%m-%dT%H:%M:%S.%fZ}", "fields": {}})
-        kept = doctor.recent([line(6), line(5), line(1), "not json", "[]", "{}"], NOW - doctor.THROTTLE_WINDOW)
-        self.assertEqual(kept, [line(5), line(1)])
+            return gateway_line(NOW - minutes(minutes_ago), "agency.internal", 503)
+        found = doctor.scan([line(6), line(5), line(1), line(0), "not json", "[]", "{}", '{"timestamp": "x"}',
+                             json.dumps({"timestamp": NOW.isoformat(), "fields": ["dev.azure.com", 429]})],
+                            NOW - doctor.THROTTLE_WINDOW, NOW)
+        self.assertEqual(found, (collections.Counter(Bluebird=3), NOW - minutes(6), 9))
 
-    def test_a_from_file_counts_only_its_last_five_minutes_like_the_gateway_tail(self):
+    def test_an_answer_stamped_after_now_does_not_count(self):
+        future = [gateway_line(NOW + minutes(1), "dev.azure.com", 429)] * 3
+        self.assertEqual(doctor.scan(future, NOW - doctor.THROTTLE_WINDOW, NOW).answers, {})
+
+    def test_a_from_file_counts_only_its_last_five_minutes_and_reads_past_bytes_that_are_not_utf8(self):
         def file(minutes_ago):
-            stamp = datetime.datetime.now(datetime.timezone.utc) - minutes(minutes_ago)
+            lines = "".join(gateway_line(utcnow() - minutes(minutes_ago), "agency.internal", 503) + "\n"
+                            for _ in range(3))
             path = self.root / f"gateway-{minutes_ago}.log"
-            path.write_text("".join(json.dumps({"timestamp": f"{stamp:%Y-%m-%dT%H:%M:%S.%fZ}", "fields": {
-                "message": "proxy_response_evaluation", "dest": "agency.internal", "status": 503}}) + "\n"
-                for _ in range(3)))
+            path.write_bytes(b"\x81\xff not UTF-8\n" + lines.encode())
             return str(path)
-        slow = doctor.SLOW_FILE
-        doctor.SLOW_FILE = self.slow
-        try:
-            with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(doctor.main(["doctor.py", "throttle", "--from", file(10)]), 0)
-                self.assertFalse(self.slow.exists())
-                self.assertEqual(doctor.main(["doctor.py", "throttle", "--from", file(1)]), 0)
-        finally:
-            doctor.SLOW_FILE = slow
-        self.assertTrue(self.slow.exists())
+        self.assertEqual(self.main("--from", file(10)), (0, ""))
+        self.assertFalse(self.slow.exists())
+        self.assertEqual(self.main("--from", file(1)), (0, ""))
+        self.assertTrue(self.slow.read_text().endswith("\t3 upstream 429/503 (Bluebird 3)\n"))
+        self.assertEqual(self.main("--from", str(self.root / "missing.log"))[0], 1)
 
     def test_a_gateway_read_that_fails_exits_1_and_leaves_slow_mode_as_it_is(self):
         class Hung(FakeProbe):
-            def gateway_lines(self):
-                raise subprocess.TimeoutExpired("docker", 120)
+            def gateway_log(self, tail, read):
+                raise subprocess.TimeoutExpired("docker", 60)
         self.slow.write_text("2026-10-21T12:30:00Z\tearlier\n")
-        probe, slow = doctor.Probe, doctor.SLOW_FILE
-        doctor.Probe, doctor.SLOW_FILE = Hung, self.slow
-        try:
-            with contextlib.redirect_stderr(io.StringIO()) as err:
-                self.assertEqual(doctor.main(["doctor.py", "throttle"]), 1)
-        finally:
-            doctor.Probe, doctor.SLOW_FILE = probe, slow
-        self.assertIn("TimeoutExpired", err.getvalue())
+        doctor.Probe = Hung
+        code, err = self.main()
+        self.assertEqual(code, 1)
+        self.assertIn("TimeoutExpired", err)
         self.assertEqual(self.slow.read_text(), "2026-10-21T12:30:00Z\tearlier\n")
+
+    def throttled_log(self):
+        now = utcnow()
+        lines = [gateway_line(now - minutes(10), "dev.azure.com", 429), "docker noise",
+                 gateway_line(now - minutes(1), "dc.services.visualstudio.com", 429),
+                 gateway_line(now - minutes(1), "dev.azure.com", 500), gateway_line(now - minutes(1), "dev.azure.com"),
+                 gateway_line(now - minutes(1), "Org.VisualStudio.com", 503),
+                 gateway_line(now - minutes(1), "agency.internal", 429)]
+        return "\n".join(lines) + "\n"
+
+    def test_the_real_probe_streams_the_gateway_log_into_slow_mode(self):
+        before, gateway = utcnow(), Gateway(self.throttled_log())
+        self.assertEqual(self.main(gateway=gateway), (0, ""))
+        after = utcnow()
+        self.assertEqual(gateway.tails, [10000], "a log shorter than the tail is the whole log")
+        end, why = self.slow.read_text().split("\t")
+        self.assertEqual(why, "3 upstream 429/503 (ADO 2, Bluebird 1)\n")
+        self.assertTrue(before + doctor.SLOW_FOR - datetime.timedelta(seconds=1) <= doctor.ts(end)
+                        <= after + doctor.SLOW_FOR, end)
+
+    def test_a_docker_run_that_exits_nonzero_is_a_failed_read_whatever_it_printed(self):
+        self.slow.write_text("2026-10-21T12:30:00Z\tearlier\n")
+        code, err = self.main(gateway=Gateway(self.throttled_log(), code=1, stderr="Error response from daemon: x"))
+        self.assertEqual(code, 1)
+        self.assertIn("CalledProcessError", err)
+        self.assertIn("Error response from daemon: x", err)
+        self.assertEqual(self.slow.read_text(), "2026-10-21T12:30:00Z\tearlier\n")
+        self.assertIn("CalledProcessError", (self.root / "logs" / "doctor.log").read_text())
+
+    def test_a_docker_run_that_hangs_is_killed_and_is_a_failed_read(self):
+        self.slow.write_text("2026-10-21T12:30:00Z\tearlier\n")
+        started = time.monotonic()
+        with mock.patch.object(doctor, "GATEWAY_TIMEOUT", 1):
+            code, err = self.main(gateway=Gateway(self.throttled_log(), sleep=30))
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(code, 1)
+        self.assertIn("TimeoutExpired", err)
+        self.assertEqual(self.slow.read_text(), "2026-10-21T12:30:00Z\tearlier\n")
+
+    def test_a_tail_that_starts_inside_the_window_is_read_again_longer_and_fails_if_that_does_too(self):
+        def log(answers, lines=None, oldest=0.5):
+            # tail lines (or lines), the first stamped oldest minutes ago, the rest 30 s ago; the first answers of
+            # them are Bluebird 503s.
+            def text(tail):
+                now = utcnow()
+                return "".join(gateway_line(now - minutes(oldest if i == 0 else 0.5),
+                                            "agency.internal" if i < answers else None, 503) + "\n"
+                               for i in range(tail if lines is None else lines))
+            return text
+        for name, gateway, code, tails, why in [
+                ("short", Gateway(log(2)), 1, [4, 8], None),
+                ("enough answers", Gateway(log(3)), 0, [4], "3 upstream 429/503 (Bluebird 3)"),
+                ("whole log", Gateway(log(2, lines=3)), 0, [4], None),
+                ("reaches the window start", Gateway(log(2, oldest=6)), 0, [4], None)]:
+            with self.subTest(name):
+                self.slow.write_text("2026-10-21T12:30:00Z\tearlier\n")
+                with mock.patch.object(doctor, "GATEWAY_TAILS", (4, 8)):
+                    result, err = self.main(gateway=gateway)
+                self.assertEqual((result, gateway.tails), (code, tails))
+                if code:
+                    self.assertIn("ShortTail: the gateway's last 8 log lines start inside the 5-minute window", err)
+                self.assertTrue(self.slow.read_text().endswith(f"\t{why or 'earlier'}\n"))
+
+    def test_a_slow_mode_file_that_is_not_utf8_is_no_slow_mode_and_is_replaced(self):
+        self.slow.write_bytes(b"\xff\xfe garbage\n")
+        self.assertIsNone(doctor.slow_until(self.slow))
+        self.assertEqual(self.throttle(NOW, *[("dev.azure.com", 429)] * 3), NOW + doctor.SLOW_FOR)
+        self.assertEqual(doctor.slow_until(self.slow), NOW + doctor.SLOW_FOR)
+
+    def test_a_slow_mode_file_with_a_byte_order_mark_is_read(self):
+        self.slow.write_bytes(b"\xef\xbb\xbf2026-10-21T12:20:00Z\tx\n")
+        self.assertEqual(doctor.slow_until(self.slow), NOW + minutes(20))
+
+    def test_each_run_stages_its_own_file_and_leaves_none_behind(self):
+        other = self.root / "ADMISSION-SLOW.tmp"
+        other.write_text("keep")
+        self.throttle(NOW, *[("agency.internal", 503)] * 3)
+        self.assertEqual(other.read_text(), "keep", "another writer's staging file is not this run's")
+        self.assertEqual(list(self.root.glob("ADMISSION-SLOW.*.tmp")), [])
+        with mock.patch.object(doctor.os, "replace", side_effect=OSError("disk full")), \
+                self.assertRaises(OSError):
+            self.throttle(NOW, *[("agency.internal", 503)] * 3)
+        self.assertEqual(list(self.root.glob("ADMISSION-SLOW.*.tmp")), [], "a failed publish removes its staging file")
+
+    @unittest.skipUnless(doctor.fcntl, "flock exists on Linux, where the timer runs")
+    def test_a_run_waits_for_another_runs_lock_before_it_reads_the_end(self):
+        with open(self.root / "ADMISSION-SLOW.lock", "a") as held:
+            doctor.fcntl.flock(held, doctor.fcntl.LOCK_EX)
+            run = threading.Thread(target=self.throttle, args=(NOW, *[("agency.internal", 503)] * 3))
+            run.start()
+            run.join(0.3)
+            self.assertTrue(run.is_alive(), "the run waits for the lock")
+            self.assertFalse(self.slow.exists())
+        run.join(5)
+        self.assertEqual(doctor.slow_until(self.slow), NOW + doctor.SLOW_FOR)
+
+    def test_slow_mode_that_doctor_log_cannot_record_still_starts(self):
+        doctor.HOME = self.root / "no-install"  # no logs/ to append doctor.log to
+        log = self.root / "gateway.log"
+        log.write_text("".join(gateway_line(utcnow() - minutes(1), "agency.internal", 503) + "\n" for _ in range(3)))
+        code, err = self.main("--from", str(log))
+        self.assertEqual(code, 0)
+        self.assertIn("slow mode is on, but doctor.log could not record it", err)
+        self.assertTrue(self.slow.read_text().endswith("\t3 upstream 429/503 (Bluebird 3)\n"))
+        code, err = self.main("--from", str(self.root / "missing.log"))
+        self.assertEqual(code, 1, "an unrecordable read error still exits 1, without a traceback")
+        self.assertIn("could not read the gateway log: FileNotFoundError", err)
 
 
 if __name__ == "__main__":

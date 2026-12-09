@@ -10,14 +10,18 @@ could not fix, plus one daily digest. Run by reviewd-doctor.timer every 15 minut
                                reviews it again (exit 3 when it had no released attempt to restart the clock on)
   doctor.py throttle [--from <file>]
                                fleet slow mode: when the last 5 min of the gateway's log (or the file) hold 3 or more
-                               ADO or Bluebird 429/503 answers, write $ROOT/ADMISSION-SLOW. Run by
-                               reviewd-throttle.timer every 2 minutes. Exit 1 when the gateway log cannot be read.
+                               ADO or Bluebird 429/503 answers, write $ROOT/ADMISSION-SLOW with its end and the count
+                               per provider. Run by reviewd-throttle.timer every 2 minutes. Exit 1, leaving the file
+                               as it is, when the log cannot be read: docker fails or times out, or even its
+                               50,000-line tail starts inside the 5 minutes.
 
 It launches no reviews and keeps no review state. It reads each install's database and logs, and acts only through
 that install's own bin/ scripts or systemctl. It never restarts the shared review host. Its memory (what it already
 tried or alerted) is data/doctor-state.json in the install it runs from; its log is logs/doctor.log, one JSON line
 per fix, alert and cleared problem.
 """
+import collections
+import contextlib
 import datetime
 import glob
 import json
@@ -28,8 +32,15 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # Windows, where only the tests run
+    fcntl = None
 
 HOME = Path(__file__).resolve().parent.parent  # the install this copy runs from (Nova's)
 ROOT = Path(os.environ.get("REVIEWD_ROOT", HOME.parent))
@@ -75,9 +86,13 @@ SLOW_FOR = datetime.timedelta(minutes=30)
 THROTTLED = 3
 THROTTLE_WINDOW = datetime.timedelta(minutes=5)
 GATEWAY = "lmdotnettools-gateway-gateway-1"
-# About 14 minutes of gateway log at December 2026 rates (50,000 lines held 70 minutes), well over the 5-minute
-# window. 50,000 took up to 13 s and 600 MB a run.
-GATEWAY_TAIL = 10000
+# Gateway log tails to read, shortest first; a longer one only when the shorter starts inside the window. At December
+# 2026 rates 10,000 lines held about 14 minutes and took about 1.4 s, but a Windows dev gateway peaked at 3,337 lines
+# a minute (p99 2,027), and 2 of its 289 five-minute windows held over 10,000. 50,000 took up to 13 s and 600 MB
+# buffered; it is streamed now.
+GATEWAY_TAILS = (10000, 50000)
+# Per read: both reads fit reviewd-throttle.service's TimeoutStartSec=3min.
+GATEWAY_TIMEOUT = 60
 
 
 def ts(value):
@@ -169,11 +184,35 @@ class Probe:
         except OSError:
             return 0
 
-    def gateway_lines(self):
-        """The gateway's last GATEWAY_TAIL log lines. `docker logs --since` reads the whole unrotated log from its
-        start (over a minute); a GATEWAY_TAIL tail takes about a second."""
-        return subprocess.run(["docker", "logs", "--tail", str(GATEWAY_TAIL), GATEWAY], capture_output=True,
-                              text=True, timeout=120).stdout.splitlines()
+    def gateway_log(self, tail, read):
+        """read(lines) over the gateway's last tail log lines as docker prints them, so no tail is held in memory.
+        `docker logs --since` reads the whole unrotated log from its start (over a minute). A run that times out or
+        exits nonzero raises, whatever it printed first: part of a log is no evidence either way."""
+        expired = threading.Event()
+        with tempfile.TemporaryFile() as stderr, subprocess.Popen(
+                ["docker", "logs", "--tail", str(tail), GATEWAY], stdout=subprocess.PIPE, stderr=stderr, text=True,
+                encoding="utf-8", errors="replace") as proc:
+
+            def kill():
+                expired.set()
+                proc.kill()
+            timer = threading.Timer(GATEWAY_TIMEOUT, kill)
+            timer.start()
+            try:
+                result = read(proc.stdout)
+                proc.wait()
+            except BaseException:
+                proc.kill()
+                raise
+            finally:
+                timer.cancel()
+            if expired.is_set():
+                raise subprocess.TimeoutExpired(proc.args, GATEWAY_TIMEOUT)
+            if proc.returncode != 0:
+                stderr.seek(0)
+                raise subprocess.CalledProcessError(proc.returncode, proc.args,
+                                                    stderr=stderr.read(300).decode("utf-8", "replace").strip())
+            return result
 
 
 ATTEMPTS = ("reviewd/review-run/", "reviewd/review-attempt/", "reviewd/attempt-history/")
@@ -673,58 +712,108 @@ def report_readmit(store, pr, now, root=None):
     return 1
 
 
-def recent(lines, since):
-    """The JSON log lines stamped at or after since."""
-    kept = []
-    for line in lines:
-        try:
-            stamp = ts(json.loads(line).get("timestamp"))
-        except (ValueError, AttributeError):
-            continue
-        if stamp and stamp >= since:
-            kept.append(line)
-    return kept
+Scan = collections.namedtuple("Scan", "answers first lines")
 
 
-def throttled_hosts(lines):
-    """One host per 429/503 answer from ADO or Bluebird in the gateway's proxy log lines. ADO's telemetry host
+class ShortTail(Exception):
+    """Even the longest gateway tail starts inside the window: answers before it went unread."""
+
+
+def provider(dest):
+    """ADO or Bluebird: the shared quota a destination draws on, or None for any other. ADO's telemetry host
     (dc.services.visualstudio.com) is not ADO's quota, so it does not count."""
-    hosts = []
+    dest = str(dest).lower()
+    if dest == "agency.internal":
+        return "Bluebird"
+    if dest != "dc.services.visualstudio.com" and (dest == "dev.azure.com"
+                                                   or dest.endswith((".dev.azure.com", ".visualstudio.com"))):
+        return "ADO"
+    return None
+
+
+def scan(lines, since, now):
+    """One pass over gateway log lines, each parsed once: the ADO and Bluebird 429/503 answers stamped from since to
+    now by provider, the earliest stamp read, and how many lines were read. A line stamped after now (a skewed clock
+    or a file from elsewhere) is no evidence of now, so it does not count."""
+    answers, first, count = collections.Counter(), None, 0
     for line in lines:
+        count += 1
         try:
-            fields = json.loads(line)["fields"]
-            dest = str(fields["dest"]).lower()
-        except (ValueError, KeyError, TypeError):
+            row = json.loads(line)
+        except ValueError:
             continue
-        if (fields.get("message") == "proxy_response_evaluation" and fields.get("status") in (429, 503)
-                and dest != "dc.services.visualstudio.com"
-                and (dest in ("dev.azure.com", "agency.internal") or dest.endswith((".dev.azure.com",
-                                                                                     ".visualstudio.com")))):
-            hosts.append(dest)
-    return hosts
+        stamp = ts(row.get("timestamp")) if isinstance(row, dict) else None
+        if stamp is None:
+            continue
+        first = stamp if first is None else min(first, stamp)
+        fields = row.get("fields")
+        if (since <= stamp <= now and isinstance(fields, dict)
+                and fields.get("message") == "proxy_response_evaluation" and fields.get("status") in (429, 503)
+                and (name := provider(fields.get("dest")))):
+            answers[name] += 1
+    return Scan(answers, first, count)
+
+
+def gateway_window(probe, since, now):
+    """The scan of the shortest gateway tail that covers since to now: it holds the whole log (fewer lines than
+    asked), reaches back to since, or already holds THROTTLED answers (the whole window holds at least as many).
+    Raises ShortTail when even the last of GATEWAY_TAILS does none of these."""
+    for tail in GATEWAY_TAILS:
+        found = probe.gateway_log(tail, lambda lines: scan(lines, since, now))
+        if found.lines < tail or (found.first and found.first <= since) or sum(found.answers.values()) >= THROTTLED:
+            return found
+    reached = (f"its oldest line is stamped {found.first.astimezone(datetime.timezone.utc):%Y-%m-%dT%H:%M:%SZ}"
+               if found.first else "none of its lines is stamped")
+    raise ShortTail(f"the gateway's last {tail:,} log lines start inside the "
+                    f"{int(THROTTLE_WINDOW.total_seconds() // 60)}-minute window ({reached}), so earlier answers "
+                    "went unread")
 
 
 def slow_until(path=None):
-    """The end ADMISSION-SLOW names, or None when it is missing or unreadable."""
+    """The end ADMISSION-SLOW names, or None when it is missing or unreadable. A byte order mark is allowed; a file
+    that is not UTF-8 reads as no slow mode, so throttle replaces it."""
     try:
-        return ts(Path(path or SLOW_FILE).read_text().split("\t", 1)[0].strip())
-    except OSError:
+        return ts(Path(path or SLOW_FILE).read_text(encoding="utf-8-sig").split("\t", 1)[0].strip())
+    except (OSError, ValueError):
         return None
 
 
-def throttle(now, lines, path=None):
-    """Fleet slow mode: THROTTLED or more 429/503 answers set ADMISSION-SLOW to "<UTC until><tab><why>", until now +
-    SLOW_FOR. The end only ever moves later. Fewer answers change nothing: the file simply expires."""
+def publish(path, text):
+    """Replaces path with text in one step, through a staging file of this run's own in the same directory: a reader
+    sees the old file or the new one, and two runs never write the same staging file."""
+    handle, staging = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as out:
+            out.write(text)
+        os.chmod(staging, 0o644)
+        os.replace(staging, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(staging)
+        raise
+
+
+def throttle(now, answers, path=None):
+    """Fleet slow mode: THROTTLED or more ADO and Bluebird 429/503 answers (counts by provider) set ADMISSION-SLOW to
+    "<UTC until><tab><why>", until now + SLOW_FOR. The end only ever moves later. Fewer answers change nothing: the file
+    simply expires. The why names providers, never a destination, which can carry credentials."""
     path = Path(path or SLOW_FILE)
-    hosts = throttled_hosts(lines)
-    if len(hosts) < THROTTLED:
+    total = sum(answers.values())
+    if total < THROTTLED:
         return None
-    until = max(now + SLOW_FOR, slow_until(path) or now).astimezone(datetime.timezone.utc)
-    why = f"{len(hosts)} upstream 429/503 ({', '.join(sorted(set(hosts)))})"
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(f"{until:%Y-%m-%dT%H:%M:%SZ}\t{why}\n")
-    tmp.replace(path)
-    record({"key": "fleet:slow-mode:", "until": f"{until:%Y-%m-%dT%H:%M:%SZ}", "detail": why})
+    why = f"{total} upstream 429/503 ({', '.join(f'{name} {n}' for name, n in sorted(answers.items()))})"
+    # The timer's run and a manual one must not both read the old end and let the earlier end win the replace. The lock
+    # file is never deleted: a run that deleted it could lock a file the next run no longer finds.
+    with open(path.with_name(path.name + ".lock"), "a") as lock:
+        if fcntl:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        until = max(now + SLOW_FOR, slow_until(path) or now).astimezone(datetime.timezone.utc)
+        publish(path, f"{until:%Y-%m-%dT%H:%M:%SZ}\t{why}\n")
+    try:
+        record({"key": "fleet:slow-mode:", "until": f"{until:%Y-%m-%dT%H:%M:%SZ}", "detail": why})
+    except OSError as error:
+        # Slow mode is already on; failing the run now would only report that it is not.
+        print(f"slow mode is on, but doctor.log could not record it: {error}", file=sys.stderr)
     print(f"slow mode until {until:%Y-%m-%dT%H:%M:%SZ}: {why}")
     return until
 
@@ -749,15 +838,25 @@ def main(argv):
         return check(now, probe)
     if command == "throttle":
         source = argv[argv.index("--from") + 1] if "--from" in argv[:-1] else None
+        since = now - THROTTLE_WINDOW
         try:
-            lines = Path(source).read_text().splitlines() if source else probe.gateway_lines()
-        except (OSError, subprocess.SubprocessError) as error:
+            if source:
+                # A file counts only its last 5 minutes too, so a saved old log cannot start slow mode on stale
+                # evidence. It is the whole log, so it needs no longer tail.
+                with open(source, encoding="utf-8", errors="replace") as lines:
+                    found = scan(lines, since, now)
+            else:
+                found = gateway_window(probe, since, now)
+        except (OSError, subprocess.SubprocessError, ShortTail) as error:
             # ADMISSION-SLOW stays as it is: a held end still runs out, and no new one starts on no evidence.
-            record({"key": "fleet:slow-mode:", "error": f"{type(error).__name__}: {error}"[:300]})
-            print(f"could not read the gateway log: {type(error).__name__}: {error}", file=sys.stderr)
+            why = f"{type(error).__name__}: {error}" + (f" {error.stderr}" if getattr(error, "stderr", None) else "")
+            try:
+                record({"key": "fleet:slow-mode:", "error": why[:600]})
+            except OSError as failed:
+                print(f"doctor.log could not record this: {failed}", file=sys.stderr)
+            print(f"could not read the gateway log: {why}", file=sys.stderr)
             return 1
-        # A file counts only its last 5 minutes too, so a saved old log cannot start slow mode on stale evidence.
-        throttle(now, recent(lines, now - THROTTLE_WINDOW))
+        throttle(now, found.answers)
         return 0
     if command == "tick":
         return tick(now, probe, dry_run="--dry-run" in argv)

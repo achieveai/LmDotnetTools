@@ -100,6 +100,24 @@ class SelectionCheck(unittest.TestCase):
         (self.root / "ADMISSION-SLOW").write_text("garbage\n")
         self.assertEqual(self.state(selection(), IDLE), "finished")
 
+    def test_an_empty_selection_in_slow_mode_reports_the_end_so_nothing_picks(self):
+        end = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=30)
+        (self.root / "ADMISSION-SLOW").write_text(f"{end:%Y-%m-%dT%H:%M:%SZ}\t3 upstream 429/503 (ADO 3)\n")
+        self.assertEqual(self.state(selection(), IDLE), f"upstream slow mode until {end:%Y-%m-%dT%H:%M:%SZ}")
+
+    def test_an_end_written_with_an_offset_is_reported_in_utc(self):
+        end = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0) + datetime.timedelta(minutes=30)
+        india = end.astimezone(datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
+        (self.root / "ADMISSION-SLOW").write_text(f"{india.isoformat()}\tx\n")
+        self.assertEqual(self.state(selection(), IDLE), f"upstream slow mode until {end:%Y-%m-%dT%H:%M:%SZ}")
+
+    def test_a_slow_mode_file_with_a_byte_order_mark_is_read_and_one_that_is_not_utf8_is_not_slow_mode(self):
+        end = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=30)
+        (self.root / "ADMISSION-SLOW").write_bytes(b"\xef\xbb\xbf" + f"{end:%Y-%m-%dT%H:%M:%SZ}\tx\n".encode())
+        self.assertEqual(self.state(selection(), IDLE), f"upstream slow mode until {end:%Y-%m-%dT%H:%M:%SZ}")
+        (self.root / "ADMISSION-SLOW").write_bytes(b"\xff\xfe garbage\n")
+        self.assertEqual(self.state(selection(), IDLE), "finished")
+
     def test_no_scheduling_line_is_unknown(self):
         self.assertTrue(self.state(selection("1"), "").startswith("unknown"))
 
