@@ -25,11 +25,11 @@ on:
       - '.github/workflows/playwright-e2e.yml'
   workflow_dispatch:
 
-# A newer push to a PR cancels that PR's older run. Pushes group by commit,
-# so a push to the default branch is never cancelled.
+# A newer push to a PR cancels that PR's older run. Every other run (a push, a
+# manual run, a re-run) gets its own group, so it never cancels or replaces another.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == '1' && github.ref || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
 
 jobs:
   browser-e2e:
