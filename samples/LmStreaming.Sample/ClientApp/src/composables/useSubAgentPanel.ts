@@ -490,7 +490,8 @@ export function useSubAgentPanel(getParentThreadId: () => string | null) {
 
   /**
    * Convert a persisted child message into the index, mirroring useChat.loadMessagesFromBackend.
-   * Returns the merge key it was indexed under, or null for a row that renders on its own nowhere.
+   * Returns the merge key it was indexed under, or null for a row that gets no line of its own: one that
+   * does not parse, a run or usage marker, or a tool result (kept for the call it answers).
    */
   function rehydratePersisted(pm: PersistedMessage): string | null {
     let parsed: Message;
