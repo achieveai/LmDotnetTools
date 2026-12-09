@@ -440,6 +440,14 @@ public sealed class ReviewdOperatorOutputTests : IDisposable
             (await PrThreadBindings.GetAsync(database, repo, "17", CancellationToken.None)).Should().BeNull();
             (await ClearedAsync()).Should().Be("gone");
             (await UnbindAsync("gone", database))["removed"]!.GetValue<bool>().Should().BeFalse();
+            // The help an operator reads warns that only a removal marks the PR, and that the mark is permanent.
+            var help = CliOptions.HelpFor(CliOptions.Parse(["pr", "unbind-thread", "--help"]).Command);
+            string.Join(' ', help.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+                .Should()
+                .Contain(
+                    "Only an unbind that prints removed: true marks the PR, which permanently stops this database "
+                        + "adopting a conversation by its title for this PR"
+                );
 
             var missing = Path.Combine(Path.GetTempPath(), $"reviewd-unbind-missing-{Guid.NewGuid():N}.db");
             var unbindMissing = () => UnbindAsync("gone", missing);
