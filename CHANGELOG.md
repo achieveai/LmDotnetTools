@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **LmMultiTurn: an agent whose store stopped saving its transcript refuses new input instead of queuing rows without
+  limit (#1038).** New `MultiTurnAgentBase.MaxUnsavedRows` (default 200, at least 1) caps how many transcript rows may
+  wait for a store that has stopped answering. At the limit, `SendAsync` and `TrySendAsync` throw
+  `TranscriptStoreUnresponsiveException` (code `transcript_store_unresponsive`) before anything is recorded or
+  announced, and keep refusing until every waiting row is saved; then they take input again on their own. While
+  refusing, the agent asks for the waiting rows every 5 s, so a recovered store is noticed without new input. The run
+  already under way finishes. No row is dropped or reordered. The episode is logged once at Error when it starts and
+  at Information when it ends. Only new input is refused: reports on work the agent already took on (a sub-agent
+  finishing or asking a question, a workflow or a background task finishing) are still taken, so their results are
+  not lost; raw re-enqueues (auto-resume, notify restore) are never refused. The LmStreaming sample reads
+  `Transcript:MaxUnsavedRows` (a value below 1 fails startup) and answers a refused send with a 503 carrying the code
+  over REST, or an error frame with the code over the WebSocket, which stays open. The chat client shows the error,
+  keeps the socket and a run already streaming on it, and drops the refused prompt. A Stop no longer hangs while the
+  store is behind: a deferred tool placeholder still waiting for earlier rows is withdrawn and its call answered, and
+  the Stop waits for its own rows only as long as a completing run would.
+
+- **LmMultiTurn: readers are told when transcript rows a run completion went ahead of are finally saved (#1033).**
+  When a completion's wait for row saves ran out of budget, the agent now publishes a live `TranscriptSettledMessage`
+  (`transcript_settled`, carrying only the thread id) once those saves finish, failed ones included. The LmStreaming
+  workspace transcript mirror flushes again on it, and a focused sub-agent view reloads the child's transcript. Other
+  clients ignore it.
+
+- **LmAgentInfra: a sandbox env PATCH that fails or is abandoned no longer leaves a stale env cache (#1043).** A
+  per-session env PATCH that throws after the gateway may have applied it (transport failure, invalid env, the
+  caller's cancellation, or the REST agent-resolution deadline) now drops the registry's cached env for that session,
+  but not its per-session lock. The next reconcile reads the session's env back before it diffs. Before, a sibling
+  conversation whose desired env equalled the stale cache skipped its PATCH and ran its turn with the other
+  conversation's env.
+
+- **LmStreaming: transcript retention reaches every stale conversation, and a clock change moves no sweep (#1044).**
+  Each workspace's sweep now resumes after the last conversation the previous sweep reached, and starts again from the
+  first once it reaches the end, so conversations that keep failing no longer hold the rest back; a host restart
+  starts from the first. The day and the hour between sweeps are measured as elapsed time, so a change of the system
+  clock neither hurries nor delays a sweep. A conversation counts as deleted only once something was removed. Host
+  shutdown cancels the command in flight before it stops taking new sweeps. See ADR
+  `0021-transcript-retention-is-opt-in`.
+
 - **LmStreaming: mirrored transcripts can age out where a host opts in (#1037).** New setting
   `TranscriptMirror:RetentionDays`, off by default. Set it to a positive whole number of days, and the host deletes a
   conversation's workspace transcript files once none of them has changed for that long. Unset or `0`, every transcript
