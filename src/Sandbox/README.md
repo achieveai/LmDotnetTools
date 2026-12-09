@@ -53,7 +53,7 @@ commit, so a gateway pinned there cannot serve this SDK's command or file operat
 the workflow is the operative pin.
 
 **Gateway compatibility:** error and operation semantics are synced to `SandboxedOstoolsMcpServer`
-`origin/master` `7f19413` (v0.1.16). CI pins image tag `0.1.23` (`IMAGE_TAG` in
+`origin/master` `7f19413` (v0.1.16). CI pins image tag `0.1.28` (`IMAGE_TAG` in
 `.github/workflows/sandbox-contract.yml`); images, homes, backups, per-agent state and leased browsers need
 0.1.16 or later. Per-app git marketplaces (below) are built against the gateway commit
 `bac5a32`, which is NOT in v0.1.16 — on v0.1.16 their routes do not exist. The working directory,
