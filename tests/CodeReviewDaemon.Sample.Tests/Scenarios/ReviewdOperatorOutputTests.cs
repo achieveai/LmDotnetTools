@@ -453,6 +453,81 @@ public sealed class ReviewdOperatorOutputTests : IDisposable
         }
     }
 
+    // The binding's removal and the PR's cleared mark are one write. When the mark cannot be written (a trigger aborts
+    // it), the command fails with SQLite's error and changes nothing: the binding still names the conversation and the
+    // PR is not marked. Once the fault is gone, the same command makes both changes together.
+    [Fact]
+    public async Task Unbind_thread_removes_the_binding_only_together_with_the_cleared_mark()
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"reviewd-unbind-atomic-{Guid.NewGuid():N}.db");
+        var repo = PrCommands.ParseRepo(Nova);
+        var clearedKey = PrThreadBindings.ClearedKey(repo, "17");
+        using var config = new ReviewdConfig(new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build());
+        Task<int> UnbindAsync() =>
+            PrCommands.RunAsync(
+                CliOptions.Parse([
+                    "pr",
+                    "unbind-thread",
+                    "--repo",
+                    Nova,
+                    "--pr",
+                    "17",
+                    "--thread",
+                    "gone",
+                    "--db",
+                    database,
+                ]),
+                config,
+                CancellationToken.None
+            );
+        async Task ExecuteAsync(string sql)
+        {
+            using var connection = PrThreadBindings.Connection(database);
+            using var command = connection.CreateCommand();
+            command.CommandText = sql;
+            _ = await command.ExecuteNonQueryAsync();
+        }
+        async Task<string?> ClearedAsync()
+        {
+            using var connection = PrThreadBindings.Connection(database);
+            return await new SqliteKvStore(connection).GetAsync<string>(clearedKey);
+        }
+        try
+        {
+            await PrThreadBindings.SetAsync(database, repo, "17", "gone", CancellationToken.None);
+            foreach (var operation in new[] { "INSERT", "UPDATE" })
+            {
+                await ExecuteAsync(
+                    $"CREATE TRIGGER fail_mark_{operation} BEFORE {operation} ON cache WHEN NEW.key = '{clearedKey}' "
+                        + "BEGIN SELECT RAISE(ABORT, 'cleared mark write failed'); END"
+                );
+            }
+
+            _ = await FluentActions
+                .Awaiting(UnbindAsync)
+                .Should()
+                .ThrowAsync<SqliteException>()
+                .WithMessage("*cleared mark write failed*");
+            (await PrThreadBindings.GetAsync(database, repo, "17", CancellationToken.None)).Should().Be("gone");
+            (await ClearedAsync()).Should().BeNull();
+
+            foreach (var operation in new[] { "INSERT", "UPDATE" })
+            {
+                await ExecuteAsync($"DROP TRIGGER fail_mark_{operation}");
+            }
+            _out.GetStringBuilder().Clear();
+            (await UnbindAsync()).Should().Be(0);
+            JsonNode.Parse(LastLine(_out))!["removed"]!.GetValue<bool>().Should().BeTrue();
+            (await PrThreadBindings.GetAsync(database, repo, "17", CancellationToken.None)).Should().BeNull();
+            (await ClearedAsync()).Should().Be("gone");
+        }
+        finally
+        {
+            ReviewdSqlitePools.Clear(database);
+            File.Delete(database);
+        }
+    }
+
     // A lapsed claim on slot for pr, whose attempt is at stage.
     private static async Task<string> SeedAsync(
         SqliteConnection connection,

@@ -12,18 +12,56 @@ internal static class PrThreadBindings
         return await new SqliteKvStore(connection).GetAsync<string>(Key(repo, prId), ct);
     }
 
+    /// <summary>
+    /// Binds <paramref name="threadId"/> unless the PR is bound already; a binding to any other conversation is kept and
+    /// the call rejected. With <paramref name="unlessCleared"/>, for a conversation found by its title, a PR whose
+    /// binding was ever cleared is refused in the same transaction (<see cref="RefuseIfClearedAsync"/>).
+    /// </summary>
     public static async Task SetAsync(
         string database,
         RepoIdentity repo,
         string prId,
         string threadId,
-        CancellationToken ct
+        CancellationToken ct,
+        bool unlessCleared = false
     )
     {
         using var connection = Connection(database);
         _ = new SqliteKvStore(connection); // creates the cache table
-        await InsertIfAbsentAsync(connection, null, Key(repo, prId), threadId, ct);
-        await RequireBoundAsync(connection, null, prId, Key(repo, prId), threadId, ct);
+        using var transaction = connection.BeginTransaction();
+        if (unlessCleared)
+        {
+            await RefuseIfClearedAsync(connection, transaction, repo, prId, ct);
+        }
+        await InsertIfAbsentAsync(connection, transaction, Key(repo, prId), threadId, ct);
+        await RequireBoundAsync(connection, transaction, prId, Key(repo, prId), threadId, ct);
+        await transaction.CommitAsync(ct);
+    }
+
+    /// <summary>
+    /// Refuses the run when the PR's binding was cleared (<see cref="ClearedKey"/>). A run checks that before it looks a
+    /// conversation up by its title, so an operator can clear the binding after the lookup: every write and the claim
+    /// that rest on a title match check it again, in their own transaction, so the clear is never undone.
+    /// </summary>
+    public static async Task RefuseIfClearedAsync(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
+        RepoIdentity repo,
+        string prId,
+        CancellationToken ct
+    )
+    {
+        using var read = connection.CreateCommand();
+        read.Transaction = transaction;
+        read.CommandText = "SELECT 1 FROM cache WHERE key = @key";
+        read.Parameters.AddWithValue("@key", ClearedKey(repo, prId));
+        if (await read.ExecuteScalarAsync(ct) is not null)
+        {
+            throw new ReviewRunner.ReviewNotAdmittedException(
+                $"PR {prId}'s binding was cleared (pr unbind-thread) after this run found a conversation by its title; "
+                    + "nothing was bound or sent, and the next run starts a new conversation."
+            );
+        }
     }
 
     /// <summary>

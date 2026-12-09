@@ -1092,6 +1092,9 @@ internal static class ReviewRunner
         // for the same PR number. Continuing it would move that conversation's sandbox and write into its history, so
         // a lost binding starts a new conversation instead, and so does a PR whose binding an operator cleared
         // (pr unbind-thread) because its conversation was gone.
+        // A headless conversation adopted by its title. An operator can clear the binding after the check below, so the
+        // writes and the claim that rest on it check again (PrThreadBindings.RefuseIfClearedAsync).
+        string? titleMatch = null;
         if (
             thread is null
             && goneThread is null
@@ -1113,11 +1116,12 @@ internal static class ReviewRunner
             }
             else if (match is not null)
             {
-                thread = match.ThreadId;
-                // Cache the host-resolved thread in this db for the fast path on subsequent steps.
+                thread = titleMatch = match.ThreadId;
+                // Cache the host-resolved thread in this db for the fast path on subsequent steps, unless an operator
+                // cleared the PR's binding since the check above.
                 if (boundThread is null)
                 {
-                    await PrThreadBindings.SetAsync(database, repo, pr, thread, ct);
+                    await PrThreadBindings.SetAsync(database, repo, pr, thread, ct, unlessCleared: true);
                 }
             }
         }
@@ -1223,7 +1227,7 @@ internal static class ReviewRunner
                 // replacement existed names its outgoing conversation too without ever sending there, and another
                 // database may have reviewed this head in it since.
                 if (
-                    ReviewedHead(transcript, liveHead)
+                    ReviewedHead(transcript, repo, pr, liveHead)
                     && !(
                         retryOfReset
                         && PrSelection.IsResetForRetry(JsonSerializer.SerializeToElement(attempt), candidate, liveHead)
@@ -1585,11 +1589,25 @@ internal static class ReviewRunner
         // conversation. At the claim it is part of the claim's own transaction (connection is this database): a claim
         // naming the match beside a binding still naming the outgoing thread would read, once reset, as neither the
         // reset of the bound thread nor a free PR, and pick would pass the head over.
+        // A conversation adopted by its title is claimed only while the PR's binding was never cleared: an operator who
+        // cleared it after the lookup said this run's match is not to be continued, so nothing is claimed or sent.
+        (string From, string To)? swap =
+            boundThread is { } swapFrom && thread is { } swapTo && swapFrom != swapTo ? (swapFrom, swapTo) : null;
         Func<Microsoft.Data.Sqlite.SqliteTransaction, CancellationToken, Task>? claimSwap = null;
-        if (boundThread is { } swapFrom && thread is { } swapTo && swapFrom != swapTo && !resume && !cleanupOnly)
+        if ((swap is not null || titleMatch is not null) && !resume && !cleanupOnly)
         {
-            claimSwap = (transaction, token) =>
-                PrThreadBindings.ReplaceAsync(connection, transaction, repo, pr, swapFrom, swapTo, token);
+            var fenced = titleMatch is not null;
+            claimSwap = async (transaction, token) =>
+            {
+                if (fenced)
+                {
+                    await PrThreadBindings.RefuseIfClearedAsync(connection, transaction, repo, pr, token);
+                }
+                if (swap is { } move)
+                {
+                    await PrThreadBindings.ReplaceAsync(connection, transaction, repo, pr, move.From, move.To, token);
+                }
+            };
         }
         var claimToken = await SlotRelease.ClaimAsync(
             connection,
@@ -1796,7 +1814,7 @@ internal static class ReviewRunner
                         """
                 : "";
             var prompt = $"""
-                {reReviewPreamble}Review {repo.DisplayName} PR #{pr} in slot {repo.RepoName}-{slot}.
+                {reReviewPreamble}{ReviewSubject(repo, pr)}{repo.RepoName}-{slot}.
                 Setup is already complete. Read prepared context at {contextPath} (absolute path inside the sandbox).
                 Where a part of it lists split_into, read those files beside it. Line history and earlier PRs are in setup-history.json beside it, when present: give it only to a history specialist, who writes anything useful into history-notes.md in the same folder. The rest of the review reads history-notes.md and ignores setup-history files; the archive does not keep them.
                 Do not reset or rerun setup. Expected source head {args["head"]}; prepared merge {args["merge"]}.
@@ -2384,6 +2402,11 @@ internal static class ReviewRunner
             }
 
             var idempotency = "reviewd-" + Guid.NewGuid().ToString("N");
+            // What the receipt held before this send was recorded, put back if the record fails (below).
+            var unrecorded = new[] { phase + "IdempotencyKey", SentThreadsKey, "stage" }.ToDictionary(
+                name => name,
+                name => receipt[name]?.DeepClone()
+            );
             receipt[phase + "IdempotencyKey"] = idempotency;
             // Recorded with the key, before the send: a send whose answer is lost may still have landed. A retry of
             // this attempt's reset carries it, and may read this head's review in this conversation as its own. An
@@ -2401,7 +2424,28 @@ internal static class ReviewRunner
                 sentThreads.Add(JsonValue.Create(thread));
             }
             receipt["stage"] = phase + "-send-pending";
-            await SaveAsync();
+            try
+            {
+                await SaveAsync();
+            }
+            catch
+            {
+                // The record did not land, so the send does not go out. The run's failure handler saves the receipt,
+                // which must then show only the sends made before: a key or conversation for a send never made would
+                // read, after a reset, as this run's review in that conversation and waive another database's there.
+                foreach (var (name, value) in unrecorded)
+                {
+                    if (value is null)
+                    {
+                        _ = receipt.Remove(name);
+                    }
+                    else
+                    {
+                        receipt[name] = value;
+                    }
+                }
+                throw;
+            }
             string input;
             for (var sendAttempt = 1; ; sendAttempt++)
             {
@@ -2475,11 +2519,19 @@ internal static class ReviewRunner
     }
 
     /// <summary>
-    ///     True when the conversation shows a review of <paramref name="head"/> ran: a user prompt naming the full
-    ///     head SHA (every review prompt does), followed by output from that run.
+    ///     True when the conversation shows a review of <paramref name="head"/> of this PR ran: a user prompt naming the
+    ///     full head SHA and the PR (<see cref="ReviewSubject"/>; every review prompt does both), followed by output from
+    ///     that run. A conversation is found by a title that names the repository by its short name only, and a mirror
+    ///     can share the head, so the head alone can be another repository's review of its own PR.
     /// </summary>
-    internal static bool ReviewedHead(IReadOnlyList<ReviewAgentTranscriptEntry> transcript, string head)
+    internal static bool ReviewedHead(
+        IReadOnlyList<ReviewAgentTranscriptEntry> transcript,
+        RepoIdentity repo,
+        string pr,
+        string head
+    )
     {
+        var subject = ReviewSubject(repo, pr);
         var prompted = false;
         foreach (var entry in transcript)
         {
@@ -2489,10 +2541,17 @@ internal static class ReviewRunner
                 return true;
             }
 
-            prompted |= user && entry.Body.Contains(head, StringComparison.Ordinal);
+            prompted |=
+                user
+                && entry.Body.Contains(head, StringComparison.Ordinal)
+                && entry.Body.Contains(subject, StringComparison.OrdinalIgnoreCase);
         }
         return false;
     }
+
+    /// <summary>How every review prompt names the PR it reviews: the full repository name, never its short name.</summary>
+    internal static string ReviewSubject(RepoIdentity repo, string pr) =>
+        $"Review {repo.DisplayName} PR #{pr} in slot ";
 
     /// <summary>
     ///     The conversations <paramref name="attempt"/>, or an earlier retry of the reset it retries, sent a review or
