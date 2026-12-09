@@ -44,7 +44,9 @@ except ImportError:  # Windows, where only the tests run
     fcntl = None
 
 HOME = Path(__file__).resolve().parent.parent  # the install this copy runs from (Nova's)
-ROOT = Path(os.environ.get("REVIEWD_ROOT", HOME.parent))
+# An empty REVIEWD_ROOT is unset, as in judge-tick.sh, keepalive.sh and ReviewBatch.SlowFilePath: Path("") is the
+# working directory, where no reader looks for ADMISSION-SLOW.
+ROOT = Path(os.environ.get("REVIEWD_ROOT") or HOME.parent)
 NO_PROGRESS = datetime.timedelta(hours=2)
 NO_PICK = datetime.timedelta(minutes=50)
 # Keep-alive picks within 10 minutes of a finished selection; give it that long before calling a pick missing.
@@ -81,8 +83,12 @@ NO_REVIEWS = datetime.timedelta(hours=1)
 STALL_KEY = "fleet:no-reviews:"
 HOST_LOG_TAIL = 2 * 2**20
 # Fleet slow mode. Every store shares one ADO and one Bluebird quota. While they answer 429/503, each batch starts a
-# new review only when none of its own runs (ReviewBatch reads this file), and keep-alive does not pick.
+# new review only when none of its own runs (ReviewBatch reads this file), and keep-alive does not pick. Both readers
+# find it by this rule too (ReviewBatch.SlowFilePath, keepalive.sh): REVIEWD_SLOW_FILE, else $REVIEWD_ROOT/, else the
+# default root's, each read where it runs.
 SLOW_FILE = Path(os.environ.get("REVIEWD_SLOW_FILE") or ROOT / "ADMISSION-SLOW")
+# A staging file of SLOW_FILE this old is a run's leftover: see sweep.
+STAGING_LEFT = datetime.timedelta(minutes=10)
 SLOW_FOR = datetime.timedelta(minutes=30)
 THROTTLED = 3
 THROTTLE_WINDOW = datetime.timedelta(minutes=5)
@@ -94,6 +100,10 @@ GATEWAY = "lmdotnettools-gateway-gateway-1"
 GATEWAY_TAILS = (10000, 50000)
 # Per read: both reads fit reviewd-throttle.service's TimeoutStartSec=3min.
 GATEWAY_TIMEOUT = 60
+# The longest gateway line read, in characters. Its rows are short JSON; a longer line is one line that is not a row.
+GATEWAY_LINE = 2**20
+# How docker's own error starts. Docker prints it after the log, so it is the run's last line.
+DOCKER_ERRORS = ("Error response from daemon:", "Error:", "Cannot connect to the Docker daemon")
 
 
 def ts(value):
@@ -189,24 +199,35 @@ class Probe:
         """read(lines) over the gateway's last tail log lines as docker prints them, so no tail is held in memory.
         `docker logs --since` reads the whole unrotated log from its start (over a minute). Docker's stderr shares the
         pipe: --tail counts the lines of both streams, so both are read and counted, and nothing is spooled. (The
-        gateway has no TTY and wrote no stderr in 24 h in December 2026; with a TTY docker prints one stream.) A run
-        that times out or exits nonzero raises, whatever it printed first: part of a log is no evidence either way. Its
-        error carries the first line that is not a log row (one not starting with "{"), such as docker's own error."""
-        expired, other = threading.Event(), []
-        with subprocess.Popen(["docker", "logs", "--tail", str(tail), GATEWAY], stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace") as proc:
+        gateway has no TTY and wrote no stderr in 24 h in December 2026; with a TTY docker prints one stream.) A line
+        longer than GATEWAY_LINE reaches read as one blank line, and the rest of it is skipped unread, so a stream with
+        no newline is never held whole. A run that times out or exits nonzero raises, whatever it printed first: part of
+        a log is no evidence either way. Its error names the exit status and, only when the last line starts as
+        docker's own error does (DOCKER_ERRORS), that line. Any other line is the gateway's: Nova's gateway prints
+        lines that are not JSON, and one can name a destination, which can carry credentials."""
+        command = ["docker", "logs", "--tail", str(tail), GATEWAY]
+        expired, last = threading.Event(), [""]
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                              errors="replace") as proc:
 
             def lines():
-                for line in proc.stdout:
-                    if not other and not line.startswith("{") and line.strip():
-                        other.append(line.strip()[:300])
+                while line := proc.stdout.readline(GATEWAY_LINE):
+                    if line.strip():
+                        last[0] = line.strip()[:300]
+                    if len(line) == GATEWAY_LINE and not line.endswith("\n"):
+                        line = "\n"
+                        while (rest := proc.stdout.readline(GATEWAY_LINE)) and not rest.endswith("\n"):
+                            pass
                     yield line
 
             def kill():
                 expired.set()
                 proc.kill()
-            timer = threading.Timer(GATEWAY_TIMEOUT, kill)
+            timer = None
             try:
+                # Built inside the try: a SIGTERM (a SystemExit) while it is built still kills docker. Outside it,
+                # Popen's exit would wait on a hung docker with no watchdog.
+                timer = threading.Timer(GATEWAY_TIMEOUT, kill)
                 timer.start()
                 result = read(lines())
                 proc.wait()
@@ -214,11 +235,13 @@ class Probe:
                 proc.kill()
                 raise
             finally:
-                timer.cancel()
+                if timer is not None:
+                    timer.cancel()
             if expired.is_set():
-                raise subprocess.TimeoutExpired(proc.args, GATEWAY_TIMEOUT)
+                raise subprocess.TimeoutExpired(command, GATEWAY_TIMEOUT)
             if proc.returncode != 0:
-                raise subprocess.CalledProcessError(proc.returncode, proc.args, stderr=other[0] if other else None)
+                raise subprocess.CalledProcessError(proc.returncode, command,
+                                                    stderr=last[0] if last[0].startswith(DOCKER_ERRORS) else None)
             return result
 
 
@@ -801,6 +824,17 @@ def publish(path, text):
         raise
 
 
+def sweep(path):
+    """Removes publish's staging files of path older than STAGING_LEFT. A run stopped between mkstemp and the try that
+    removes its file leaves one behind: a SIGTERM (a SystemExit) can land there, and a SIGKILL anywhere. Throttle sweeps
+    under the lock, so no run is staging; the age spares a file a writer without the lock (no flock) is still writing.
+    Blocking SIGTERM around mkstemp instead would be Linux-only (signal.pthread_sigmask) and miss a SIGKILL's file."""
+    for staging in path.parent.glob(glob.escape(path.name) + ".*.tmp"):
+        with contextlib.suppress(OSError):
+            if time.time() - staging.stat().st_mtime > STAGING_LEFT.total_seconds():
+                staging.unlink()
+
+
 def throttle(now, answers, path=None):
     """Fleet slow mode: THROTTLED or more ADO and Bluebird 429/503 answers (counts by provider) set ADMISSION-SLOW to
     "<UTC until><tab><why>", until now + SLOW_FOR. The end only ever moves later. Fewer answers change nothing: the file
@@ -815,6 +849,7 @@ def throttle(now, answers, path=None):
     with open(path.with_name(path.name + ".lock"), "a") as lock:
         if fcntl:
             fcntl.flock(lock, fcntl.LOCK_EX)
+        sweep(path)
         until = max(now + SLOW_FOR, slow_until(path) or now).astimezone(datetime.timezone.utc)
         publish(path, f"{until:%Y-%m-%dT%H:%M:%SZ}\t{why}\n")
     try:
@@ -875,7 +910,8 @@ def main(argv):
     if command == "check":
         return check(now, probe)
     if command == "throttle":
-        # systemd stops a run with SIGTERM. As SystemExit it unwinds through publish, which removes its staging file.
+        # systemd stops a run with SIGTERM. As SystemExit it unwinds through publish, which removes its staging file
+        # (a later run's sweep removes one the signal left before publish's try).
         previous = signal.signal(signal.SIGTERM, stopped)
         try:
             return throttle_run(argv, now, probe)

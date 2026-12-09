@@ -406,16 +406,20 @@ internal static class ReviewBatch
     // Fleet slow mode: doctor.py throttle writes "<UTC until>\t<why>" here while ADO or Bluebird answer 429/503. Every
     // batch on the host shares their quota, so until then each starts a new review only when none of its own runs, and
     // keep-alive picks nothing.
-    internal static readonly string SlowFilePath = Environment.GetEnvironmentVariable("REVIEWD_SLOW_FILE")
-        is { Length: > 0 } slowFile
-        ? Path.GetFullPath(slowFile)
-        : Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            ".local",
-            "share",
-            "lmdotnettools-review-daemon",
-            "ADMISSION-SLOW"
-        );
+    internal static readonly string SlowFilePath = ResolveSlowFilePath(
+        Environment.GetEnvironmentVariable,
+        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+    );
+
+    /// <summary>
+    /// Where the slow-mode file is, by the rule doctor.py writes it and keepalive.sh reads it: <c>REVIEWD_SLOW_FILE</c>,
+    /// else <c>$REVIEWD_ROOT/ADMISSION-SLOW</c>, else the default root's under <paramref name="userProfile" />. An
+    /// empty variable counts as unset, as in the scripts.
+    /// </summary>
+    internal static string ResolveSlowFilePath(Func<string, string?> environment, string userProfile) =>
+        environment("REVIEWD_SLOW_FILE") is { Length: > 0 } slowFile ? Path.GetFullPath(slowFile)
+        : environment("REVIEWD_ROOT") is { Length: > 0 } root ? Path.GetFullPath(Path.Combine(root, "ADMISSION-SLOW"))
+        : Path.Combine(userProfile, ".local", "share", "lmdotnettools-review-daemon", "ADMISSION-SLOW");
 
     /// <summary>The slow-mode end the file at <paramref name="path" /> names, or null when it is missing or unreadable.</summary>
     internal static DateTimeOffset? SlowUntil(string path)
