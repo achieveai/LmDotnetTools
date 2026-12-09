@@ -2930,7 +2930,8 @@ public sealed class MultiTurnAgentLoop
                     MessageOrderIdx = block.MessageOrderIdx,
                     IsInterrupted = true,
                 },
-                runId
+                runId,
+                retryFailedSave: true
             );
             wroteRows = true;
         }
@@ -2967,8 +2968,10 @@ public sealed class MultiTurnAgentLoop
             stopped = stopped with { MessageOrderIdx = callOrderIdx + 1 };
         }
 
-        // Into memory whatever the store does: an unanswered tool call would break the next request.
-        AddToHistory(stopped, runId);
+        // Into memory whatever the store does: an unanswered tool call would break the next request. A failed
+        // save is tried once more in its turn, so one transient failure does not leave the call unanswered in
+        // the store.
+        AddToHistory(stopped, runId, retryFailedSave: true);
         try
         {
             await PublishToAllAsync(stopped, LifetimeToken);
@@ -5224,6 +5227,16 @@ public sealed class MultiTurnAgentLoop
         _compaction.TrackPersisted(message, persisted.Id);
         return _compaction.Saver!.Enqueue(persisted);
     }
+
+    /// <inheritdoc />
+    /// <remarks>
+    ///     The compaction saver needs no retry of its own: it keeps a failed row first in its queue and tries it
+    ///     again on the next drain, which is what a Stop's wait for its rows runs.
+    /// </remarks>
+    private protected override Task PersistRetryingOnceAsync(IMessage message, string runId) =>
+        _compaction is null
+            ? base.PersistRetryingOnceAsync(message, runId)
+            : PersistMessageAsync(message, runId, CancellationToken.None);
 
     /// <inheritdoc />
     protected override Task AppendDeferredPlaceholderAsync(PersistedMessage persisted, CancellationToken ct) =>

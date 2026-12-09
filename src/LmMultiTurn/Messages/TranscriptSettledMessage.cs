@@ -14,7 +14,9 @@ namespace AchieveAi.LmDotnetTools.LmMultiTurn.Messages;
 /// <see cref="RunCompletedMessage"/> is published while a save is still on its way, and a reader that takes its
 /// snapshot on that completion can miss the row. A store append publishes nothing, so this is the one notice
 /// that the row has landed. It is published once per wait that ran out, when the saves it waited on finish,
-/// failed ones included: a reader that loads again then finds whatever the store holds.
+/// failed ones included, and no row is left waiting to be saved: a compaction saver keeps a row the store refused
+/// queued, so that row is announced once it is saved, not when it is refused. A reader that loads again then finds
+/// whatever the store holds.
 /// </para>
 /// <para>
 /// Carries only the thread id. It is transient (<see cref="ITransientMessage"/>): never buffered, added to

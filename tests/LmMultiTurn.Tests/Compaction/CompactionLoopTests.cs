@@ -2632,6 +2632,103 @@ public class CompactionLoopTests
     }
 
     [Fact]
+    public async Task CompactMode_AHeldAnswerThatFailsAfterTheBudgetRanOut_IsAnnouncedOnlyOnceItIsSaved()
+    {
+        // The saver keeps a row the store refused queued, and its drain returns while that row still waits. The
+        // wait that ran out ended with that drain, so readers were told the transcript had settled while the
+        // answer was still missing, and nothing told them again once it landed (#1033).
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var heldWrite = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var refusing = true;
+        var store = new FailSaveStore(
+            new InMemoryConversationStore(),
+            (row, attempt, _) => attempt > 1 && Volatile.Read(ref refusing) && HasText(row, "answer"),
+            hold: (row, attempt) =>
+            {
+                if (attempt != 1 || !HasText(row, "answer"))
+                {
+                    return null;
+                }
+
+                _ = held.TrySetResult();
+                return heldWrite.Task;
+            }
+        );
+        var told = false;
+        var decided = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var h = new Harness(
+            EchoThenDone(0, "answer"),
+            Options(CompactionMode.Compact),
+            _ => 1_000_000,
+            store: store,
+            logger: new ActOnLogLogger(
+                (
+                    "telling readers",
+                    () =>
+                    {
+                        Volatile.Write(ref told, true);
+                        _ = decided.TrySetResult();
+                    }
+                ),
+                ("readers are told once they are", () => decided.TrySetResult())
+            )
+        );
+        h.Loop.IssuedSavesWaitBudget = SaveBudget;
+        var clock = new SaveWaitTestClock();
+        h.Loop.SaveWaitClock = clock;
+        var probe = ProbeStoredTexts(h);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        // A reader that reads the store the moment each notice arrives: what a reader the notice sent back finds.
+        var notices = new System.Collections.Concurrent.ConcurrentQueue<IReadOnlyList<string>>();
+        var settled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var subscription = h.Loop.SubscribeAsync(cts.Token).GetAsyncEnumerator(cts.Token);
+        var registered = subscription.MoveNextAsync();
+        _ = Task.Run(
+            async () =>
+            {
+                for (var more = await registered; more; more = await subscription.MoveNextAsync())
+                {
+                    if (subscription.Current is TranscriptSettledMessage)
+                    {
+                        notices.Enqueue(await StoredTextsAsync(h));
+                        _ = settled.TrySetResult();
+                    }
+                }
+            },
+            cts.Token
+        );
+        try
+        {
+            var run = h.RunAsync("start");
+            await held.Task.WaitAsync(Watchdog);
+            await clock.RunOutAsync(SaveBudget, probe, publishedBefore: 0, cts.Token);
+            (await run.WaitAsync(Watchdog)).IsError.Should().BeFalse();
+
+            // The held write fails after the deadline and the store refuses the retry, so the answer stays queued.
+            _ = heldWrite.TrySetException(new InvalidOperationException("SQLite Error 5: 'database is locked'."));
+            await decided.Task.WaitAsync(Watchdog);
+            Volatile
+                .Read(ref told)
+                .Should()
+                .BeFalse("the answer is still waiting to be saved, so the transcript has not settled");
+            (await StoredTextsAsync(h)).Should().Equal(["start"], "non-vacuity: the answer is not stored");
+
+            // The store recovers and the waiting rows are asked for: the answer is saved, and only then announced.
+            Volatile.Write(ref refusing, false);
+            (await h.Loop.WaitForIssuedSavesWithinBudgetAsync(null, cts.Token)).Should().BeTrue();
+            await settled.Task.WaitAsync(Watchdog);
+
+            notices.Should().ContainSingle().Which.Should().Equal(["start", "answer"]);
+        }
+        finally
+        {
+            _ = heldWrite.TrySetResult();
+            await cts.CancelAsync();
+        }
+    }
+
+    [Fact]
     public async Task CompactMode_ASecondRunOverTheThresholdWithTheOldAnswerHeld_SkipsTheCutWithinTheBudget_AndKeepsRowOrder()
     {
         // A compaction reads the store after waiting for the rows the loop issued. With the first run's answer

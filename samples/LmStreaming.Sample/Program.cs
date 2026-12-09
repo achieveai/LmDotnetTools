@@ -981,8 +981,9 @@ try
         // each agent it builds; eviction is wired into the pool's ThreadRemoved handler further down.
         var transcriptMirror = sp.GetRequiredService<WorkspaceTranscriptMirror>();
         // #1038: Transcript:MaxUnsavedRows is how many rows an agent lets wait for a store that has stopped
-        // answering before it refuses new input. Absent, each agent keeps MultiTurnAgentBase's default. Checked
-        // here so a bad value fails the host at startup, not every conversation's agent as it is built.
+        // answering before it refuses new input. Absent, each agent keeps MultiTurnAgentBase's default. Set on the
+        // root agents built below; every sub-agent, spawned or rebuilt, takes its parent's. Checked here so a bad
+        // value fails the host at startup, not every conversation's agent as it is built.
         var maxUnsavedRows = sp.GetRequiredService<IConfiguration>().GetValue<int?>("Transcript:MaxUnsavedRows");
         if (maxUnsavedRows < 1)
         {

@@ -1978,10 +1978,14 @@ public sealed class SubAgentManager : IAsyncDisposable
 
             if (decision.Mode == ContinuationMode.Restart)
             {
-                state.ResetCompletionIfFinished();
-
                 try
                 {
+                    // A warm child whose store is behind refuses new input (#1038). Refused inside the restart,
+                    // its failure cleanup disposed the loop and every row still waiting to be saved, and the next
+                    // message rebuilt the child from a store missing them. So it is refused here, before the
+                    // restart touches anything: the loop keeps its rows and saves them once the store answers.
+                    (state.Agent as MultiTurnAgentBase)?.ThrowIfRefusingNewInput(message);
+                    state.ResetCompletionIfFinished();
                     await RestartRunAsync(state, message, ct);
                 }
                 finally
@@ -4035,6 +4039,10 @@ public sealed class SubAgentManager : IAsyncDisposable
                     : new ScopedPendingQuestionObserver(PendingQuestionObserver, agentName: spawnName ?? template.Name),
                 // A child works in its parent's sandbox, so its large output is saved to the same place.
                 ToolOutputSpill = (_parentAgent as MultiTurnAgentBase)?.ToolOutputSpill,
+                // A host sets the unsaved-row limit on the agents it builds, which are roots; a child, spawned or
+                // rebuilt here, takes its parent's, so the limit covers the whole tree (#1038).
+                MaxUnsavedRows =
+                    (_parentAgent as MultiTurnAgentBase)?.MaxUnsavedRows ?? MultiTurnAgentBase.DefaultMaxUnsavedRows,
             };
 
             // #635/#638/#644: an add_tools entry that matched no parent tool, a remove_tools entry that
