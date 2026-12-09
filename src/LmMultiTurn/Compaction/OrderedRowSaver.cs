@@ -13,7 +13,8 @@ namespace AchieveAi.LmDotnetTools.LmMultiTurn.Compaction;
 ///     <para>
 ///         A failed row stays first in the queue and every later row waits behind it. Nothing retries on its own
 ///         schedule: the row is tried again when the next row is issued, when compaction loads rows, when a
-///         run waits for the rows, every few seconds while the agent refuses input, and at disposal, where
+///         run waits for the rows, every few seconds while the agent refuses input or owes readers a notice
+///         that the transcript has settled, when an idle sweep finds the row waiting, and at disposal, where
 ///         <see cref="FlushAsync" /> makes up to three attempts 200 ms apart within its budget. One attempt runs
 ///         at a time, so a locked store cannot pile up writers.
 ///     </para>

@@ -155,6 +155,47 @@ public class MultiTurnAgentPoolIdleUnloadTests
     }
 
     [Fact]
+    public async Task KeepsALoop_WhileARowOfItsTranscriptWaitsToBeSaved_AndUnloadsItOnceTheRowIsSaved()
+    {
+        // A finished run can leave a row on its way into a slow store. Unloading disposed the loop with the row
+        // still waiting, which left it a few last attempts and lost it if the store was still down then.
+        const string ThreadId = "thread-unsaved-row";
+        var time = NewClock();
+        var store = new AnswerHoldingStore(new InMemoryConversationStore());
+        await using var pool = CreatePool(
+            time,
+            threadId => new MultiTurnAgentLoop(AnsweringProvider(), new FunctionRegistry(), threadId, store: store)
+            {
+                // The run completes without waiting long for the held answer.
+                IssuedSavesWaitBudget = TimeSpan.FromMilliseconds(50),
+            }
+        );
+        try
+        {
+            var loop = (MultiTurnAgentLoop)pool.GetOrCreateAgent(ThreadId, Mode);
+            await DrainRunAsync(loop, "hi");
+            await WaitUntilInputRetiredAsync(pool, ThreadId);
+            store.Held.IsCompleted.Should().BeTrue("non-vacuity: the answer is held on its way into the store");
+
+            time.Advance(TimeSpan.FromHours(1));
+            (await pool.UnloadIdleAgentsAsync(IdleAfter)).Should().Be(0, "the answer is still waiting to be saved");
+            pool.HasAgent(ThreadId).Should().BeTrue();
+
+            store.Release();
+            await WaitUntilSettledAsync(pool, loop, ThreadId);
+            (await store.LoadMessagesAsync(ThreadId))
+                .Should()
+                .Contain(m => m.Role == nameof(Role.Assistant), "the answer is saved");
+            time.Advance(IdleAfter);
+            (await pool.UnloadIdleAgentsAsync(IdleAfter)).Should().Be(1);
+        }
+        finally
+        {
+            store.Release();
+        }
+    }
+
+    [Fact]
     public async Task KeepsALoop_WhileItsManualCompactionIsSummarizing()
     {
         var time = NewClock();
@@ -1383,6 +1424,66 @@ public class MultiTurnAgentPoolIdleUnloadTests
                 Task.FromResult(ToAsyncEnumerable(new TextMessage { Text = "Done.", Role = Role.Assistant }))
             );
         return provider.Object;
+    }
+
+    /// <summary>Holds every assistant row on its way into <paramref name="inner"/> until <see cref="Release"/>.</summary>
+    private sealed class AnswerHoldingStore(IConversationStore inner) : IConversationStore
+    {
+        private readonly TaskCompletionSource _held = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Completes once an assistant row is being held.</summary>
+        public Task Held => _held.Task;
+
+        public void Release() => _release.TrySetResult();
+
+        public async Task AppendMessagesAsync(
+            string threadId,
+            IReadOnlyList<PersistedMessage> messages,
+            CancellationToken ct = default
+        )
+        {
+            if (messages.Any(m => m.Role == nameof(Role.Assistant)))
+            {
+                _ = _held.TrySetResult();
+                await _release.Task.WaitAsync(ct);
+            }
+
+            await inner.AppendMessagesAsync(threadId, messages, ct);
+        }
+
+        public Task<IReadOnlyList<PersistedMessage>> LoadMessagesAsync(
+            string threadId,
+            CancellationToken ct = default
+        ) => inner.LoadMessagesAsync(threadId, ct);
+
+        public Task ReplaceMessageAsync(
+            string threadId,
+            PersistedMessage replacement,
+            CancellationToken ct = default
+        ) => inner.ReplaceMessageAsync(threadId, replacement, ct);
+
+        public Task SaveMetadataAsync(string threadId, ThreadMetadata metadata, CancellationToken ct = default) =>
+            inner.SaveMetadataAsync(threadId, metadata, ct);
+
+        public Task<ThreadMetadata?> LoadMetadataAsync(string threadId, CancellationToken ct = default) =>
+            inner.LoadMetadataAsync(threadId, ct);
+
+        public Task UpdateMetadataAsync(
+            string threadId,
+            Func<ThreadMetadata?, ThreadMetadata> update,
+            CancellationToken ct = default
+        ) => inner.UpdateMetadataAsync(threadId, update, ct);
+
+        public Task DeleteThreadAsync(string threadId, CancellationToken ct = default) =>
+            inner.DeleteThreadAsync(threadId, ct);
+
+        public Task<IReadOnlyList<ThreadMetadata>> ListThreadsAsync(
+            int limit = 50,
+            int offset = 0,
+            ConversationListOptions? options = null,
+            CancellationToken ct = default
+        ) => inner.ListThreadsAsync(limit, offset, options, ct);
     }
 
     /// <summary>A summary model that never answers: it only unwinds on cancellation.</summary>

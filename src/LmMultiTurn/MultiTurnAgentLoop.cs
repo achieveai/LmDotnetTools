@@ -5132,7 +5132,9 @@ public sealed class MultiTurnAgentLoop
     /// Whether this loop, or any sub-agent under it, holds work that only this process can finish: work
     /// of its own (<see cref="HasOwnLiveWork"/>), or a sub-agent that is queued or running (see
     /// <see cref="SubAgentManager.HasLiveWorkAsync"/>). Freeing the loop would lose that work, because its
-    /// runtime half is not persisted (#830). A disposed loop holds nothing.
+    /// runtime half is not persisted (#830). A disposed loop holds nothing. Rows still waiting to be saved are
+    /// asked for again here: on an idle loop nothing else retries a row the store refused, so the loop would
+    /// stay loaded for it long after the store recovered.
     /// </summary>
     public async ValueTask<bool> HasLiveWorkAsync(CancellationToken ct = default)
     {
@@ -5141,30 +5143,39 @@ public sealed class MultiTurnAgentLoop
             return false;
         }
 
+        if (HasUnsavedRows)
+        {
+            AskForUnsavedRows();
+            return true;
+        }
+
         return HasOwnLiveWork || (SubAgentManager is { } manager && await manager.HasLiveWorkAsync(ct));
     }
 
     /// <summary>
     /// Whether this loop itself, not counting its sub-agents, holds work that only this process can
     /// finish (#830): a deferred tool call (a parked <c>Wait</c>, an unanswered <c>AskUserQuestion</c>);
-    /// and, while the run loop is alive and not frozen, an armed <c>Wait</c>, whose trigger would be
+    /// while the run loop is alive and not frozen, an armed <c>Wait</c>, whose trigger would be
     /// cancelled with the loop, a turn it still owes (a queued input, or a resolved call's continuation),
     /// an operator's manual compaction that is queued or running until its result is saved (no run id
-    /// marks it, #869), or a run in progress. Synchronous, so the pool can read it under its per-thread lock.
+    /// marks it, #869), or a run in progress; and a transcript row still waiting to be saved, which freeing
+    /// the loop would leave to disposal's last few attempts, and lose if the store were still down then.
+    /// Synchronous, so the pool can read it under its per-thread lock.
     /// </summary>
     /// <remarks>
     /// <para>
-    /// A frozen loop runs none of the latter until it is unfrozen, and the host that froze it (the review
-    /// slot reaper) is done with it. A loop whose run loop has ended (it failed) never runs them. Counting
-    /// them would keep either loaded for ever. Unloaded, it comes back running, unfrozen, and without that
-    /// owed turn, as after a host restart.
+    /// A frozen loop runs none of the run-loop work until it is unfrozen, and the host that froze it (the
+    /// review slot reaper) is done with it. A loop whose run loop has ended (it failed) never runs it.
+    /// Counting it would keep either loaded for ever. Unloaded, it comes back running, unfrozen, and without
+    /// that owed turn, as after a host restart. A waiting row counts either way: it is saved whether or not
+    /// the loop runs.
     /// </para>
     /// <para>
     /// The reads follow the order work moves in: a wait delivers into the input queue or a deferred call,
-    /// a deferred call resolves into a queued continuation, and input or a continuation becomes a run. So
-    /// work that moves on between two reads is caught by the later one. A manual compaction needs no place
-    /// in that order: it reads as live from its request until its result is saved, and a run that claims
-    /// it keeps its run id throughout.
+    /// a deferred call resolves into a queued continuation, input or a continuation becomes a run, and a run
+    /// leaves rows that outlive it. So work that moves on between two reads is caught by the later one. A
+    /// manual compaction needs no place in that order: it reads as live from its request until its result
+    /// is saved, and a run that claims it keeps its run id throughout.
     /// </para>
     /// </remarks>
     public bool HasOwnLiveWork
@@ -5183,13 +5194,14 @@ public sealed class MultiTurnAgentLoop
 
             if (!IsRunning || IsFrozen)
             {
-                return false;
+                return HasUnsavedRows;
             }
 
             return _triggerRuntime?.HasPendingWaits == true
                 || HasPendingLoopWork
                 || _compaction is { IsManualActive: true }
-                || CurrentRunId != null;
+                || CurrentRunId != null
+                || HasUnsavedRows;
         }
     }
 

@@ -6271,9 +6271,11 @@ public sealed class SubAgentManager : IAsyncDisposable
         {
             // Read under the claim, so no new run can add work in between. A finished child should hold
             // no deferred call (the monitor keeps a child with one Running), but freeing one that did would
-            // drop the call without a trace, so this does not rely on that. A loop with sub-agents of its
-            // own keeps them: its rebuilt loop would start without them. So does one without a store: its
-            // history lives only in the loop, and the rebuild would start from nothing.
+            // drop the call without a trace, so this does not rely on that. Nor is one freed while a row of
+            // its transcript waits to be saved: the dispose below gives that row a few last attempts, then its
+            // store goes too. A loop with sub-agents of its own keeps them: its rebuilt loop would start without
+            // them. So does one without a store: its history lives only in the loop, and the rebuild would start
+            // from nothing.
             if (
                 state.Store is null
                 || !ReferenceEquals(state.Agent, loop)
