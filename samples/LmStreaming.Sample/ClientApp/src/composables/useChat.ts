@@ -221,6 +221,12 @@ export function useChat(options: UseChatOptions = {}) {
   const isLoading = ref(false); // Stream is active (receiving messages)
   const isSending = ref(false); // Message send is in progress
   const error = ref<string | null>(null);
+  /**
+   * The banner the last store-behind refusal put up (#1038). While `error` still shows it, it is the
+   * user's only record of the prompt that refusal dropped, so only the user's next send or a
+   * conversation switch clears it: not a run that ends cleanly, nor the recovery of a dropped stream.
+   */
+  let refusalBanner: string | null = null;
   const usage = ref<UsageMessage | null>(null);
   const cumulativeUsage = ref({
     promptTokens: 0,
@@ -891,7 +897,8 @@ export function useChat(options: UseChatOptions = {}) {
     // If the run ended with an error, add an error message to the chat and
     // surface it on the banner so users see a clear failure state. On a clean
     // completion, clear any stale banner left over from a prior failed run so
-    // it doesn't persist across turns.
+    // it doesn't persist across turns. A store-behind refusal's banner is not
+    // stale: it stays until the user's next send (see `refusalBanner`).
     if (isError && errorMessage) {
       const errorId = `error-${completedRunId}`;
       const errorMsg: InternalChatMessage = {
@@ -911,7 +918,7 @@ export function useChat(options: UseChatOptions = {}) {
       messageIndex.value.set(errorId, errorMsg);
       messageOrder.value.push(errorId);
       error.value = errorMessage;
-    } else {
+    } else if (error.value !== refusalBanner) {
       error.value = null;
     }
 
@@ -1470,8 +1477,9 @@ export function useChat(options: UseChatOptions = {}) {
       parkDroppedSocketClose(closeActiveConnection({ deliberate: false }));
       // The transport may have surfaced "closed unexpectedly" moments ago; a drop we are actively
       // recovering from is not a user-facing failure. If recovery gives up, reportFailure replaces
-      // this with one actionable message.
-      error.value = null;
+      // this with one actionable message. A store-behind refusal's banner stays: the drop says nothing
+      // about the prompt it dropped.
+      if (error.value !== refusalBanner) error.value = null;
     }
 
     // The socket id doubles as the DROP id: the guard above lets one socket report at most one drop,
@@ -1495,6 +1503,7 @@ export function useChat(options: UseChatOptions = {}) {
    */
   function refuseSend(socketState: StreamSocketState, message: string, clientMessageId: string | undefined): void {
     error.value = message;
+    refusalBanner = message;
     if (clientMessageId === undefined) {
       log.warn('A store-behind refusal named no prompt; the pending queue is left as it is');
     } else {
