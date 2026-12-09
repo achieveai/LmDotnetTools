@@ -44,7 +44,9 @@ except ImportError:  # Windows, where only the tests run
     fcntl = None
 
 HOME = Path(__file__).resolve().parent.parent  # the install this copy runs from (Nova's)
-ROOT = Path(os.environ.get("REVIEWD_ROOT", HOME.parent))
+# An empty REVIEWD_ROOT is unset, as in judge-tick.sh, keepalive.sh and ReviewBatch.ResolveSlowFilePath: Path("") is
+# the working directory, where no reader looks for ADMISSION-SLOW.
+ROOT = Path(os.environ.get("REVIEWD_ROOT") or HOME.parent)
 NO_PROGRESS = datetime.timedelta(hours=2)
 NO_PICK = datetime.timedelta(minutes=50)
 # Keep-alive picks within 10 minutes of a finished selection; give it that long before calling a pick missing.
@@ -81,7 +83,9 @@ NO_REVIEWS = datetime.timedelta(hours=1)
 STALL_KEY = "fleet:no-reviews:"
 HOST_LOG_TAIL = 2 * 2**20
 # Fleet slow mode. Every store shares one ADO and one Bluebird quota. While they answer 429/503, each batch starts a
-# new review only when none of its own runs (ReviewBatch reads this file), and keep-alive does not pick.
+# new review only when none of its own runs (ReviewBatch reads this file), and keep-alive does not pick. Both readers
+# find it by this rule too (ReviewBatch.ResolveSlowFilePath, keepalive.sh): REVIEWD_SLOW_FILE, else $REVIEWD_ROOT/,
+# else the default root's, each read where it runs.
 SLOW_FILE = Path(os.environ.get("REVIEWD_SLOW_FILE") or ROOT / "ADMISSION-SLOW")
 SLOW_FOR = datetime.timedelta(minutes=30)
 THROTTLED = 3
@@ -94,6 +98,14 @@ GATEWAY = "lmdotnettools-gateway-gateway-1"
 GATEWAY_TAILS = (10000, 50000)
 # Per read: both reads fit reviewd-throttle.service's TimeoutStartSec=3min.
 GATEWAY_TIMEOUT = 60
+# The longest gateway line read, in characters. Its rows are short JSON; a longer line is one line that is not a row.
+GATEWAY_LINE = 2**20
+# What a failed read says of docker's own error, by how the run's last line starts (docker prints it after the log),
+# first match wins. Only this fixed text is logged, never the line: a gateway line can name a destination, which can
+# carry credentials. A bare "Error:" says nothing, since the gateway's own error starts so too.
+DOCKER_ERRORS = (("Error response from daemon: No such container", "docker: no such container"),
+                 ("Error response from daemon:", "docker: the daemon refused the request"),
+                 ("Cannot connect to the Docker daemon", "docker: cannot connect to the daemon"))
 
 
 def ts(value):
@@ -189,24 +201,35 @@ class Probe:
         """read(lines) over the gateway's last tail log lines as docker prints them, so no tail is held in memory.
         `docker logs --since` reads the whole unrotated log from its start (over a minute). Docker's stderr shares the
         pipe: --tail counts the lines of both streams, so both are read and counted, and nothing is spooled. (The
-        gateway has no TTY and wrote no stderr in 24 h in December 2026; with a TTY docker prints one stream.) A run
-        that times out or exits nonzero raises, whatever it printed first: part of a log is no evidence either way. Its
-        error carries the first line that is not a log row (one not starting with "{"), such as docker's own error."""
-        expired, other = threading.Event(), []
-        with subprocess.Popen(["docker", "logs", "--tail", str(tail), GATEWAY], stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace") as proc:
+        gateway has no TTY and wrote no stderr in 24 h in December 2026; with a TTY docker prints one stream.) A line
+        longer than GATEWAY_LINE reaches read as one blank line, and the rest of it is skipped unread, so a stream with
+        no newline is never held whole. A run that times out or exits nonzero raises, whatever it printed first: part of
+        a log is no evidence either way. Its error names the exit status and, when the last line starts as one of
+        docker's own errors does, that error's fixed text (DOCKER_ERRORS). It never carries a line it read: Nova's
+        gateway prints lines that are not JSON, and one can name a destination, which can carry credentials."""
+        command = ["docker", "logs", "--tail", str(tail), GATEWAY]
+        expired, said = threading.Event(), [None]
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                              errors="replace") as proc:
 
             def lines():
-                for line in proc.stdout:
-                    if not other and not line.startswith("{") and line.strip():
-                        other.append(line.strip()[:300])
+                while line := proc.stdout.readline(GATEWAY_LINE):
+                    if not line.isspace():
+                        said[0] = next((text for start, text in DOCKER_ERRORS if line.startswith(start)), None)
+                    if len(line) == GATEWAY_LINE and not line.endswith("\n"):
+                        line = "\n"
+                        while (rest := proc.stdout.readline(GATEWAY_LINE)) and not rest.endswith("\n"):
+                            pass
                     yield line
 
             def kill():
                 expired.set()
                 proc.kill()
-            timer = threading.Timer(GATEWAY_TIMEOUT, kill)
+            timer = None
             try:
+                # Built inside the try: a SIGTERM (a SystemExit) while it is built still kills docker. Outside it,
+                # Popen's exit would wait on a hung docker with no watchdog.
+                timer = threading.Timer(GATEWAY_TIMEOUT, kill)
                 timer.start()
                 result = read(lines())
                 proc.wait()
@@ -214,11 +237,12 @@ class Probe:
                 proc.kill()
                 raise
             finally:
-                timer.cancel()
+                if timer is not None:
+                    timer.cancel()
             if expired.is_set():
-                raise subprocess.TimeoutExpired(proc.args, GATEWAY_TIMEOUT)
+                raise subprocess.TimeoutExpired(command, GATEWAY_TIMEOUT)
             if proc.returncode != 0:
-                raise subprocess.CalledProcessError(proc.returncode, proc.args, stderr=other[0] if other else None)
+                raise subprocess.CalledProcessError(proc.returncode, command, stderr=said[0])
             return result
 
 
@@ -786,18 +810,42 @@ def slow_until(path=None):
         return None
 
 
+# A list while publish makes its staging file, None otherwise: a stop signal that arrives then waits in it (stopped).
+held = None
+
+
 def publish(path, text):
-    """Replaces path with text in one step, through a staging file of this run's own in the same directory: a reader
-    sees the old file or the new one, and two runs never write the same staging file."""
-    handle, staging = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    """Replaces path with text in one step, through a staging file this run makes beside it, <flag name>.<random>.tmp.
+    mkstemp creates it exclusively, so it never takes a name that exists when staging starts, another store's flag
+    included; a flag that is configured but not yet written has no such guard. A reader sees the old file or the new
+    one, and two runs never write the same staging file. On an error or a stop, publish removes its own staging file,
+    best effort: a close or unlink that fails is ignored, so the original error is the one raised, and the file stays.
+    A SIGTERM that arrives while mkstemp makes the file waits until publish holds its name. A Ctrl-C (SIGINT, which is
+    not held) in that window, or a SIGKILL anywhere, can still leave the file. publish deletes no other file: there is
+    no sweep that could take a flag or follow a link."""
+    global held
+    handle = staging = None
     try:
+        held = []
+        try:
+            handle, staging = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+        finally:
+            signals, held = held, None
+            if signals:
+                raise SystemExit(128 + signals[0])
         with os.fdopen(handle, "w", encoding="utf-8") as out:
+            handle = None
             out.write(text)
         os.chmod(staging, 0o644)
         os.replace(staging, path)
     except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(staging)
+        # Best effort, so the original error stays the one raised. Closed first: Windows deletes no file still open.
+        if handle is not None:
+            with contextlib.suppress(OSError):
+                os.close(handle)
+        if staging is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(staging)
         raise
 
 
@@ -837,6 +885,9 @@ def check(now, probe, root=None):
 
 
 def stopped(signum, frame):
+    if held is not None:
+        held.append(signum)  # publish raises it once it holds its staging file's name
+        return
     raise SystemExit(128 + signum)
 
 
@@ -875,7 +926,8 @@ def main(argv):
     if command == "check":
         return check(now, probe)
     if command == "throttle":
-        # systemd stops a run with SIGTERM. As SystemExit it unwinds through publish, which removes its staging file.
+        # systemd stops a run with SIGTERM. As SystemExit it unwinds through publish, which removes its staging file,
+        # best effort (one that arrives while mkstemp makes it waits until publish holds its name).
         previous = signal.signal(signal.SIGTERM, stopped)
         try:
             return throttle_run(argv, now, probe)

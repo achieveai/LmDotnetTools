@@ -1,6 +1,7 @@
 extern alias Reviewd;
 
 using System.Text.Json.Nodes;
+using AchieveAi.LmDotnetTools.Misc.Storage;
 using AchieveAi.LmDotnetTools.Sandbox;
 using CodeReviewDaemon.Sample.Agents;
 using CodeReviewDaemon.Sample.Tests.Infrastructure;
@@ -371,6 +372,162 @@ public sealed class ReviewdOperatorOutputTests : IDisposable
                     line.Contains($"{name}#101/slot6: verified review at verify-completed has no archive commit")
                 );
             resets.Should().BeEmpty();
+        }
+        finally
+        {
+            ReviewdSqlitePools.Clear(database);
+            File.Delete(database);
+        }
+    }
+
+    // The runner refuses a PR whose bound conversation an access-enforcing host no longer lists, and names this command.
+    // It clears the binding only while it names the given conversation and prints whether it did, so a mistyped
+    // conversation or a binding that moved on is left alone, and a repeat removes nothing. A database that does not
+    // exist is an error, not a new empty one.
+    [Fact]
+    public async Task Unbind_thread_clears_a_binding_only_while_it_names_the_given_conversation()
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"reviewd-unbind-{Guid.NewGuid():N}.db");
+        var repo = PrCommands.ParseRepo(Nova);
+        using var config = new ReviewdConfig(new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build());
+        async Task<JsonObject> UnbindAsync(string thread, string db)
+        {
+            _out.GetStringBuilder().Clear();
+            (
+                await PrCommands.RunAsync(
+                    CliOptions.Parse([
+                        "pr",
+                        "unbind-thread",
+                        "--repo",
+                        Nova,
+                        "--pr",
+                        "17",
+                        "--thread",
+                        thread,
+                        "--db",
+                        db,
+                    ]),
+                    config,
+                    CancellationToken.None
+                )
+            )
+                .Should()
+                .Be(0);
+            return JsonNode.Parse(LastLine(_out))!.AsObject();
+        }
+        try
+        {
+            await PrThreadBindings.SetAsync(database, repo, "17", "gone", CancellationToken.None);
+
+            // The removal marks the PR cleared, so the runner starts a new conversation for it (not one found by its
+            // title). A command that removes nothing marks nothing.
+            async Task<string?> ClearedAsync()
+            {
+                using var connection = PrThreadBindings.Connection(database);
+                return await new SqliteKvStore(connection).GetAsync<string>(PrThreadBindings.ClearedKey(repo, "17"));
+            }
+
+            var mistyped = await UnbindAsync("other", database);
+            mistyped["removed"]!.GetValue<bool>().Should().BeFalse();
+            (await PrThreadBindings.GetAsync(database, repo, "17", CancellationToken.None)).Should().Be("gone");
+            (await ClearedAsync()).Should().BeNull();
+
+            var cleared = await UnbindAsync("gone", database);
+            cleared
+                .ToJsonString()
+                .Should()
+                .Be($$"""{"repository":"{{repo.DisplayName}}","prId":"17","threadId":"gone","removed":true}""");
+            (await PrThreadBindings.GetAsync(database, repo, "17", CancellationToken.None)).Should().BeNull();
+            (await ClearedAsync()).Should().Be("gone");
+            (await UnbindAsync("gone", database))["removed"]!.GetValue<bool>().Should().BeFalse();
+            // The help an operator reads warns that only a removal marks the PR, and that the mark is permanent.
+            var help = CliOptions.HelpFor(CliOptions.Parse(["pr", "unbind-thread", "--help"]).Command);
+            string.Join(' ', help.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+                .Should()
+                .Contain(
+                    "Only an unbind that prints removed: true marks the PR, which permanently stops this database "
+                        + "adopting a conversation by its title for this PR"
+                );
+
+            var missing = Path.Combine(Path.GetTempPath(), $"reviewd-unbind-missing-{Guid.NewGuid():N}.db");
+            var unbindMissing = () => UnbindAsync("gone", missing);
+            _ = await unbindMissing.Should().ThrowAsync<SqliteException>();
+            File.Exists(missing).Should().BeFalse();
+        }
+        finally
+        {
+            ReviewdSqlitePools.Clear(database);
+            File.Delete(database);
+        }
+    }
+
+    // The binding's removal and the PR's cleared mark are one write. When the mark cannot be written (a trigger aborts
+    // it), the command fails with SQLite's error and changes nothing: the binding still names the conversation and the
+    // PR is not marked. Once the fault is gone, the same command makes both changes together.
+    [Fact]
+    public async Task Unbind_thread_removes_the_binding_only_together_with_the_cleared_mark()
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"reviewd-unbind-atomic-{Guid.NewGuid():N}.db");
+        var repo = PrCommands.ParseRepo(Nova);
+        var clearedKey = PrThreadBindings.ClearedKey(repo, "17");
+        using var config = new ReviewdConfig(new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build());
+        Task<int> UnbindAsync() =>
+            PrCommands.RunAsync(
+                CliOptions.Parse([
+                    "pr",
+                    "unbind-thread",
+                    "--repo",
+                    Nova,
+                    "--pr",
+                    "17",
+                    "--thread",
+                    "gone",
+                    "--db",
+                    database,
+                ]),
+                config,
+                CancellationToken.None
+            );
+        async Task ExecuteAsync(string sql)
+        {
+            using var connection = PrThreadBindings.Connection(database);
+            using var command = connection.CreateCommand();
+            command.CommandText = sql;
+            _ = await command.ExecuteNonQueryAsync();
+        }
+        async Task<string?> ClearedAsync()
+        {
+            using var connection = PrThreadBindings.Connection(database);
+            return await new SqliteKvStore(connection).GetAsync<string>(clearedKey);
+        }
+        try
+        {
+            await PrThreadBindings.SetAsync(database, repo, "17", "gone", CancellationToken.None);
+            foreach (var operation in new[] { "INSERT", "UPDATE" })
+            {
+                await ExecuteAsync(
+                    $"CREATE TRIGGER fail_mark_{operation} BEFORE {operation} ON cache WHEN NEW.key = '{clearedKey}' "
+                        + "BEGIN SELECT RAISE(ABORT, 'cleared mark write failed'); END"
+                );
+            }
+
+            _ = await FluentActions
+                .Awaiting(UnbindAsync)
+                .Should()
+                .ThrowAsync<SqliteException>()
+                .WithMessage("*cleared mark write failed*");
+            (await PrThreadBindings.GetAsync(database, repo, "17", CancellationToken.None)).Should().Be("gone");
+            (await ClearedAsync()).Should().BeNull();
+
+            foreach (var operation in new[] { "INSERT", "UPDATE" })
+            {
+                await ExecuteAsync($"DROP TRIGGER fail_mark_{operation}");
+            }
+            _out.GetStringBuilder().Clear();
+            (await UnbindAsync()).Should().Be(0);
+            JsonNode.Parse(LastLine(_out))!["removed"]!.GetValue<bool>().Should().BeTrue();
+            (await PrThreadBindings.GetAsync(database, repo, "17", CancellationToken.None)).Should().BeNull();
+            (await ClearedAsync()).Should().Be("gone");
         }
         finally
         {

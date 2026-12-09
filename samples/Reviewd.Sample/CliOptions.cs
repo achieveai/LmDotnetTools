@@ -140,6 +140,7 @@ internal sealed class CliOptions
             "merge resolve" => ["request", "db", "session", "workspace", "provider", "execute"],
             "merge push" => ["request", "db", "session", "workspace", "provider", "result", "execute"],
             "pr bind-thread" => ["repo", "pr", "thread", "db"],
+            "pr unbind-thread" => ["repo", "pr", "thread", "db"],
             "judge run" =>
             [
                 "repo",
@@ -359,7 +360,7 @@ internal sealed class CliOptions
         {
             _ = PrCommands.ParseRepos(result);
         }
-        if (command == "pr bind-thread")
+        if (command is "pr bind-thread" or "pr unbind-thread")
         {
             _ = result.Required("pr");
             _ = result.Required("thread");
@@ -392,7 +393,13 @@ internal sealed class CliOptions
             _ = ReviewSlots(result);
         }
         if (
-            command is "pr bind-thread" or "agent start" or "review run" or "judge run" or "judge close"
+            command
+                is "pr bind-thread"
+                    or "pr unbind-thread"
+                    or "agent start"
+                    or "review run"
+                    or "judge run"
+                    or "judge close"
             && result.Has("pr")
         )
         {
@@ -637,6 +644,10 @@ internal sealed class CliOptions
         pr pick  (--repo <org/project/repo> | --repos <comma-separated-repos>) [--db <path>] [--max-age-hours <positive-integer>]
                  [--selection-out <file>]   (writes a review batch selection: all picked PRs, lanes 0-5)
         pr bind-thread --repo <org/project/repo> --pr <id> --thread <conversation-id> [--db <path>]
+        pr unbind-thread --repo <org/project/repo> --pr <id> --thread <conversation-id> [--db <path>]
+                 (clears the binding only while it names that conversation; prints whether it did. Only an unbind
+                 that prints removed: true marks the PR, which permanently stops this database adopting a
+                 conversation by its title for this PR)
         auth serve [--listen <url>] [--callback <gateway-reachable-url>]
         auth run [--listen <url>] [--callback <gateway-reachable-url>] -- <local-program> [args...]
         sandbox create --workspace <logical-leaf> --callback <gateway-reachable-url> [--marketplaces <csv>]

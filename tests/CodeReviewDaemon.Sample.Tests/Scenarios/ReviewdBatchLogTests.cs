@@ -249,6 +249,156 @@ public sealed class ReviewdBatchLogTests : IDisposable
         batch.Runs.Should().BeEquivalentTo(["1:fresh", "2:fresh", "5:fresh"]);
     }
 
+    // doctor.py throttle writes slow mode to $REVIEWD_ROOT/ADMISSION-SLOW when REVIEWD_ROOT is set, so the batch reads
+    // it there too; REVIEWD_SLOW_FILE still comes first. Read anywhere else, slow mode is on and no batch sees it.
+    // doctor_test.py and ops-scripts.test.sh hold doctor.py and keep-alive to the same rule.
+    [Fact]
+    public void The_batch_reads_slow_mode_under_REVIEWD_ROOT_where_doctor_writes_it()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"reviewd-root-{Guid.NewGuid():N}");
+        var profile = Path.Combine(root, "profile");
+        Directory.CreateDirectory(root);
+        try
+        {
+            var path = ReviewBatch.ResolveSlowFilePath(Variables(("REVIEWD_ROOT", root)), profile);
+
+            path.Should().Be(Path.Combine(root, "ADMISSION-SLOW"));
+            File.WriteAllText(path, "2026-10-21T12:30:00Z\t3 upstream 429/503 (ADO 2, Bluebird 1)\n");
+            ReviewBatch.SlowUntil(path).Should().Be(new DateTimeOffset(2026, 10, 21, 12, 30, 0, TimeSpan.Zero));
+            var own = Path.Combine(root, "own");
+            ReviewBatch
+                .ResolveSlowFilePath(Variables(("REVIEWD_SLOW_FILE", own), ("REVIEWD_ROOT", root)), profile)
+                .Should()
+                .Be(own);
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    // Without REVIEWD_ROOT, or with an empty one as in the scripts, the batch reads the default root's file, as it did
+    // before REVIEWD_ROOT counted: Nova's installs live there.
+    [Fact]
+    public void The_batch_reads_slow_mode_from_the_default_root_without_REVIEWD_ROOT()
+    {
+        var profile = Path.Combine(Path.GetTempPath(), "profile");
+        var expected = Path.Combine(profile, ".local", "share", "lmdotnettools-review-daemon", "ADMISSION-SLOW");
+
+        ReviewBatch.ResolveSlowFilePath(Variables(), profile).Should().Be(expected);
+        ReviewBatch
+            .ResolveSlowFilePath(Variables(("REVIEWD_ROOT", ""), ("REVIEWD_SLOW_FILE", "")), profile)
+            .Should()
+            .Be(expected);
+    }
+
+    private static Func<string, string?> Variables(params (string Name, string Value)[] variables) =>
+        name => variables.FirstOrDefault(variable => variable.Name == name).Value;
+
+    // The batch as RunBatchAsync wires it, given variables instead of the process's: REVIEWD_ROOT names a root that is
+    // not the default one, holding an active flag the test writes by hand in doctor.py's format (doctor.py does not
+    // run). Of two free slots one pass starts one new PR, and the other waits while it runs. Read anywhere else, the
+    // flag is missed and both start at once.
+    [Fact]
+    public async Task A_batch_under_REVIEWD_ROOT_starts_one_new_pr_while_doctors_flag_there_is_on()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"reviewd-root-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var batch = new BatchFixture(0, 1);
+            batch.WatchDelay = batch.LiveTick;
+            batch.SlowModeEnvironment = Variables(("REVIEWD_ROOT", root));
+            batch.Select(BatchFixture.Lanes(0, 1), (BatchFixture.Repo, "1", 'a'), (BatchFixture.Repo, "2", 'a'));
+            var until = batch.Now.AddMinutes(30);
+            File.WriteAllText(
+                Path.Combine(root, "ADMISSION-SLOW"),
+                until.UtcDateTime.ToString(
+                    "yyyy-MM-dd'T'HH:mm:ss'Z'",
+                    System.Globalization.CultureInfo.InvariantCulture
+                ) + "\t3 upstream 429/503 (ADO 2, Bluebird 1)\n"
+            );
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            batch.OnRunPrAsync = _ => release.Task;
+            int Started()
+            {
+                lock (batch.Runs)
+                {
+                    return batch.Runs.Count;
+                }
+            }
+
+            var schedule = batch.RunLiveAsync();
+            var passed = false;
+            try
+            {
+                await batch.UntilAsync(() => Started() >= 1);
+                await batch.AfterTicks(8);
+                Started().Should().Be(1, "a slowed batch starts a new PR only while none of its reviews runs");
+                release.SetResult();
+                await batch.UntilAsync(() => Started() == 2);
+                passed = true;
+            }
+            finally
+            {
+                // Stopped and joined, with no time limit, before the fixture deletes its database, whatever happened
+                // above. After a failure above, an error from the join is dropped: that failure stays the reported one.
+                _ = release.TrySetResult();
+                batch.Cancellation.Cancel();
+                try
+                {
+                    await schedule;
+                }
+                catch (Exception) when (!passed) { }
+            }
+
+            batch.Runs.Should().BeEquivalentTo(["1:fresh", "2:fresh"]);
+            Count(_out.ToString(), $"Upstream slow mode until {until:u}").Should().Be(1);
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    // The batch reads the slow-mode file as doctor.py and keep-alive do: UTF-8 only, with or without a byte order mark.
+    // A file they read as no slow mode, with malformed bytes or in UTF-16, is none for the batch too, never a time.
+    [Fact]
+    public void The_batch_reads_a_slow_mode_file_only_as_utf8_as_doctor_and_keep_alive_do()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"reviewd-slow-{Guid.NewGuid():N}");
+        const string line = "2026-10-21T12:30:00Z\t3 upstream 429/503 (ADO 2, Bluebird 1)\n";
+        var until = new DateTimeOffset(2026, 10, 21, 12, 30, 0, TimeSpan.Zero);
+        var utf8 = System.Text.Encoding.UTF8;
+        var utf16 = System.Text.Encoding.Unicode;
+        var utf16BigEndian = System.Text.Encoding.BigEndianUnicode;
+        try
+        {
+            foreach (
+                var (name, bytes, expected) in new (string, byte[], DateTimeOffset?)[]
+                {
+                    ("UTF-8", utf8.GetBytes(line), until),
+                    ("UTF-8 with a byte order mark", [.. utf8.Preamble, .. utf8.GetBytes(line)], until),
+                    (
+                        "malformed bytes after the tab",
+                        [.. utf8.GetBytes("2026-10-21T12:30:00Z\t3 upstream "), 0xFF, 0xC3, 0x28, (byte)'\n'],
+                        null
+                    ),
+                    ("UTF-16", [.. utf16.Preamble, .. utf16.GetBytes(line)], null),
+                    ("UTF-16 big-endian", [.. utf16BigEndian.Preamble, .. utf16BigEndian.GetBytes(line)], null),
+                }
+            )
+            {
+                File.WriteAllBytes(path, bytes);
+                ReviewBatch.SlowUntil(path).Should().Be(expected, name);
+            }
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     // A lock file this user cannot open yet is retried like a lease another batch holds: once per distinct error,
     // and scheduling starts only once the lease is held. Cancellation still ends the wait.
     [Fact]
