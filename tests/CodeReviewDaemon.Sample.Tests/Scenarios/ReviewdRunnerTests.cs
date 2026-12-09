@@ -2695,6 +2695,34 @@ public sealed class ReviewdRunnerTests
         batch.Entries().Should().OnlyContain(entry => entry["status"]!.GetValue<string>() == "verified");
     }
 
+    // ADMISSION-SLOW as doctor.py throttle writes it names when slow mode ends; a missing or unreadable file is none.
+    [Theory]
+    [InlineData("2026-12-02T23:13:02Z\t3 upstream 429/503 (dev.azure.com)\n", "2026-12-02T23:13:02Z")]
+    [InlineData("2026-12-02T23:13:02+01:00\n", "2026-12-02T22:13:02Z")]
+    [InlineData("garbage\t3 upstream 429/503 (dev.azure.com)\n", null)]
+    [InlineData("", null)]
+    [InlineData(null, null)]
+    public void Slow_mode_file_names_its_end_or_nothing(string? text, string? end)
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"reviewd-slow-{Guid.NewGuid():N}");
+        try
+        {
+            if (text is not null)
+            {
+                File.WriteAllText(path, text);
+            }
+
+            ReviewBatch
+                .SlowUntil(path)
+                .Should()
+                .Be(end is null ? null : DateTimeOffset.Parse(end, CultureInfo.InvariantCulture));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     // #952: a PR kept the slot it ran on before, and waited up to 2 hours when another PR held that slot.
     [Fact]
     public async Task Batch_starts_a_pr_on_a_free_slot_when_its_earlier_slot_is_busy()
@@ -3280,6 +3308,18 @@ public sealed class ReviewdRunnerTests
         public const string Repo = "org/project/Nova";
         private readonly ReviewdConfig _config = new(new ConfigurationBuilder().Build());
         private readonly string _database = Path.Combine(Path.GetTempPath(), $"reviewd-batch-{Guid.NewGuid():N}.db");
+
+        // The batch's slow-mode file (ReviewBatch.SlowFilePath); absent until a test throttles the batch.
+        public string SlowFile { get; } = Path.Combine(Path.GetTempPath(), $"reviewd-slow-{Guid.NewGuid():N}");
+
+        // Throttles the batch as doctor.py throttle does, until the given time.
+        public void SlowUntil(DateTimeOffset until) =>
+            File.WriteAllText(
+                SlowFile,
+                until.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture)
+                    + "\t3 upstream 429/503 (dev.azure.com)\n"
+            );
+
         private string _selection;
         private long _seconds = 1_700_000_000;
         public CancellationTokenSource Cancellation { get; private set; } = new();
@@ -3547,6 +3587,7 @@ public sealed class ReviewdRunnerTests
                     }
                 },
                 () => DateTimeOffset.FromUnixTimeSeconds(_seconds),
+                SlowFile,
                 untilIdle,
                 Cancellation.Token
             );
@@ -3689,7 +3730,7 @@ public sealed class ReviewdRunnerTests
             _config.Dispose();
             ReviewdSqlitePools.Clear(_database);
             // A read-only connection that closes last cannot checkpoint, so a WAL database can leave its sidecars.
-            foreach (var file in new[] { _database, _database + "-wal", _database + "-shm" })
+            foreach (var file in new[] { _database, _database + "-wal", _database + "-shm", SlowFile })
             {
                 File.Delete(file);
             }

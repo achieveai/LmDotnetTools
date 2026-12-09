@@ -46,9 +46,23 @@ exec 8>&-
 # upper-case hex, as the batch computes it). Starting any review clears the stamp. So the batch log's last
 # scheduling line must say finished (the newest rotated log is read too, since a daily copytruncate empties the
 # live one), and a queue must be idle on this very selection: one the batch has not merged yet counts as
-# running. An empty selection counts as finished.
-state=$(python3 -I - "$DB" "$SEL" "$LOGS" << 'PY'
-import glob, hashlib, json, os, re, sqlite3, sys
+# running. An empty selection counts as finished. In fleet slow mode (doctor.py throttle) a finished selection
+# reports the mode's end instead, so nothing picks: a pick calls ADO, and ADO or Bluebird is answering 429/503.
+state=$(python3 -I - "$DB" "$SEL" "$LOGS" "${REVIEWD_SLOW_FILE:-$(dirname "$REVIEWD_HOME")/ADMISSION-SLOW}" << 'PY'
+import datetime, glob, hashlib, json, os, re, sqlite3, sys
+def finished():
+    # A byte order mark is allowed; a file that is not UTF-8 (a ValueError) is no slow mode. A naive end is UTC.
+    try:
+        with open(sys.argv[4], encoding="utf-8-sig") as file:
+            end = datetime.datetime.fromisoformat(file.read().split("\t", 1)[0].strip().replace("Z", "+00:00"))
+        end = end if end.tzinfo else end.replace(tzinfo=datetime.timezone.utc)
+    except (OSError, ValueError):
+        end = None
+    if end and end > datetime.datetime.now(datetime.timezone.utc):
+        print(f"upstream slow mode until {end.astimezone(datetime.timezone.utc):%Y-%m-%dT%H:%M:%SZ}")
+    else:
+        print("finished")
+    sys.exit()
 try:
     activity = re.compile(r"^(Batch scheduling finished|\S.* #\d+: (prepare|verify|commit|owner cleanup)|PR \S.* (requeued|held on lane)|Lane \S.* held|Review stopped)")
     rotated = sorted((p for p in glob.glob(os.path.join(sys.argv[3], "review-batch.log-*")) if not p.endswith(".gz")), key=os.path.getmtime)
@@ -68,14 +82,12 @@ try:
         text = file.read()
     selection = json.loads(text)
     if not any(selection.get("repositories", {}).values()):
-        print("finished")
-        sys.exit()
+        finished()
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest().upper()
     db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True, timeout=5)
     for (value,) in db.execute("select value from cache where key like 'reviewd/batch-queue/%'"):
         if json.loads(value).get("idle") == digest:
-            print("finished")
-            sys.exit()
+            finished()
     print("running")
 except Exception as error:
     print(f"unknown: {error}")
