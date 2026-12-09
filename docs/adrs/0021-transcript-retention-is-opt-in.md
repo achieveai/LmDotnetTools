@@ -2,10 +2,12 @@
 
 * Status: Accepted
 * Date: 2026-12-05
-* Related issues, PRs, or commits: [#1037](https://github.com/achieveai/LmDotnetTools/pull/1037),
-  [#1044](https://github.com/achieveai/LmDotnetTools/issues/1044) (follow-ups)
+* Related issues, PRs, or commits: [#1037](https://github.com/achieveai/LmDotnetTools/pull/1037)
 * Annotates: property 2 of [`0011-workspace-transcript-files`](0011-workspace-transcript-files.md) ("The
   transcript survives conversation delete")
+* Superseded in part by:
+  [`0022-transcript-retention-resumes-where-it-stopped`](0022-transcript-retention-resumes-where-it-stopped.md)
+  (where each sweep starts, its cooldown clock and its stop order; it also corrects two statements here)
 
 ## Context
 
@@ -49,13 +51,10 @@ transcript. The host still starts, and logs a warning that names the key and the
 * **It never runs on the flush path.** The writer reports a workspace only after a transcript splice
   commits there, and one background loop sweeps the workspaces reported. A workspace whose sweep is
   queued or running is not queued again. Its next sweep is due a day after that sweep finished, or an
-  hour after if it failed. Both are elapsed time, so a step of the system clock moves neither. No timer
-  runs: a sweep that has come due waits for the next committed splice in that workspace. So a workspace
-  is swept only after one of its conversations is written.
+  hour after if it failed. No timer runs: a sweep that has come due waits for the next committed splice
+  in that workspace. So a workspace is swept only after one of its conversations is written.
 * **Each sweep is bounded.** Each workspace command tries at most 200 conversations, in short-id order,
-  starting after the last one the previous command tried, in this sweep or the workspace's last one. A
-  command that reaches the last stale short id sends the next back to the first. One sweep runs at most
-  1,000 commands.
+  starting after the last one the previous command tried. One sweep runs at most 1,000 commands.
 * **It touches only names in the writer's own grammar, with the type their suffix implies.** A name is
   an optional slug of `[a-z0-9]` runs joined by single hyphens, at most 80 characters, then the short id
   and a suffix. A `.jsonl` must be a file or a link; an `_agents` or `_blobs` must be a directory or a
@@ -82,9 +81,8 @@ transcript. The host still starts, and logs a warning that names the key and the
   finished.
 * **It does not let the gateway's operation records pile up.** The SDK releases the gateway's record of
   each command once it has read the output. A sweep stops, and counts as failed, at the first command
-  whose release could not be confirmed, so each sweep leaves at most one unconfirmed record. That one
-  record can still take the last free slot of the session's record cap: the check can only run after
-  the command has taken it.
+  whose release could not be confirmed. That check comes after the command has taken its slot in the
+  session's record cap, so each sweep leaves at most one unconfirmed record, not enough to fill the cap.
 
 Property 2 of `0011-workspace-transcript-files` still holds: deleting a conversation never deletes its
 transcript. What changes is that, on an opted-in host, a transcript no longer lives forever. It ages out
@@ -96,18 +94,15 @@ on its own clock, whether or not its conversation still exists.
   writes to again is never swept, so it keeps what it has but no longer grows. On the review host, a
   one-off run of the same rule at 14 days removed 112 GB from 22 workspaces on 2026-12-05.
 * A conversation that is idle for longer than the period and then resumes starts a new file, and what
-  that file holds depends on the writer. A writer that still holds its watermark, and finds that row in
-  the projection, appends only the rows after it; only in that case does the file's `parent_uid` chain
-  start mid-history, which a reader already has to tolerate after a torn splice. If the projection no
-  longer holds the watermark's row, the writer starts at the first projected row of the history, as a
-  cold write, such as the first after a restart, does.
+  that file holds depends on the writer. A writer that still holds its watermark appends only the rows
+  after it; only in that case does the file's `parent_uid` chain start mid-history, which a reader
+  already has to tolerate after a torn splice. A cold write, such as the first after a restart, starts
+  at the first projected row of the history.
 * The sweeps' state lives in the host process: the queue, which workspaces have a sweep queued or
-  running, when each is next due and where each one's next sweep starts. A restart forgets it, so a
-  workspace may be swept again at its first committed splice after the restart, from the first short id.
-* Once the host starts stopping, the sweep's token is cancelled and then intake closes: no further
-  command starts, no sweep is queued, and the wait for the command in flight is abandoned. Cancelling
-  first means a command cannot pass the check before it and start with a live token in between. What
-  becomes of the command in flight depends on the gateway. A gateway that
+  running, and when each is next due. A restart forgets it, so a workspace may be swept again at its
+  first committed splice after the restart.
+* Once the host starts stopping, no sweep is queued and no further command starts, and the wait for the
+  command in flight is abandoned. What becomes of that command depends on the gateway. A gateway that
   outlives the host, one this host found already running, runs it to its end, which removes at most one
   batch. A gateway this host spawned (`SandboxGateway:AutoSpawn`) is stopped with the host and can end
   the batch part way; what is left keeps its old file times, so a later sweep removes it.
@@ -117,13 +112,9 @@ on its own clock, whether or not its conversation still exists.
   file browser, can still change or remove mirror files.
 * The first sweep of a large workspace takes many commands. One sweep tries at most 200,000
   conversations (1,000 commands of 200); a workspace with more is finished by later sweeps. A later sweep
-  resumes after the last conversation the one before it tried, also when that one stopped at a failed
-  command or an unconfirmed release, and starts again from the first short id once a command has reached
-  the last. So a stale conversation that cannot be removed is tried once per pass over the workspace, not
-  ahead of the rest on every sweep. Each sweep with a command that completes moves on by at least one
-  batch, so every stale conversation is reached within a bounded number of them. A conversation that
-  keeps failing is still tried on every pass: removal fails only on a filesystem error, and each failed
-  sweep logs it. A restart starts the next pass from the first short id.
+  starts again from the first short id, so a stale conversation that cannot be removed is tried again by
+  every sweep, ahead of the rest. That repeat is accepted: removal fails only on a filesystem error, and
+  each failed sweep logs it.
 * A listing that cannot read an entry fails the sweep rather than guess its age. The warning names the
   failed step and the exit code, never the script's error text, which echoes names from the workspace.
   A command that exits cleanly but whose output cannot be read is logged as that, separately.

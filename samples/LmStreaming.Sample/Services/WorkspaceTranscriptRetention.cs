@@ -10,7 +10,8 @@ namespace LmStreaming.Sample.Services;
 ///     conversation has written nothing to them for the retention period. Off unless
 ///     <see cref="RetentionDaysKey"/> is a positive whole number of days: a host that leaves it unset, sets it
 ///     to zero or sets it to anything else (a negative number, a word) keeps every transcript forever, as that
-///     ADR decided. See ADR <c>0021-transcript-retention-is-opt-in</c>.
+///     ADR decided. See ADR <c>0021-transcript-retention-is-opt-in</c>, and ADR
+///     <c>0022-transcript-retention-resumes-where-it-stopped</c> for where each sweep starts.
 /// </summary>
 /// <remarks>
 ///     <para>
@@ -80,12 +81,18 @@ namespace LmStreaming.Sample.Services;
 ///     removal that fails part way can leave part of the group behind; what is left keeps its old file
 ///     times, so a later sweep finds it and tries again. Either way the conversation is counted and stepped
 ///     over, within the batch, across batches and across sweeps: each command takes the next conversations in
-///     short-id order after the last one the previous command tried, in this sweep or the workspace's last
-///     one, and a command that reaches the last stale short id sends the next back to the first. So a
-///     conversation that keeps failing is not tried ahead of the rest on every sweep, and since each sweep
-///     with a command that completes moves on by at least one batch, every stale one is reached within a
-///     bounded number of them. The sweep then reports failure, so the workspace is retried after
-///     <see cref="RetryInterval"/>.
+///     short-id order after the last short id a command reported, in this sweep or the workspace's last one,
+///     and a command that reaches the last stale short id sends the next back to the first. So a
+///     conversation that keeps failing is not tried ahead of the rest on every sweep. The sweep then reports
+///     failure, so the workspace is retried after <see cref="RetryInterval"/>.
+///     </para>
+///     <para>
+///     <b>Only a summary that is read moves it on.</b> The point the next command starts from moves only when
+///     a command exits cleanly and its summary line is read. A command that fails, or whose output cannot be
+///     read, leaves it where it was, so the next sweep tries the same batch again. Each sweep whose first
+///     command returns a summary moves on by at least one batch, so every stale conversation is reached
+///     within a bounded number of such sweeps. A workspace whose command keeps failing before its summary,
+///     such as at a listing that cannot read an entry, makes no progress; each such sweep logs it.
 ///     </para>
 ///     <para>
 ///     <b>It stops at a command whose operation record release could not be confirmed.</b> The SDK releases
@@ -396,11 +403,12 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
     ///     not check or remove a conversation; what was deleted stays deleted either way.
     /// </summary>
     /// <remarks>
-    ///     It starts after the last short id the workspace's previous sweep tried, and a command that reaches
-    ///     the last stale short id sends the next one, in this sweep or a later one, back to the first. So a
-    ///     sweep that stopped early, at a failed command, an unconfirmed release or the command cap, is
-    ///     resumed where it stopped, and conversations that keep failing are not tried ahead of the rest on
-    ///     every sweep.
+    ///     It starts after the last short id a command reported for the workspace, in an earlier sweep or this
+    ///     one, and a command that reaches the last stale short id sends the next one, in this sweep or a later
+    ///     one, back to the first. Only a summary that is read moves that point. So after a sweep that stopped
+    ///     at an unconfirmed release or the command cap, the next resumes after the last batch it read; after
+    ///     one that stopped at a failed command or at output it could not read, the next tries that batch
+    ///     again. Conversations that keep failing are not tried ahead of the rest on every sweep.
     /// </remarks>
     internal async Task<int?> SweepAsync(string workspaceId, string sessionId, CancellationToken ct)
     {
