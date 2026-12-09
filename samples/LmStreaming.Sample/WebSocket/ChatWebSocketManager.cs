@@ -1401,10 +1401,50 @@ public sealed class ChatWebSocketManager
             );
             await SendAgentReleasedAsync(connection, recordWriter: null, ct).ConfigureAwait(false);
         }
+        catch (TranscriptStoreUnresponsiveException ex)
+        {
+            // The agent refuses new input while the conversation store is not saving its transcript (#1038).
+            // Nothing was queued. Unlike the handoff above, this is not cured by reconnecting, so the socket
+            // stays open: the run already in progress still finishes and streams on it. The agent logs the
+            // episode itself.
+            _logger.LogWarning(
+                "Message for thread {ThreadId} refused: {UnsavedRows} transcript rows are waiting to be saved (limit {Limit})",
+                threadId,
+                ex.UnsavedRows,
+                ex.Limit
+            );
+            await SendTranscriptStoreUnresponsiveErrorAsync(connection, ReadClientMessageId(json), ct)
+                .ConfigureAwait(false);
+        }
         catch (JsonException ex)
         {
             _logger.LogWarning(ex, "Invalid JSON from thread {ThreadId}: {Json}", threadId, json);
         }
+    }
+
+    /// <summary>
+    /// Tells the client its message was refused because the conversation store is not saving the transcript
+    /// (#1038), without closing the connection. The frame carries no message body (EUII), only the message's
+    /// client id when it had one.
+    /// </summary>
+    private async Task SendTranscriptStoreUnresponsiveErrorAsync(
+        RegisteredWebSocketConnection connection,
+        string? clientMessageId,
+        CancellationToken ct
+    )
+    {
+        var payload = new Dictionary<string, object?>
+        {
+            ["$type"] = "error",
+            ["code"] = TranscriptStoreUnresponsiveException.ErrorCode,
+            ["message"] =
+                "The conversation store is not saving this conversation right now, so the message was not sent. "
+                + "Nothing already saved was lost; try again once it has caught up.",
+        };
+        AddClientMessageId(payload, clientMessageId);
+
+        // Best-effort: a dying connection turns this into a quiet false.
+        _ = await connection.TrySendTextAsync(JsonSerializer.Serialize(payload, _jsonOptions), ct);
     }
 
     /// <summary>

@@ -138,6 +138,22 @@ describe('useChat — provider_retry frames (#930)', () => {
     expect(chat.providerRetry.value?.delayMs).toBe(7000);
   });
 
+  // #1033: the server tells every view when a row save its run's completion stopped waiting for has
+  // finished. This view got the row live, so the notice must change nothing here: no bubble, and no
+  // clearing of a retry it says nothing about.
+  it('renders nothing for a transcript_settled notice and keeps a retry in progress', async () => {
+    const chat = useChat({ getModeId: () => 'default', provisionThreadId });
+    chat.setThreadId('thread-1');
+    await chat.sendMessage('hi');
+    captured[0].onMessage(retryFrame());
+    const itemsBefore = chat.displayItems.value.length;
+
+    captured[0].onMessage({ $type: MessageType.TranscriptSettled, role: 'system', threadId: 'thread-1' });
+
+    expect(chat.providerRetry.value?.delayMs).toBe(7000);
+    expect(chat.displayItems.value.length).toBe(itemsBefore);
+  });
+
   // A `replay_truncated` advisory holds incoming frames until its history fill lands, and the fill can
   // land after the run has ended. A notice drained then would raise a banner nothing clears.
   describe('when the retry is held behind an in-place history fill', () => {

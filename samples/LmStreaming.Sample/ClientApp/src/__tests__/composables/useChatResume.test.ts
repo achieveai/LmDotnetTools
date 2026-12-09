@@ -1183,6 +1183,70 @@ describe('useChat — automatic resync when the stream drops before done (TASK 4
     expect(chat.isLoading.value).toBe(false);
   });
 
+  // #1038: the server refuses a new prompt while its transcript store is not saving, and keeps the socket
+  // open. Only the prompt was refused: the run already on the socket, the socket, and the next send stay.
+  const STORE_BEHIND = 'The conversation store is not saving this conversation right now';
+
+  it('keeps the socket and the streaming run when the server refuses a prompt because its store is behind', async () => {
+    const chat = await startStreaming();
+    await chat.sendMessage('follow-up');
+
+    captured[0].onError(STORE_BEHIND, 'transcript_store_unresponsive');
+    await settle();
+
+    expect(chat.error.value, 'the user is told why the prompt was not sent').toBe(STORE_BEHIND);
+    expect(wsMocks.closeWebSocketConnection, 'the server kept the socket open').not.toHaveBeenCalled();
+    expect(chat.isLoading.value, 'the run already on the socket is still streaming').toBe(true);
+    expect(
+      chat.pendingMessages.value.map((m) => m.content.text),
+      'the refused prompt starts no run, so no run_assignment may take it',
+    ).toEqual(['hi']);
+
+    captured[0].onMessage(text('lo'));
+    captured[0].onDone();
+    const texts = chat.displayItems.value
+      .filter((i) => i.type === 'assistant-message')
+      .map((i) => (i as { content: { text?: string } }).content.text ?? '');
+    expect(texts, 'the run streamed on to its end on the same socket').toEqual(['Hello']);
+    expect(chat.isLoading.value).toBe(false);
+
+    // Once the store has caught up, the next prompt goes out on the same socket.
+    await chat.sendMessage('again');
+    expect(wsMocks.createWebSocketConnection, 'no reconnect was needed').toHaveBeenCalledTimes(1);
+    expect(wsMocks.sendWebSocketMessage.mock.calls.map((call) => call[1])).toEqual(['hi', 'follow-up', 'again']);
+    expect(chat.error.value, 'the next send clears the banner').toBeNull();
+  });
+
+  it('still recovers a drop of the streaming run after the server refused a prompt because its store is behind', async () => {
+    const chat = await startStreaming();
+    await chat.sendMessage('follow-up');
+
+    captured[0].onError(STORE_BEHIND, 'transcript_store_unresponsive');
+    captured[0].onClose(recoveryClose());
+
+    await vi.waitFor(() =>
+      expect(wsMocks.createWebSocketConnection, 'the refusal did not end the run').toHaveBeenCalledTimes(2),
+    );
+    expect(chat.isLoading.value).toBe(true);
+  });
+
+  it('goes idle when the refused prompt was the only work on the socket', async () => {
+    const chat = await startStreaming();
+    captured[0].onDone();
+    await chat.sendMessage('follow-up');
+
+    captured[0].onError(STORE_BEHIND, 'transcript_store_unresponsive');
+    await settle();
+
+    expect(chat.isLoading.value, 'no run is coming for a refused prompt').toBe(false);
+    expect(chat.error.value).toBe(STORE_BEHIND);
+    expect(wsMocks.closeWebSocketConnection, 'the server kept the socket open').not.toHaveBeenCalled();
+
+    captured[0].onClose({ wasClean: true, code: 1000, reason: '' });
+    await settle();
+    expect(convMocks.loadConversationMessages, 'with no run on it, its close is not a drop').not.toHaveBeenCalled();
+  });
+
   // C2. The coordinator can abandon an operation mid-flight, but the REST load it already started
   // keeps running AND stays side-effectful: `loadMessagesFromBackend` clears the message index and
   // reassigns `threadId` AFTER its await. A slow thread-1 rehydrate landing after the user opened

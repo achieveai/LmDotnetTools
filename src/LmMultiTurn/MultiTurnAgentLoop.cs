@@ -2829,7 +2829,10 @@ public sealed class MultiTurnAgentLoop
     /// </summary>
     /// <remarks>
     /// Results go first because a tool call must be directly followed by its result in the next request.
-    /// Nothing here cancels a running tool. Its late result loses the claim and is dropped.
+    /// Nothing here cancels a running tool. Its late result loses the claim and is dropped. The rows are
+    /// saved in order, behind every row issued before them, and the Stop waits for them only as long as a
+    /// completing run waits for its own: behind a row the store holds, an unbounded wait held the Stop for as
+    /// long as the store did (#1038).
     /// </remarks>
     private async Task RecordStoppedTurnAsync(
         TurnAttemptState attempt,
@@ -2838,6 +2841,7 @@ public sealed class MultiTurnAgentLoop
         string generationId
     )
     {
+        var wroteRows = false;
         List<(ToolCallMessage Call, Task Execution)> answeredByTheirTool = [];
         foreach (var (toolCallId, toolCall) in dispatched)
         {
@@ -2865,11 +2869,14 @@ public sealed class MultiTurnAgentLoop
             );
 
             await AnswerStoppedCallAsync(toolCall, runId);
+            wroteRows = true;
         }
 
         // A tool that claimed its result before the Stop is writing it now. Wait for that with no time limit:
         // the next request must not go out without this answer, and past the claim the task only writes. A
         // stuck store therefore leaves the run "still running", which StopAsync reports, and disposal cancels it.
+        // A deferred placeholder still waiting for the rows ahead of it has written nothing: the Stop withdrew
+        // it, and it is answered below like a call that failed to write.
         foreach (var (toolCall, execution) in answeredByTheirTool)
         {
             try
@@ -2894,6 +2901,7 @@ public sealed class MultiTurnAgentLoop
             )
             {
                 await AnswerStoppedCallAsync(toolCall, runId);
+                wroteRows = true;
             }
         }
 
@@ -2910,7 +2918,7 @@ public sealed class MultiTurnAgentLoop
                 continue;
             }
 
-            await AddStoppedTurnRowAsync(
+            AddToHistory(
                 new TextMessage
                 {
                     Text = text,
@@ -2924,6 +2932,20 @@ public sealed class MultiTurnAgentLoop
                 },
                 runId
             );
+            wroteRows = true;
+        }
+
+        // A Stop is often followed at once by disposal, which does not wait for these rows.
+        if (wroteRows)
+        {
+            try
+            {
+                _ = await WaitForIssuedSavesWithinBudgetAsync(runId, LifetimeToken);
+            }
+            catch (OperationCanceledException)
+            {
+                Logger.LogDebug("Disposal cut off the wait for the rows of stopped run {RunId}", runId);
+            }
         }
     }
 
@@ -2945,7 +2967,8 @@ public sealed class MultiTurnAgentLoop
             stopped = stopped with { MessageOrderIdx = callOrderIdx + 1 };
         }
 
-        await AddStoppedTurnRowAsync(stopped, runId);
+        // Into memory whatever the store does: an unanswered tool call would break the next request.
+        AddToHistory(stopped, runId);
         try
         {
             await PublishToAllAsync(stopped, LifetimeToken);
@@ -2953,23 +2976,6 @@ public sealed class MultiTurnAgentLoop
         catch (OperationCanceledException)
         {
             Logger.LogDebug("Disposal cut off the stopped result for {ToolCallId}", toolCall.ToolCallId);
-        }
-    }
-
-    /// <summary>
-    /// Adds a row and waits for the store, because a Stop is often followed at once by disposal. If the
-    /// store fails the row still goes into memory: an unanswered tool call would break the next request.
-    /// </summary>
-    private async Task AddStoppedTurnRowAsync(IMessage message, string runId)
-    {
-        try
-        {
-            await AddDeferredToHistoryAsync(message, CancellationToken.None);
-        }
-        catch (Exception ex)
-        {
-            Logger.LogError(ex, "Could not save a row of stopped run {RunId}", runId);
-            AddToHistory(message, runId);
         }
     }
 
@@ -3490,9 +3496,13 @@ public sealed class MultiTurnAgentLoop
             // future resolution doesn't find a half-applied state — the exception propagates
             // up to the run loop and surfaces as a RunFailed. After a Stop the run is already
             // over, so RecordStoppedTurnAsync sees the failed write and answers the call instead.
+            // The run's token ends only the wait for the rows ahead of it: held there by a store that is
+            // behind, the placeholder held the Stop, which waits for a claimed answer, until disposal. The
+            // Stop withdraws it then and answers the call itself; a write that has started still lands.
+            using var placeholderCts = CancellationTokenSource.CreateLinkedTokenSource(ct, writeCt);
             try
             {
-                await AddDeferredToHistoryAsync(result, writeCt);
+                await AddDeferredToHistoryAsync(result, placeholderCts.Token);
             }
             catch
             {

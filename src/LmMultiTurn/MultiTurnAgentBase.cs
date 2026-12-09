@@ -146,9 +146,35 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     // _issuedSaves.
     private Task _lastRowSave = Task.CompletedTask;
 
+    // How many unfinished saves TrackIssuedSave has recorded. A join over them ends only once a whole round
+    // of it saw no save issued meanwhile, so a wait that shares an older join still covers the rows issued
+    // since that join began. Guarded by _issuedSaves.
+    private long _issuedSaveCount;
+
+    // The one join over issued saves still running, or null. Every wait for issued saves shares it rather
+    // than starting its own: each join holds a continuation on every save it covers, so with a store that
+    // never answers a join per wait added one more for every stop and restart (#1039). Guarded by
+    // _issuedSaves.
+    private Task? _issuedJoin;
+
+    // How many rounds the issued-save join has started. Test seam only.
+    private int _issuedJoinRounds;
+
     // A wait for issued saves that ran out of budget, kept until it finishes. Every row issued since is
     // saved behind it, so waiting again while it is unfinished cannot succeed sooner.
     private Task? _expiredSaveWait;
+
+    // Backs MaxUnsavedRows.
+    private int _maxUnsavedRows = DefaultMaxUnsavedRows;
+
+    // True from the send that found MaxUnsavedRows rows unsaved until the last unsaved row is saved: new input
+    // is refused for that whole stretch, not just while the count is at the limit, so the store catches up
+    // before more is accepted (#1038). Guarded by _issuedSaves.
+    private bool _storeBacklogged;
+
+    // Counts backlog episodes, so a retry loop left over from an episode that ended stops rather than run
+    // alongside the next one's. Guarded by _issuedSaves.
+    private long _backlogEpisode;
     private volatile bool _isDisposed;
 
     // The single teardown every DisposeAsync caller awaits. Assigned under _replayLock together with
@@ -653,23 +679,200 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
         lock (_issuedSaves)
         {
             _ = _issuedSaves.Add(save);
+            _issuedSaveCount++;
         }
 
         // Registered after the add, so a save that finished in between is still removed.
         _ = save.ContinueWith(
-            static (done, state) =>
-            {
-                var issued = (HashSet<Task>)state!;
-                lock (issued)
-                {
-                    _ = issued.Remove(done);
-                }
-            },
-            _issuedSaves,
+            static (done, state) => ((MultiTurnAgentBase)state!).ForgetIssuedSave(done),
+            this,
             CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously,
             TaskScheduler.Default
         );
+    }
+
+    private void ForgetIssuedSave(Task save)
+    {
+        bool caughtUp;
+        lock (_issuedSaves)
+        {
+            _ = _issuedSaves.Remove(save);
+            caughtUp = _storeBacklogged && _issuedSaves.Count == 0;
+            if (caughtUp)
+            {
+                _storeBacklogged = false;
+            }
+        }
+
+        if (caughtUp)
+        {
+            Logger.LogInformation(
+                "Thread {ThreadId} accepts input again: every transcript row waiting to be saved is saved",
+                ThreadId
+            );
+        }
+    }
+
+    /// <summary>The default for <see cref="MaxUnsavedRows"/>.</summary>
+    public const int DefaultMaxUnsavedRows = 200;
+
+    /// <summary>
+    /// How many transcript rows may be waiting to be saved before this agent refuses new input with a
+    /// <see cref="TranscriptStoreUnresponsiveException"/> (#1038). Defaults to <see cref="DefaultMaxUnsavedRows"/>.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Rows are saved one at a time, in order, and none is ever dropped, so a store that stops answering keeps
+    /// every later row queued in memory. Refusing new input is what bounds that queue: the run in progress
+    /// finishes, its rows stay queued in order, and once the store has saved all of them the agent accepts
+    /// input again by itself. Once refusing, it keeps refusing until every waiting row is saved, not just until
+    /// the count dips below the limit, and meanwhile it asks for those rows every few seconds, so rows a store
+    /// refused, rather than held, are tried again once it recovers.
+    /// </para>
+    /// <para>
+    /// A healthy store keeps this count near zero: a row waits only for the rows ahead of it. A run issues its
+    /// input, its answer, its usage and two rows per tool call, so a run of twenty tool calls issues about 45.
+    /// The default lets a store that is briefly slow fall several such runs behind without refusing anyone,
+    /// and still stops taking input within a few turns of a store that has stopped answering. The run in
+    /// progress is not cut short, so one long run can take the queue past the limit; what the limit stops is
+    /// every later input adding more.
+    /// </para>
+    /// <para>
+    /// Only <c>SendAsync</c> and <c>TrySendAsync</c> are refused, before anything about the input is recorded
+    /// or announced. The loop's own resumes of work it already accepted are not: refusing them would strand
+    /// that work, not shorten the queue. For the same reason neither send refuses a report on work this agent
+    /// already took on: a sub-agent it started finishing or asking a question, a workflow or a background task
+    /// it started finishing. Refused, that result would be lost for good.
+    /// </para>
+    /// </remarks>
+    /// <exception cref="ArgumentOutOfRangeException">The value is less than 1.</exception>
+    public int MaxUnsavedRows
+    {
+        get => Volatile.Read(ref _maxUnsavedRows);
+        set
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(value, 1);
+            Volatile.Write(ref _maxUnsavedRows, value);
+        }
+    }
+
+    /// <summary>
+    /// <see cref="ThrowIfStoreBacklogged"/> for a sent input, unless all it carries is a report on work this agent
+    /// already took on (see <see cref="ReportsOnAcceptedWork"/>).
+    /// </summary>
+    private void ThrowIfStoreBackloggedForNewInput(UserInput input)
+    {
+        if (!ReportsOnAcceptedWork(input))
+        {
+            ThrowIfStoreBacklogged();
+        }
+    }
+
+    /// <summary>
+    /// Whether every message in <paramref name="input"/> reports on work this agent already took on: a sub-agent
+    /// it started finishing or asking a question, or a workflow or background task it started finishing. These
+    /// arrive through the same send as new input, from the sub-agent manager, the workflow notifier and the
+    /// sandbox's task notifier, and are told apart by kind. None can come from a client: the chat socket and the
+    /// REST send build a text message from what the user typed. A peer agent's message, a to-do nudge or anything
+    /// else is new input and is refused like a user's.
+    /// </summary>
+    private static bool ReportsOnAcceptedWork(UserInput input) =>
+        input.Messages.Count > 0
+        && input.Messages.TrueForAll(static message =>
+            message
+                is NotifyMessage
+                {
+                    NotifyKind: NotifyKinds.SubAgentCompletion
+                        or NotifyKinds.DescendantQuestion
+                        or NotifyKinds.WorkflowCompletion
+                        or NotifyKinds.BackgroundTask
+                }
+        );
+
+    /// <summary>
+    /// Refuses new input while the store is behind by <see cref="MaxUnsavedRows"/> rows, from then until it has
+    /// saved every waiting row (#1038). Called by both send paths before anything about the input is recorded.
+    /// </summary>
+    private void ThrowIfStoreBacklogged()
+    {
+        var limit = MaxUnsavedRows;
+        int unsaved;
+        var episode = 0L;
+        lock (_issuedSaves)
+        {
+            unsaved = _issuedSaves.Count;
+            if (!_storeBacklogged && unsaved < limit)
+            {
+                return;
+            }
+
+            if (!_storeBacklogged)
+            {
+                _storeBacklogged = true;
+                episode = ++_backlogEpisode;
+            }
+        }
+
+        if (episode != 0)
+        {
+            Logger.LogError(
+                "Thread {ThreadId} refuses new input: {UnsavedRows} transcript rows are waiting to be saved (limit {Limit}) and the conversation store is not saving them",
+                ThreadId,
+                unsaved,
+                limit
+            );
+            _ = RetryWhileBackloggedAsync(episode);
+        }
+
+        throw new TranscriptStoreUnresponsiveException(ThreadId, unsaved, limit);
+    }
+
+    /// <summary>
+    /// How often a backlog episode asks for its waiting rows again, measured on <see cref="SaveWaitClock"/>.
+    /// </summary>
+    internal TimeSpan BacklogRetryInterval { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Asks for the waiting rows every <see cref="BacklogRetryInterval"/> until the episode ends. A store that
+    /// answers late needs none of this, but a row a store refused is tried again only when something asks for
+    /// the rows (see <c>OrderedRowSaver</c>), and once input is refused nothing else will: without this, a store
+    /// that had recovered would still be refused input for good. The asks share the one join over issued saves,
+    /// so a store that stays stuck holds one of them at most (#1039).
+    /// </summary>
+    private async Task RetryWhileBackloggedAsync(long episode)
+    {
+        try
+        {
+            while (true)
+            {
+                await Task.Delay(BacklogRetryInterval, SaveWaitClock, LifetimeToken).ConfigureAwait(false);
+                lock (_issuedSaves)
+                {
+                    if (!_storeBacklogged || _backlogEpisode != episode)
+                    {
+                        return;
+                    }
+                }
+
+                try
+                {
+                    await JoinIssuedSaves().ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    Logger.LogWarning(
+                        ex,
+                        "Asking again for the unsaved transcript rows of thread {ThreadId} failed",
+                        ThreadId
+                    );
+                }
+            }
+        }
+        catch (OperationCanceledException) when (LifetimeToken.IsCancellationRequested)
+        {
+            // Disposed: the rows get their last chance from the disposal flush.
+        }
     }
 
     /// <summary>
@@ -707,10 +910,18 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     internal Task ExpiredSaveWaitForTest => Volatile.Read(ref _expiredSaveWait) ?? Task.CompletedTask;
 
     /// <summary>
+    /// Test seam: how many rounds the shared join over issued row saves has started, each one a call to
+    /// <see cref="WaitForIssuedSavesAsync"/>. While a save is held this stays put however many waits come and go.
+    /// </summary>
+    internal int IssuedJoinRoundsForTest => Volatile.Read(ref _issuedJoinRounds);
+
+    /// <summary>
     /// Waits for the row saves issued so far, for at most <see cref="IssuedSavesWaitBudget"/>, and reports
     /// whether they all finished. Past the budget the saves carry on in the background. While a wait that
     /// ran out is still unfinished this does not wait again: every row issued since is saved behind it.
-    /// Cancellation, including one that lands as the budget runs out, is thrown.
+    /// Cancellation, including one that lands as the budget runs out, is thrown. Every wait shares one join
+    /// over the saves, so a wait that ends early leaves nothing of its own behind. When a wait runs out, a
+    /// <see cref="TranscriptSettledMessage"/> follows once those saves finish (#1033).
     /// </summary>
     internal async Task<bool> WaitForIssuedSavesWithinBudgetAsync(string? runId, CancellationToken ct)
     {
@@ -727,7 +938,7 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
             return false;
         }
 
-        var issued = WaitForIssuedSavesAsync();
+        var issued = JoinIssuedSaves();
         try
         {
             await issued.WaitAsync(IssuedSavesWaitBudget, SaveWaitClock, ct).ConfigureAwait(false);
@@ -736,9 +947,16 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
         catch (TimeoutException)
         {
             SaveWaitExpiredForTest?.Invoke();
+            // Recorded before a stop is honoured: the saves are as unfinished whatever ends this wait, and a run
+            // restarted after the stop must skip its wait, not run out a second budget behind them (#1039).
+            // The wait that records a join also announces when it finishes, so two waits that run out on the
+            // same join send readers one notice, not two (#1033).
+            if (!ReferenceEquals(Interlocked.Exchange(ref _expiredSaveWait, issued), issued))
+            {
+                AnnounceWhenSettled(issued);
+            }
             // A stop that lands as the budget runs out still stops the run: nothing may report it completed.
             ct.ThrowIfCancellationRequested();
-            Volatile.Write(ref _expiredSaveWait, issued);
             Logger.LogWarning(
                 "Run {RunId} on thread {ThreadId} goes ahead with message saves still unfinished after {Budget}",
                 runId,
@@ -752,6 +970,103 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
             Logger.LogWarning(ex, "Waiting for issued message saves failed for thread {ThreadId}", ThreadId);
             return false;
         }
+    }
+
+    // #1033: a completion that went ahead of its saves left readers that loaded the transcript on it without
+    // those rows, and a store append publishes nothing, so the end of the join is announced. Off the thread
+    // that finishes the join: that is whoever completed the last save, and publishing takes locks of its own.
+    private void AnnounceWhenSettled(Task expired) =>
+        _ = expired.ContinueWith(
+            static (_, state) => ((MultiTurnAgentBase)state!).PublishTranscriptSettled(),
+            this,
+            CancellationToken.None,
+            TaskContinuationOptions.None,
+            TaskScheduler.Default
+        );
+
+    private void PublishTranscriptSettled()
+    {
+        try
+        {
+            Logger.LogInformation(
+                "Thread {ThreadId}: the message saves a run completed without have finished; telling readers",
+                ThreadId
+            );
+            _ = PublishToAllAsync(new TranscriptSettledMessage(ThreadId), CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            // Best effort, like every other live notice: a reader that misses it still has the stored rows.
+            Logger.LogDebug(ex, "Failed to publish the transcript-settled notice for thread {ThreadId}", ThreadId);
+        }
+    }
+
+    /// <summary>
+    /// The join every wait for issued saves shares: the one still running, or a new one once the last has
+    /// finished. It completes once every save issued before its final round has finished, so sharing an
+    /// older join still covers the rows issued after it began.
+    /// </summary>
+    private Task JoinIssuedSaves()
+    {
+        TaskCompletionSource joined;
+        lock (_issuedSaves)
+        {
+            if (_issuedJoin is { } running)
+            {
+                return running;
+            }
+
+            joined = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _issuedJoin = joined.Task;
+        }
+
+        // Started outside the lock: WaitForIssuedSavesAsync is virtual and may take locks of its own.
+        _ = RunIssuedJoinAsync(joined);
+        return joined.Task;
+    }
+
+    private async Task RunIssuedJoinAsync(TaskCompletionSource joined)
+    {
+        try
+        {
+            while (true)
+            {
+                long covered;
+                lock (_issuedSaves)
+                {
+                    covered = _issuedSaveCount;
+                }
+
+                _ = Interlocked.Increment(ref _issuedJoinRounds);
+                await WaitForIssuedSavesAsync().ConfigureAwait(false);
+
+                // Ended in the same lock that counts issued saves and hands this join out, so no wait can
+                // take it after a save it does not cover was issued.
+                lock (_issuedSaves)
+                {
+                    if (_issuedSaveCount == covered)
+                    {
+                        _issuedJoin = null;
+                        break;
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            lock (_issuedSaves)
+            {
+                _issuedJoin = null;
+            }
+
+            _ = joined.TrySetException(ex);
+            // Observed here so a fault no wait is left to see is not re-raised by the finaliser; a wait that
+            // awaits the join still gets it.
+            _ = joined.Task.Exception;
+            return;
+        }
+
+        _ = joined.TrySetResult();
     }
 
     /// <summary>
@@ -1240,11 +1555,62 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     }
 
     /// <summary>
-    /// Writes a deferred placeholder and waits for it. A failure must propagate. Override when rows
-    /// issued earlier may still be on their way to the store, so the placeholder cannot overtake its call.
+    /// Writes a deferred placeholder once every row issued before it is saved, and waits for it. A failure must
+    /// propagate. Override when the overriding type saves rows some other way, so the placeholder still cannot
+    /// overtake its call.
     /// </summary>
-    protected virtual Task AppendDeferredPlaceholderAsync(PersistedMessage persisted, CancellationToken ct) =>
-        Store!.AppendMessagesAsync(ThreadId, [persisted], ct);
+    /// <remarks>
+    /// The base takes its turn in the same chain as <see cref="PersistMessageAsync"/>: written directly, a
+    /// placeholder reached the store ahead of a row still held there, and every row after it could follow
+    /// (#1038). <paramref name="ct"/> withdraws it only while it waits its turn: nothing is written, and the
+    /// rows issued after it wait for the ones before it instead, so the chain keeps its order and nothing of
+    /// the placeholder is left behind. A write that has started is settled, and only disposal cuts it short,
+    /// as a row the caller must then record rather than unwind.
+    /// </remarks>
+    protected virtual async Task AppendDeferredPlaceholderAsync(PersistedMessage persisted, CancellationToken ct)
+    {
+        var saved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task previous;
+        lock (_issuedSaves)
+        {
+            previous = _lastRowSave;
+            _lastRowSave = saved.Task;
+        }
+
+        if (!previous.IsCompleted)
+        {
+            PlaceholderWaitingItsTurnForTest?.Invoke();
+        }
+
+        try
+        {
+            await previous.WaitAsync(ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            _ = previous.ContinueWith(
+                static (_, state) => ((TaskCompletionSource)state!).TrySetResult(),
+                saved,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default
+            );
+            throw;
+        }
+
+        try
+        {
+            await Store!.AppendMessagesAsync(ThreadId, [persisted], LifetimeToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            // Failed or not, the append has returned, so the rows behind it may go.
+            _ = saved.TrySetResult();
+        }
+    }
+
+    /// <summary>Test seam, null outside tests: a deferred placeholder is about to wait for rows issued before it.</summary>
+    internal Action? PlaceholderWaitingItsTurnForTest { get; set; }
 
     /// <summary>
     /// Last chance at disposal to write rows still waiting to be saved. Must not throw. Runs after every
@@ -1391,11 +1757,21 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     {
         try
         {
-            // Converted before the first await, so the row is stamped when it is issued, not when the save
-            // ahead of it finally lets it through.
-            var persisted = MessagePersistenceConverter.ToPersistedMessage(message, ThreadId, runId);
-            // Never faults: every save completes its own source whatever happened to it.
-            await previous.ConfigureAwait(false);
+            PersistedMessage persisted;
+            try
+            {
+                // Converted before the first await, so the row is stamped when it is issued, not when the save
+                // ahead of it finally lets it through.
+                persisted = MessagePersistenceConverter.ToPersistedMessage(message, ThreadId, runId);
+            }
+            finally
+            {
+                // Waited for on every path, a row that cannot be converted included: this save finishing is what
+                // lets the next row through, so it must not finish ahead of the row before it (#1038). Never
+                // faults: every save completes its own source whatever happened to it.
+                await previous.ConfigureAwait(false);
+            }
+
             await Store!.AppendMessagesAsync(ThreadId, [persisted], ct).ConfigureAwait(false);
         }
         catch (Exception ex)
@@ -2106,6 +2482,8 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     {
         ArgumentNullException.ThrowIfNull(input);
         ObjectDisposedException.ThrowIf(_isDisposed, this);
+        // First, so a refused input was never announced and there is nothing to withdraw (#1038).
+        ThrowIfStoreBackloggedForNewInput(input);
 
         var inputId = input.InputId;
         var receiptId = inputId ?? Guid.NewGuid().ToString("N");
@@ -2211,6 +2589,10 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     {
         ArgumentNullException.ThrowIfNull(input);
         ObjectDisposedException.ThrowIf(_isDisposed, this);
+        // Before the durable accepted-input record and the announcement, so a refused input leaves neither
+        // behind (#1038). Thrown rather than returned as null: null means the input channel is full and a retry
+        // can succeed at once, while this lasts until the store has caught up.
+        ThrowIfStoreBackloggedForNewInput(input);
 
         var inputId = input.InputId;
         var receiptId = inputId ?? Guid.NewGuid().ToString("N");

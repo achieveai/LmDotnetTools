@@ -27,6 +27,7 @@ import {
   isServerToolUseMessage,
   isServerToolResultMessage,
   isTextWithCitationsMessage,
+  isTranscriptSettledMessage,
 } from '@/types';
 import { loadConversationMessages, type PersistedMessage } from '@/api/conversationsApi';
 import { listSubAgents, type SubAgentSummary } from '@/api/subAgentsApi';
@@ -549,6 +550,28 @@ export function useSubAgentPanel(getParentThreadId: () => string | null) {
   }
 
   /**
+   * Read the focused child's transcript again because a `transcript_settled` frame said a row save its
+   * run's completion stopped waiting for has finished (#1033). A focus opened in between loaded the
+   * transcript without that row, and no live frame carries it again, so without this the answer is
+   * missing until the next refocus. Merges like the overflow reconcile: by merge key, on top of what is
+   * shown. A failed read leaves the view as it was and is only logged; it changes nothing the user did.
+   */
+  async function reloadAfterLateSave(token: number, agentId: string, childThreadId: string): Promise<void> {
+    try {
+      const reloaded = await loadConversationMessages(childThreadId);
+      if (focusSeq !== token) return;
+      dropOptimisticSends();
+      for (const pm of reloaded) {
+        rehydratePersisted(pm);
+      }
+      attachPersistedToolResults();
+      rebuildFocusedDisplayItems();
+    } catch (e) {
+      log.warn('Reloading the sub-agent transcript after a late save failed', { agentId, error: errorMessage(e) });
+    }
+  }
+
+  /**
    * Render a dead connection's persisted snapshot read-only. Used whenever a focus's socket is
    * confirmed dead — during the initial history load OR a later overflow-reconcile reload — but the
    * load still returned a snapshot worth showing instead of leaving the tab blank. Deliberately does
@@ -643,6 +666,13 @@ export function useSubAgentPanel(getParentThreadId: () => string | null) {
         onMessage: (m: Message) => {
           // Ignore late frames for a superseded focus.
           if (focusSeq !== token) return;
+          // Not content: a notice that the stored transcript gained a row after the run completed (#1033).
+          // Read it again whether or not history is still loading; the reload merges by key, so it is safe
+          // in either order with the initial load.
+          if (isTranscriptSettledMessage(m)) {
+            void reloadAfterLateSave(token, agentId, summary.threadId);
+            return;
+          }
           // Preserve the active run identity INDEPENDENTLY of the content buffer. Only
           // run_assignment carries a runId on the wire; if it were lost in an overflow buffer clear,
           // later runId-less content would key under 'default' and diverge from its persisted twin.

@@ -2533,6 +2533,48 @@ public class CompactionLoopTests
     }
 
     [Fact]
+    public async Task CompactMode_AStoreThatKeepsRefusingRows_RefusesNewInputAtTheLimit_AndTakesItAgainOnceItRecovers()
+    {
+        // The saver keeps a refused row first and every later row behind it, and tries again only when something
+        // asks for the rows. New input used to be taken however many rows were queued (#1038). Once input is
+        // refused no new row comes to ask, so the agent asks on a schedule of its own: a store that recovers then
+        // gets every row, in order, and input is taken again without anyone sending first.
+        var refusing = true;
+        var store = new FailSaveStore(new InMemoryConversationStore(), (_, _, _) => Volatile.Read(ref refusing));
+        var caughtUp = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var h = new Harness(
+            EchoThenDone(0, "answer"),
+            Options(CompactionMode.Compact),
+            _ => 1_000_000,
+            store: store,
+            logger: new ActOnLogLogger(("accepts input again", () => caughtUp.TrySetResult()))
+        );
+        h.Loop.MaxUnsavedRows = 2;
+        h.Loop.BacklogRetryInterval = TimeSpan.FromMilliseconds(20);
+
+        var started = await h.RunAsync("start").WaitAsync(Watchdog);
+
+        started.IsError.Should().BeFalse("the run in progress finishes: {0}", started.ErrorMessage);
+        var send = () => h.Loop.SendAsync([new TextMessage { Text = "refused", Role = Role.User }]).AsTask();
+        var refused = (await send.Should().ThrowAsync<TranscriptStoreUnresponsiveException>()).Which;
+        refused.Limit.Should().Be(2);
+        refused.UnsavedRows.Should().BeGreaterThanOrEqualTo(2);
+        (await h.StoredRowsAsync()).Should().BeEmpty("non-vacuity: the store has taken none of the rows");
+
+        Volatile.Write(ref refusing, false);
+        await caughtUp.Task.WaitAsync(Watchdog);
+
+        var again = await h.RunAsync("again").WaitAsync(Watchdog);
+
+        again.IsError.Should().BeFalse(again.ErrorMessage);
+        (await h.StoredRowsAsync())
+            .OfType<TextMessage>()
+            .Select(m => m.Text)
+            .Should()
+            .Equal(["start", "answer", "again", "answer"], "no row is dropped or reordered while input is refused");
+    }
+
+    [Fact]
     public async Task CompactMode_AnAnswerRowThatNeverSaves_HoldsCompletionOnlyForTheBudget_AndStaysQueuedInOrder()
     {
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
