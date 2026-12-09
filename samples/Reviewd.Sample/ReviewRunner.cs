@@ -1076,9 +1076,11 @@ internal static class ReviewRunner
             throw new ReviewNotAdmittedException(
                 "The review host enforces access, so it answers another app's conversation like a deleted one; "
                     + $"the bound conversation {goneThread} is kept and nothing was sent. If it is gone, clear the "
-                    + $"binding with `reviewd pr unbind-thread --repo {FinishCommitCommand.Quote(repo.DisplayName)} "
+                    + "binding with this PowerShell command: "
+                    + $"`reviewd pr unbind-thread --repo {FinishCommitCommand.Quote(repo.DisplayName)} "
                     + $"--pr {FinishCommitCommand.Quote(pr)} --thread {FinishCommitCommand.Quote(goneThread)} "
-                    + $"--db {FinishCommitCommand.Quote(database)}`; the next run then reviews the PR as unbound."
+                    + $"--db {FinishCommitCommand.Quote(Path.GetFullPath(database))}`; the next run then starts a new "
+                    + "conversation for the PR."
             );
         }
         // Durable, cross-run reuse: when this pending db has no local binding (a fresh/next batch), the host itself
@@ -1088,8 +1090,16 @@ internal static class ReviewRunner
         // A shadow run skips it: it always provisions a fresh read-only conversation (below).
         // The title names the repository by its short name only, so a match can be another repository's conversation
         // for the same PR number. Continuing it would move that conversation's sandbox and write into its history, so
-        // a lost binding starts a new conversation instead.
-        if (thread is null && goneThread is null && !resume && !cleanupOnly && !shadow)
+        // a lost binding starts a new conversation instead, and so does a PR whose binding an operator cleared
+        // (pr unbind-thread) because its conversation was gone.
+        if (
+            thread is null
+            && goneThread is null
+            && !resume
+            && !cleanupOnly
+            && !shadow
+            && await ReadAsync(PrThreadBindings.ClearedKey(repo, pr)) is null
+        )
         {
             var match = await client.FindConversationAsync(
                 (title, _) => IsLiveConversationTitle(title, repo.RepoName, pr),
@@ -1161,6 +1171,11 @@ internal static class ReviewRunner
                     )
                 );
         var retryOfReset = resetThread is not null;
+        // The conversations the reset, and each earlier retry of it, sent a review into: the duplicate-review guard
+        // below waives this head's review only in one of those, and the receipt carries them on.
+        var earlierSends = retryOfReset
+            ? await EarlierSendsAsync(connection, repo, pr, attempt, ct)
+            : new SortedSet<string>(StringComparer.Ordinal);
         var resetsOfHead =
             attempt is null || resume || cleanupOnly
                 ? 0
@@ -1212,7 +1227,7 @@ internal static class ReviewRunner
                     && !(
                         retryOfReset
                         && PrSelection.IsResetForRetry(JsonSerializer.SerializeToElement(attempt), candidate, liveHead)
-                        && SentThreads(attempt).Contains(candidate)
+                        && earlierSends.Contains(candidate)
                     )
                 )
                 {
@@ -1524,9 +1539,7 @@ internal static class ReviewRunner
         // Every fresh receipt records the conversations it sends into (SendAndWaitAsync). A retry of a reset starts from
         // those the reset, and each earlier retry of it, sent into: the duplicate-review guard above waives this head's
         // review only in one of those.
-        receipt[SentThreadsKey] = new JsonArray([
-            .. SentThreads(retryOfReset ? attempt : null).Select(sentInto => JsonValue.Create(sentInto)),
-        ]);
+        receipt[SentThreadsKey] = new JsonArray([.. earlierSends.Select(sentInto => JsonValue.Create(sentInto))]);
         // A binding still outgoing (lost, passed over, or set aside by a shadow run) is named too, so a run stopped
         // before its replacement exists is offered again as the reset retry it becomes once the reaper resets it,
         // rather than waiting for a push behind a binding no attempt claims. A prepare refusal releases its slot
@@ -1563,26 +1576,31 @@ internal static class ReviewRunner
             await archive.ExecuteNonQueryAsync(ct);
         }
         var ownerKey = SlotRelease.OwnerKey(workspace, repo.NormalizedKey, slot);
-        var claimToken = await SlotRelease.ClaimAsync(
-            connection,
-            ownerKey,
-            receipt,
-            (resume || cleanupOnly) ? receipt["claimToken"]?.GetValue<string>() : null,
-            attemptKey,
-            ct
-        );
-        args["claimToken"] = claimToken;
         // An outgoing binding (lost, passed over, or set aside by a shadow run) gives way only when its replacement
         // exists. A headless match exists already, so it takes the binding at the claim. A conversation still to be
         // provisioned takes it below; until then the binding stays, so a refusal at prepare leaves the next run the
         // outgoing thread and its reset mark rather than a title match it must not adopt.
         // Either way the move is one write (PrThreadBindings.ReplaceAsync), so a stop part way leaves the outgoing
         // binding, never none: an unbound PR takes the title fallback, which can match another repository's
-        // conversation.
-        if (boundThread is not null && thread is not null && boundThread != thread && !resume && !cleanupOnly)
+        // conversation. At the claim it is part of the claim's own transaction (connection is this database): a claim
+        // naming the match beside a binding still naming the outgoing thread would read, once reset, as neither the
+        // reset of the bound thread nor a free PR, and pick would pass the head over.
+        Func<Microsoft.Data.Sqlite.SqliteTransaction, CancellationToken, Task>? claimSwap = null;
+        if (boundThread is { } swapFrom && thread is { } swapTo && swapFrom != swapTo && !resume && !cleanupOnly)
         {
-            await PrThreadBindings.ReplaceAsync(database, repo, pr, boundThread, thread, ct);
+            claimSwap = (transaction, token) =>
+                PrThreadBindings.ReplaceAsync(connection, transaction, repo, pr, swapFrom, swapTo, token);
         }
+        var claimToken = await SlotRelease.ClaimAsync(
+            connection,
+            ownerKey,
+            receipt,
+            (resume || cleanupOnly) ? receipt["claimToken"]?.GetValue<string>() : null,
+            attemptKey,
+            ct,
+            alsoInTransaction: claimSwap
+        );
+        args["claimToken"] = claimToken;
         // A model turn can outlast the lease window, so renew the lease on every wait poll too; otherwise
         // the reaper mistakes a live review for a dead one between checkpoints.
         async Task LeasedDelayAsync(CancellationToken token)
@@ -2373,7 +2391,9 @@ internal static class ReviewRunner
             if (receipt[SentThreadsKey] is not JsonArray sentThreads)
             {
                 receipt[SentThreadsKey] = sentThreads = new JsonArray([
-                    .. SentThreads(receipt).Select(sentInto => JsonValue.Create(sentInto)),
+                    .. (await EarlierSendsAsync(connection, repo, pr, receipt, ct)).Select(sentInto =>
+                        JsonValue.Create(sentInto)
+                    ),
                 ]);
             }
             if (!sentThreads.Any(sent => sent?.GetValue<string>() == thread))
@@ -2493,18 +2513,63 @@ internal static class ReviewRunner
                 }
             }
         }
-        // An attempt saved before sends were recorded names its reset conversation, which a retry passed over after
-        // the reset sent there, as before: such an attempt keeps the waiver it had then.
-        else if (attempt?["resetThreadId"]?.GetValue<string>() is { Length: > 0 } passedOver)
-        {
-            _ = sent.Add(passedOver);
-        }
-        if (
-            attempt?["threadId"]?.GetValue<string>() is { Length: > 0 } own
-            && (attempt["reviewIdempotencyKey"] is not null || attempt["reviewInputId"] is not null)
-        )
+        // Not resetThreadId: it routes the next retry to a conversation, which a run stopped before its replacement
+        // existed names without ever sending there.
+        if (OwnReviewSend(attempt) is { } own)
         {
             _ = sent.Add(own);
+        }
+        return sent;
+    }
+
+    // The attempt's own conversation, when its review key or input shows it sent a review there.
+    private static string? OwnReviewSend(JsonNode? attempt) =>
+        attempt?["threadId"]?.GetValue<string>() is { Length: > 0 } own
+        && (attempt["reviewIdempotencyKey"] is not null || attempt["reviewInputId"] is not null)
+            ? own
+            : null;
+
+    /// <summary>
+    ///     <see cref="SentThreads"/>, and for an attempt saved before sends were recorded, also the conversation of each
+    ///     archived attempt (<c>reviewd/attempt-history/*</c>) for the same repository, PR and head whose review key or
+    ///     input shows it sent a review there. A retry refused at prepare in its reset's own conversation, for one,
+    ///     sent nothing itself and holds no review key: the reset's send shows only on the reset's attempt, which that
+    ///     retry's claim archived.
+    /// </summary>
+    internal static async Task<IReadOnlySet<string>> EarlierSendsAsync(
+        Microsoft.Data.Sqlite.SqliteConnection connection,
+        RepoIdentity repo,
+        string pr,
+        JsonNode? attempt,
+        CancellationToken ct
+    )
+    {
+        var sent = new SortedSet<string>(SentThreads(attempt), StringComparer.Ordinal);
+        if (
+            attempt is null
+            || attempt[SentThreadsKey] is not null
+            || attempt["headSha"]?.GetValue<string>() is not { } head
+        )
+        {
+            return sent;
+        }
+        using var query = connection.CreateCommand();
+        query.CommandText = "SELECT value FROM cache WHERE key LIKE 'reviewd/attempt-history/%'";
+        using var reader = await query.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            if (
+                JsonNode.Parse(reader.GetString(0)) is JsonObject archived
+                && archived["prId"]?.GetValue<string>() == pr
+                && archived["repository"]
+                    ?.GetValue<string>()
+                    ?.Equals(repo.DisplayName, StringComparison.OrdinalIgnoreCase) == true
+                && archived["headSha"]?.GetValue<string>()?.Equals(head, StringComparison.OrdinalIgnoreCase) == true
+                && OwnReviewSend(archived) is { } archivedSend
+            )
+            {
+                _ = sent.Add(archivedSend);
+            }
         }
         return sent;
     }
