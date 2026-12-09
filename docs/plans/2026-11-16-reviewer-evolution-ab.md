@@ -10,7 +10,7 @@
 >   `--db` that already holds live reviews or a live batch queue. A batch keeps the arm in its queue scope.
 > - Shadow is Azure DevOps only: read-only egress refuses every GitHub POST, a git fetch included, so `--shadow`
 >   refuses GitHub.
-> - Shadow conversations are titled `shadow-{repo}-{pr}-{head8}` and skip both title lookups, so live and shadow
+> - Shadow conversations are titled `shadow-{repo}-{pr}` and skip both title lookups, so live and shadow
 >   never reuse each other's conversations and a shadow run reviews heads the live reviewer already did.
 > - Every shadow step, prepare included, runs in `--post-session`, a session made by
 >   `sandbox create --read-only-egress --read-repos <repos>` (the host keeps a marker listing the repos; the gateway

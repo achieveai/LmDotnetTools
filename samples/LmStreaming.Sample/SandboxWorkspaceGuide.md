@@ -34,7 +34,7 @@ There are two ways to drive this mode, with different isolation guarantees:
 
 ## Prerequisites
 
-- **.NET 9 SDK** (the sample targets `net9.0`).
+- **Stable .NET 10.0 SDK**, 10.0.100 or later within 10.0 (as selected by `global.json`). The sample still targets `net9.0`.
 - **Node 20** (for the Vite client in `ClientApp/`).
 - **The gateway, built once.** In `B:\sources\SandboxedOstoolsMcpServer` run:
 
@@ -616,16 +616,34 @@ rest of the workspace is read-only to it (gateway ADR 0044). Sandboxes are never
   workspace, delete its conversation, or wait for the gateway release that lets a restore pass it (SBX#372), then
   retry. A DELETE refused while the restore stops this host's own sandboxes is reported as that failure, not as
   blockers.
-- **Delete.** `DELETE /api/conversations/{threadId}` deletes the conversation's sandboxes with it, the current one
-  and the retired ones, in the background. Each is deleted under the credential of the app that created it: the
-  caller's (its sandbox app headers) or this host's own; one neither has is logged and left on the gateway. A
-  refused DELETE is logged and the sandbox stays tracked, so a workspace release (restore or purge) retries it.
-  The deleted conversation's own release route cannot: it answers unknown thread. `409`
-  `conversation_delete_while_running` when an agent of the conversation is pooled again, such as one a send
-  rebuilt while the delete disposed the old one: nothing
-  is deleted, the conversation or its sandbox. Retry the delete. `503` `conversation_sandboxes_unreadable` when the
-  conversation's records could not be read (they are read after any release of it still running, for up to 30
-  seconds): the conversation and its records are kept, so a retry deletes every sandbox they name.
+- **Delete.** `DELETE /api/conversations/{threadId}` deletes the conversation's sandboxes with it, the current one and
+  the retired ones, in the background. Each is deleted under the credential of the app that created it: the caller's
+  (its sandbox app headers) or this host's own; one neither has is logged and left on the gateway. A refused DELETE is
+  logged and the sandbox stays tracked, so a workspace release (restore or purge) retries it. The deleted conversation's
+  own release route cannot: it answers unknown thread. `409` `conversation_delete_while_running` when an agent of the
+  conversation is pooled again, such as one a send rebuilt while the delete disposed the old one: nothing is deleted,
+  the conversation or its sandbox. Retry the delete. `503` `conversation_sandboxes_unreadable` when the conversation's
+  records could not be read, or one of its sandboxes was still being created or adopted, within 30 seconds (the
+  records are read after any release of it still running): the conversation and its records are kept, so a retry
+  deletes every sandbox they name. From the read until the
+  conversation is deleted, no agent is built for it, so no turn starts that the delete would erase. Over REST, a send, a
+  freeze or unfreeze, a manual compaction (where compaction is enabled) and a mode or provider switch that reach the
+  held admission check meanwhile answer `409` `conversation_delete_in_progress`; one whose persisted provider is
+  unavailable can answer `503` `provider_unavailable` first. A chat socket whose setup reaches the held check gets that
+  error frame and closes. A socket stopped earlier gets that step's answer instead, for example: HTTP `403` before the
+  upgrade, with identity enforcement on, for a known caller who may only read, HTTP `404` from the Mini App gate before
+  the upgrade, or `provider_unavailable` when setup reaches provider validation with an unavailable persisted provider.
+  A sub-agent tab whose caller may write the conversation and replay the child's transcript gets the same frame when the
+  parent is not loaded and its rebuild meets the hold. A read-only tab with no live stream replays a nonempty transcript
+  its caller may read, and under identity enforcement only a child stamped to this parent; otherwise it gets
+  `subagent_unavailable` and closes. Retry a refused, otherwise valid REST send only after every outstanding delete of
+  the conversation has finished: after a delete, the send answers `404`; on a kept conversation the delete no longer
+  blocks it, and the usual send checks apply. Do not retry a refused mode or provider switch the same way: with identity
+  enforcement off, a switch retried after a hard delete can create a fresh conversation at that id. Only a delete
+  abandoned before it commits (it answers `503`, or its caller went away first) releases its own hold at once; one whose
+  commit wins that race holds admission through the conversation delete. If DELETEs overlap, the last hold to end clears
+  the admission block; releasing the hold writes nothing, but a mode or provider switch already in flight can still
+  write its row after the delete.
 - **Release and move.** `POST /api/conversations/{threadId}/sandbox/release` with an optional
   `workingDirectoryRelPath` retires the sandbox and, once that is recorded, stores the new directory. Retiring sends
   the gateway no DELETE: the sandbox sleeps there, recorded on the conversation, until the conversation is deleted.

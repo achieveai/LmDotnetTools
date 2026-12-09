@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **LmStreaming: a conversation delete no longer races a sandbox retire, and an abandoned one holds nothing back
+  (#1001).** A retire queued while a conversation delete still reads its sandbox records used to take the sandbox out
+  of its slot unseen by that delete, so the delete removed the conversation and left the sandbox running. The delete
+  now deletes that sandbox, and the retire skips it; that delete removes the sandbox's webhook secret off the owner's
+  release queue, so the owner's queue does not wait for that removal (if the gateway refuses that DELETE, a later
+  release that retries it removes the secret on the queue, as for any other sandbox); if the delete is abandoned
+  instead, the retire retires it as before. Before it commits, the delete waits for the conversation's sandboxes still
+  being created or adopted, so each is deleted once, and looks again before it commits; a delete still waiting when
+  its 30-second wait ends is abandoned (503) and keeps the conversation and its records, even while an adoption is
+  stuck in synchronous I/O: a sandbox's create or adoption now starts on the thread pool, so it blocks none of its
+  readers. The 503's message now names a sandbox still being created or adopted as a cause. In an owner release, a
+  conversation delete and a backup restore's workspace release, slots that resolved to the same sandbox get one DELETE
+  between them, and a sandbox ready to delete no longer waits for another slot still being created or adopted, or for
+  the previous one's cleanup; a backup restore's workspace release, the one a caller can cancel, still finishes the
+  cleanups it started when cancelled, as does any of these releases that a DELETE fault ends. A workspace purge still
+  sends one DELETE per slot. A delete abandoned at its 30-second wait (503) or by its caller now stops waiting for its
+  records read at once, even a read that ignores cancellation, so a hung read no longer delays the owner's later
+  delete or retire; a failure that read reports later is logged with its owner.
+
+- **LmStreaming: a turn cannot start on a conversation that is being deleted (#1001).** A send that arrived while a
+  conversation delete read its sandbox records used to build a new agent: it took over the sandbox the delete was
+  deleting, and its turn was erased with the conversation. From that read until the conversation is deleted, no agent is
+  built for it. Over REST, a send, a freeze, an unfreeze, a manual compaction (where enabled) and a mode or provider
+  switch that reach the held admission check answer `409 conversation_delete_in_progress`; one whose persisted provider
+  is unavailable can answer `503 provider_unavailable` first. A chat socket whose setup reaches the held check gets that
+  error frame and closes. A socket stopped earlier gets that step's answer instead, for example: HTTP `403` before the
+  upgrade, with identity enforcement on, for a known caller who may only read, HTTP `404` from the Mini App gate before
+  the upgrade, or `provider_unavailable` when setup reaches provider validation with an unavailable persisted provider.
+  A sub-agent tab whose caller may write the conversation and replay the child's transcript gets the same frame when the
+  parent is not loaded and its rebuild meets the hold. A read-only tab with no live stream replays a nonempty transcript
+  its caller may read, and under identity enforcement only a child stamped to this parent; otherwise it gets
+  `subagent_unavailable` and closes. Retry a refused, otherwise valid REST send only after every outstanding delete has
+  finished: a deleted conversation's send answers `404`; on a kept conversation the delete no longer blocks the send,
+  and the usual send checks apply. Do not retry a refused mode or provider switch the same way: with identity
+  enforcement off, one retried after a hard delete can create a fresh conversation at that id. Only a delete abandoned
+  before it commits (`503`, or its caller went away first) releases its own hold at once; one whose commit wins that
+  race holds admission through the conversation delete. If DELETEs overlap, the last hold to end clears the admission
+  block; releasing the hold writes nothing, but a mode or provider switch already in flight can still write its row
+  after the delete. `MultiTurnAgentPool.TryHoldAdmissionWhileNotPooled` and `ConversationAdmissionClosedException` are
+  new; callers that take no hold see no change.
+
 - **Sandbox: unreadable charsets in the REST replies listed below now map to `Protocol` (#1026).** A Content-Type
   charset the runtime cannot decode (unknown, such as `x-bogus`, which throws `InvalidOperationException`; or disabled,
   such as UTF-7, which throws `NotSupportedException`) now gives `SandboxException` `Protocol` ("malformed") with the
@@ -16,6 +57,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as such a reply ends is `OperationCanceledException`, not `Protocol`. Without a caller cancel,
   `GetGatewayVersionAsync` returns null for such a reply, as for one that is not JSON. The gateway submodule pin moves
   to v0.1.23 (`cab783d6`), the release contract CI runs.
+
 - **Sandbox: private app marketplaces and source preparation (#1004, #1005).** `RegisterAppMarketplaceAsync(alias,
   SandboxAppMarketplaceRegistration)` sends an opaque `connectionId`; the old `(alias, url, gitRef, ct)` overload is
   unchanged. `PrepareSourcesAsync` captures a selection's exact commits, `ResumeSourcePreparationAsync` resumes a saved
@@ -120,11 +162,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it (for example a browser handle). A blank `Result` adds nothing; blocks with their own text are sent unchanged. The
   OpenAI mappers already sent both.
 
-- **A run reports completion only once its transcript rows are saved.** `MultiTurnAgentBase` saved each history row
-  without waiting and published `RunCompletedMessage` while those saves could still be in flight. A sub-agent's roster
-  marks the child finished from that message, so a focus view that then replayed the child's transcript could read an
-  empty or partial one. Completion now waits for the row saves already issued (with compaction on, the ordered saver is
-  drained, which stops at a row that keeps failing). A slow store delays completion by the time its writes take.
+- **A run makes a bounded, best-effort wait for issued transcript-row saves before reporting completion.**
+  `MultiTurnAgentBase` saved each history row without waiting and published `RunCompletedMessage` while those saves
+  could still be in flight. A sub-agent's roster marks the child finished from that message, so a focus view that then
+  replayed the child's transcript could read an empty or partial one. Completion now waits for the row saves already
+  issued (with compaction on, the ordered saver is drained, which stops at a row that keeps failing). The save-wait
+  budget (10 s) bounds that row wait; with compaction on, the ordered saver's read-back or retry of a refused row runs
+  inside it. Past the budget the run completes with a warning and the unfinished saves carry on, in order: without
+  compaction the base loop now also saves one ordinary row at a time, so a later one from the same loop does not land
+  before a held one. Two exceptions remain (#1038): a deferred tool placeholder is still written directly, and a row
+  that fails to serialize lets the next row go ahead. Each row keeps the time it was issued.
+  While a wait that ran out is still unfinished, later completions and compaction store reads do not wait again, and a
+  compaction that cannot place the held row skips the cut (`watermark_drift`, or `unsafe_state` when the store read
+  comes back empty or holds rows without a sequence). A stop that lands at any point of the wait, including as the budget runs out or while a skipped
+  wait is logged, still stops the run. The budget covers the row wait only: the terminal run-ledger write still comes
+  before the completion, and a store that serializes writes (SQLite) can hold it behind the same unfinished append.
+  Not yet bounded: a store that never answers keeps every later ordinary row queued behind the held one (#1038), and a
+  reader that loads the transcript after the budget ran out is not told when the held row lands (#1033).
 
 - **`ToolOutputSpillOptions.TimeProvider`.** The clock `SaveTimeout` is measured on; defaults to `TimeProvider.System`.
 

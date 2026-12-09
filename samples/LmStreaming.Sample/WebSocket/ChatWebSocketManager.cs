@@ -131,8 +131,9 @@ public sealed class ChatWebSocketManager
     /// workflow, and has persisted metadata is rebuilt, in its persisted mode, as
     /// <c>ConversationsController</c> does. A sub-agent parent is never pooled: it
     /// is reached through its own parent's manager, which a follow-up rebuilds. Any failure is logged and
-    /// leaves the tab on the replay path it took before. The caller must hold write on the parent: the
-    /// rebuild freezes the pooled agent's owner to <paramref name="ownerUserId"/>.
+    /// leaves the tab on the replay path it took before, except a parent a conversation delete holds closed:
+    /// <see cref="ConversationAdmissionClosedException"/> is thrown so the tab is refused. The caller must hold
+    /// write on the parent: the rebuild freezes the pooled agent's owner to <paramref name="ownerUserId"/>.
     /// </remarks>
     private async Task RebuildUnloadedParentAsync(string parentThreadId, string? ownerUserId, CancellationToken ct)
     {
@@ -214,6 +215,11 @@ public sealed class ChatWebSocketManager
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            throw;
+        }
+        catch (ConversationAdmissionClosedException)
+        {
+            // The parent is being deleted: the writer's tab is refused, not left on a replay it could write from.
             throw;
         }
         catch (Exception ex)
@@ -461,6 +467,18 @@ public sealed class ChatWebSocketManager
                 await SendDedicatedModeUnsupportedErrorAsync(connection, ex, recordWriter, cancellationToken);
                 return;
             }
+            catch (ConversationAdmissionClosedException)
+            {
+                // The conversation is being deleted: no agent may be built for it until the delete answers. The
+                // REST routes answer this 409 conversation_delete_in_progress.
+                _logger.LogInformation(
+                    "Connection setup for thread {ThreadId} refused: the conversation is being deleted",
+                    threadId
+                );
+
+                await SendDeleteInProgressErrorAsync(connection, recordWriter, cancellationToken);
+                return;
+            }
 
             // Create linked cancellation for connection lifetime
             using var connectionCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -593,7 +611,24 @@ public sealed class ChatWebSocketManager
 
             if (mayWrite && mayReplayPersistedTranscript)
             {
-                await RebuildUnloadedParentAsync(parentThreadId, ownerUserId, connectionCts.Token);
+                try
+                {
+                    await RebuildUnloadedParentAsync(parentThreadId, ownerUserId, connectionCts.Token);
+                }
+                catch (ConversationAdmissionClosedException)
+                {
+                    // The parent is being deleted (#1001): a writer gets the refusal the parent's own socket gets.
+                    // A reader never rebuilds, so it keeps the read-only replay.
+                    _logger.LogInformation(
+                        "Sub-agent connection for parent thread {ParentThreadId} sub-agent {AgentId} refused: the "
+                            + "conversation is being deleted",
+                        parentThreadId,
+                        agentId
+                    );
+
+                    await SendDeleteInProgressErrorAsync(connection, recordWriter: null, cancellationToken);
+                    return;
+                }
             }
 
             if (
@@ -2063,6 +2098,42 @@ public sealed class ChatWebSocketManager
         finally
         {
             await CloseWithinAsync(connection, "Dedicated sandbox mode unsupported");
+        }
+    }
+
+    /// <summary>
+    /// Sends the <c>conversation_delete_in_progress</c> error frame the REST routes answer with 409, then closes.
+    /// </summary>
+    private async Task SendDeleteInProgressErrorAsync(
+        RegisteredWebSocketConnection connection,
+        StreamWriter? recordWriter,
+        CancellationToken ct
+    )
+    {
+        var payload = new Dictionary<string, object?>
+        {
+            ["$type"] = "error",
+            ["code"] = "conversation_delete_in_progress",
+            ["message"] = "This conversation is being deleted.",
+        };
+        var json = JsonSerializer.Serialize(payload, _jsonOptions);
+
+        if (!await connection.TrySendTextAsync(json, ct))
+        {
+            return;
+        }
+
+        try
+        {
+            if (recordWriter != null)
+            {
+                await recordWriter.WriteLineAsync(json);
+                await recordWriter.FlushAsync();
+            }
+        }
+        finally
+        {
+            await CloseWithinAsync(connection, "Conversation delete in progress");
         }
     }
 

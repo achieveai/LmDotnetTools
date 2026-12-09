@@ -159,7 +159,7 @@ reviewd review run --repo O365Exchange/Weve_DA/Nova --pr <id> --slot 2 \
 
 **Preview.** Without `--execute` the run claims nothing and sends nothing, but it is not offline:
 
-- It needs the S2S host (`LmStreamingBaseUrl` plus its S2S secret) and a real `--workspace`. It asks the host for an existing conversation titled `{repo}-{pr}-`, whether one is titled for the current head (then it stops: "already reviewed by another run"), and whether a bound conversation is still running.
+- It needs the S2S host (`LmStreamingBaseUrl` plus its S2S secret) and a real `--workspace`. It asks the host for the PR's conversation, titled `{repo}-{pr}` (or `{repo}-{pr}-{head8}` by an older runner), whether one is stamped for the current head and its transcript shows that review ran (then it stops: "already reviewed by another run"), and whether a bound conversation is still running.
 - When the host has a conversation for the PR and the database has no binding, preview saves that binding. It is a cache of what the host already holds, not a claim.
 - `--session` is only echoed; preview never contacts the gateway.
 
@@ -229,7 +229,7 @@ reviewd review batch --selection selection.json --db pending.db \
 - Ordinary failures requeue with capped 15–300 second backoff. Other PRs use the free slots meanwhile.
 - Completed/abandoned unadmitted PRs retire without a success receipt. Closed admitted owners hold their slot pending certified release. Drafts/missing merges defer, and so does a still-reviewing owner whose prepared merge moved; changed selected heads are not silently replaced. A finished owner resumes on the head and merge it reviewed instead. Unknown setup/send/commit outcomes hold ownership. Preparation uncertainty holds only its own slot. A competing producer suspends new admission until the next selection. A known completed pre-admission setup failure may preserve evidence, reset only its own native claim, and requeue; missing quiescence or changed ownership holds the slot.
 - Parking leaves OAuth serving. SIGTERM/Ctrl+C stops admission, waits for admitted local runners while OAuth remains available, then exits. Remote operations can outlive callers; supervisor kill deadlines must be configured separately. No unlimited-drain guarantee.
-- Reviews use the requested mode and repo-PR-head8 titles. The follow-up requests a final standalone `verdict:` line; response format is not independently enforced. Artifact/publication verification is not a review-quality verdict.
+- Reviews use the requested mode. Every round of a PR continues one conversation titled `{repo}-{pr}`; its preview names the head last sent (`head {head8}`). The follow-up requests a final standalone `verdict:` line; response format is not independently enforced. Artifact/publication verification is not a review-quality verdict.
 
 ## Judge one merged PR's review
 

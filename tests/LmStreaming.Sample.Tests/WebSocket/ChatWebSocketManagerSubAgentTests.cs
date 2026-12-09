@@ -390,6 +390,78 @@ public sealed class ChatWebSocketManagerSubAgentTests
         await handlerTask;
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task HandleSubAgentConnectionAsync_OnAnUnloadedParentADeleteHolds_RefusesAWriterAndReplaysForAReader(
+        bool mayWrite
+    )
+    {
+        // #1001: while a conversation delete holds the parent closed, a writer's tab cannot rebuild it. It gets the
+        // refusal the parent's own socket gets and closes, not the done sentinel of a replay it could write from. A
+        // reader never rebuilds, so it keeps the read-only replay.
+        var (store, pool, agentId, mode) = await UnloadedParentWithAFinishedSubAgentAsync();
+        await using var ownedPool = pool;
+        using var hold = pool.TryHoldAdmissionWhileNotPooled(ParentThreadId, () => { });
+        hold.Should().NotBeNull();
+
+        var modeStore = new LmStreaming.Sample.Tests.Services.InMemoryChatModeStoreFake();
+        modeStore.Seed(mode);
+        var registry = new WebSocketConnectionRegistry();
+        var manager = new ChatWebSocketManager(
+            pool,
+            registry,
+            new LmStreaming.Sample.Services.WorkflowRunRegistry(),
+            new PendingAuthCoordinator(
+                Mock.Of<IAuthEventNotifier>(),
+                new AuthOptions(),
+                NullLogger<PendingAuthCoordinator>.Instance
+            ),
+            store,
+            new LmStreaming.Sample.Tests.Services.NoOpSandboxEnvApplier(),
+            NullLogger<ChatWebSocketManager>.Instance,
+            modeStore
+        );
+        var socket = new FakeWebSocket();
+        socket.EnqueueTextFrame(JsonSerializer.Serialize(new ChatRequest("follow-up")));
+        using var testCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        var handlerTask = manager.HandleSubAgentConnectionAsync(
+            socket,
+            ParentThreadId,
+            agentId,
+            mayReplayPersistedTranscript: true,
+            mayWrite: mayWrite,
+            testCts.Token
+        );
+
+        if (mayWrite)
+        {
+            await handlerTask.WaitAsync(testCts.Token);
+            socket
+                .SentFrames.Should()
+                .ContainSingle(frame => frame.Contains("\"code\":\"conversation_delete_in_progress\""))
+                .Which.Should()
+                .Contain("\"$type\":\"error\"");
+            socket.SentContains("\"$type\":\"done\"").Should().BeFalse("a writer is refused, not sent to a replay");
+            socket.LastCloseStatus.Should().Be(WebSocketCloseStatus.NormalClosure);
+            socket.LastCloseStatusDescription.Should().Be("Conversation delete in progress");
+            registry.Snapshot().Should().BeEmpty("the refused writer's connection is unregistered");
+        }
+        else
+        {
+            await socket.WaitUntilAsync(() => socket.SentContains("\"code\":\"read_only\""), testCts.Token);
+            socket.SentContains("\"$type\":\"done\"").Should().BeTrue("a reader keeps the read-only replay");
+            socket.SentContains("conversation_delete_in_progress").Should().BeFalse();
+            handlerTask.IsCompleted.Should().BeFalse("the replay socket stays open");
+            await testCts.CancelAsync();
+            await handlerTask;
+        }
+
+        socket.SentContains("echo: follow-up").Should().BeFalse("nothing reached the sub-agent");
+        pool.HasAgent(ParentThreadId).Should().BeFalse("no agent is built on a held parent");
+    }
+
     [Fact]
     public async Task HandleSubAgentConnectionAsync_WaitsForAPooledParentStillRestoringItsSubAgents()
     {
