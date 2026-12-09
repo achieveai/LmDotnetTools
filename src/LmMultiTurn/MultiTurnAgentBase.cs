@@ -741,7 +741,9 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     /// <para>
     /// Only <c>SendAsync</c> and <c>TrySendAsync</c> are refused, before anything about the input is recorded
     /// or announced. The loop's own resumes of work it already accepted are not: refusing them would strand
-    /// that work, not shorten the queue.
+    /// that work, not shorten the queue. For the same reason neither send refuses a report on work this agent
+    /// already took on: a sub-agent it started finishing or asking a question, a workflow or a background task
+    /// it started finishing. Refused, that result would be lost for good.
     /// </para>
     /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">The value is less than 1.</exception>
@@ -754,6 +756,39 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
             Volatile.Write(ref _maxUnsavedRows, value);
         }
     }
+
+    /// <summary>
+    /// <see cref="ThrowIfStoreBacklogged"/> for a sent input, unless all it carries is a report on work this agent
+    /// already took on (see <see cref="ReportsOnAcceptedWork"/>).
+    /// </summary>
+    private void ThrowIfStoreBackloggedForNewInput(UserInput input)
+    {
+        if (!ReportsOnAcceptedWork(input))
+        {
+            ThrowIfStoreBacklogged();
+        }
+    }
+
+    /// <summary>
+    /// Whether every message in <paramref name="input"/> reports on work this agent already took on: a sub-agent
+    /// it started finishing or asking a question, or a workflow or background task it started finishing. These
+    /// arrive through the same send as new input, from the sub-agent manager, the workflow notifier and the
+    /// sandbox's task notifier, and are told apart by kind. None can come from a client: the chat socket and the
+    /// REST send build a text message from what the user typed. A peer agent's message, a to-do nudge or anything
+    /// else is new input and is refused like a user's.
+    /// </summary>
+    private static bool ReportsOnAcceptedWork(UserInput input) =>
+        input.Messages.Count > 0
+        && input.Messages.TrueForAll(static message =>
+            message
+                is NotifyMessage
+                {
+                    NotifyKind: NotifyKinds.SubAgentCompletion
+                        or NotifyKinds.DescendantQuestion
+                        or NotifyKinds.WorkflowCompletion
+                        or NotifyKinds.BackgroundTask
+                }
+        );
 
     /// <summary>
     /// Refuses new input while the store is behind by <see cref="MaxUnsavedRows"/> rows, from then until it has
@@ -2439,7 +2474,7 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
         ArgumentNullException.ThrowIfNull(input);
         ObjectDisposedException.ThrowIf(_isDisposed, this);
         // First, so a refused input was never announced and there is nothing to withdraw (#1038).
-        ThrowIfStoreBacklogged();
+        ThrowIfStoreBackloggedForNewInput(input);
 
         var inputId = input.InputId;
         var receiptId = inputId ?? Guid.NewGuid().ToString("N");
@@ -2548,7 +2583,7 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
         // Before the durable accepted-input record and the announcement, so a refused input leaves neither
         // behind (#1038). Thrown rather than returned as null: null means the input channel is full and a retry
         // can succeed at once, while this lasts until the store has caught up.
-        ThrowIfStoreBacklogged();
+        ThrowIfStoreBackloggedForNewInput(input);
 
         var inputId = input.InputId;
         var receiptId = inputId ?? Guid.NewGuid().ToString("N");

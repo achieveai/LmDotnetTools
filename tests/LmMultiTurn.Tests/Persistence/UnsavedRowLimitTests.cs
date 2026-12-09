@@ -1,9 +1,15 @@
+using AchieveAi.LmDotnetTools.LmCore.Agents;
+using AchieveAi.LmDotnetTools.LmCore.Core;
 using AchieveAi.LmDotnetTools.LmCore.Messages;
+using AchieveAi.LmDotnetTools.LmCore.Middleware;
 using AchieveAi.LmDotnetTools.LmMultiTurn;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Persistence;
+using AchieveAi.LmDotnetTools.LmMultiTurn.SubAgents;
+using AchieveAi.LmDotnetTools.LmTestUtils;
 using AchieveAi.LmDotnetTools.LmTestUtils.Logging;
 using FluentAssertions;
 using Microsoft.Extensions.Logging;
+using Moq;
 using Xunit;
 
 namespace LmMultiTurn.Tests.Persistence;
@@ -18,6 +24,7 @@ public class UnsavedRowLimitTests
     private const string ThreadId = "unsaved-row-limit-thread";
     private const string RunId = "run-1";
     private static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan Budget = TimeSpan.FromMilliseconds(200);
 
     [Fact]
     public async Task At_the_limit_new_input_is_refused_before_anything_is_recorded_until_every_waiting_row_is_saved()
@@ -124,6 +131,142 @@ public class UnsavedRowLimitTests
         {
             store.Release();
         }
+    }
+
+    [Fact]
+    public async Task A_sub_agents_completion_reaches_a_parent_that_refuses_new_input_and_is_saved_in_order()
+    {
+        // The parent refuses new input while its store is behind, and a child's completion arrives through the
+        // same send. Refused, the child's result was lost for good with an Error log: nothing retries it.
+        const string ParentThread = "parent-refusing-input-thread";
+        var store = new AppendGateStore(new InMemoryConversationStore(), holds: _ => true);
+        var parentReplies = new Queue<string>(["answer", "noted"]);
+        await using var parent = new MultiTurnAgentLoop(
+            Model(() => parentReplies.Dequeue()),
+            new FunctionRegistry(),
+            ParentThread,
+            store: store,
+            logger: new CapturingLogger<MultiTurnAgentLoop>()
+        )
+        {
+            MaxUnsavedRows = 1,
+        };
+        var clock = new SaveWaitTestClock();
+        parent.SaveWaitClock = clock;
+        parent.IssuedSavesWaitBudget = Budget;
+        var completions = 0;
+        var answered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var probe = new RunCompletionProbe<bool>(
+            parent,
+            completed =>
+            {
+                if (Interlocked.Increment(ref completions) == 2)
+                {
+                    _ = answered.TrySetResult();
+                }
+
+                return Task.FromResult(true);
+            }
+        );
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        _ = parent.RunAsync(cts.Token);
+        var templates = new Dictionary<string, SubAgentTemplate>
+        {
+            ["helper"] = new() { SystemPrompt = "You help.", AgentFactory = () => Model(() => "child done") },
+        };
+        var manager = new SubAgentManager(
+            parent,
+            [],
+            new Dictionary<string, ToolHandler>(),
+            new SubAgentOptions { Templates = templates },
+            new MutableSubAgentTemplateSource(templates)
+        );
+        try
+        {
+            var run = SaveWait.RunAsync(parent, "hi", cts.Token);
+            await clock.RunOutAsync(Budget, probe, publishedBefore: 0, cts.Token);
+            (await run.WaitAsync(Watchdog, cts.Token)).IsError.Should().BeFalse();
+            var send = () => parent.SendAsync([Text("refused")]).AsTask();
+            await send.Should().ThrowAsync<TranscriptStoreUnresponsiveException>("the store has saved nothing yet");
+
+            _ = await manager.SpawnAsync("helper", "Look it up", runInBackground: true, ct: cts.Token);
+
+            // Taken and answered while every row is still held: the parent ran a turn on the notice.
+            await answered.Task.WaitAsync(Watchdog, cts.Token);
+            Texts(store.Arrivals).Should().Equal(["hi"], "the store still holds the first row");
+
+            store.Release();
+            (await StoredRowsEventuallyAsync(store, ParentThread, 4, cts.Token))
+                .Should()
+                .Equal(
+                    ["hi", "answer", NotifyKinds.SubAgentCompletion, "noted"],
+                    "the notice and its answer are saved after the rows held ahead of them"
+                );
+        }
+        finally
+        {
+            store.Release();
+            await Wait.ForTeardownAsync(manager, "the sub-agent manager under test");
+            await cts.CancelAsync();
+        }
+    }
+
+    /// <summary>A model that answers every request with one text, taken from <paramref name="reply"/>.</summary>
+    private static IStreamingAgent Model(Func<string> reply)
+    {
+        var model = new Mock<IStreamingAgent>();
+        _ = model
+            .Setup(a =>
+                a.GenerateReplyStreamingAsync(
+                    It.IsAny<IEnumerable<IMessage>>(),
+                    It.IsAny<GenerateReplyOptions>(),
+                    It.IsAny<CancellationToken>()
+                )
+            )
+            .Returns(() => Task.FromResult(Stream(new TextMessage { Text = reply(), Role = Role.Assistant })));
+        return model.Object;
+
+        static async IAsyncEnumerable<IMessage> Stream(IMessage message)
+        {
+            await Task.Yield();
+            yield return message;
+        }
+    }
+
+    /// <summary>The thread's stored texts and notice kinds, in store order, once there are <paramref name="count"/>.</summary>
+    private static async Task<IReadOnlyList<string>> StoredRowsEventuallyAsync(
+        IConversationStore store,
+        string threadId,
+        int count,
+        CancellationToken ct
+    )
+    {
+        IReadOnlyList<string> rows = [];
+        for (var i = 0; i < 100; i++)
+        {
+            rows =
+            [
+                .. MessagePersistenceConverter
+                    .FromPersistedMessagesResilient(await store.LoadMessagesAsync(threadId, ct))
+                    .Select(m =>
+                        m switch
+                        {
+                            TextMessage text => text.Text,
+                            NotifyMessage notice => notice.NotifyKind,
+                            _ => null,
+                        }
+                    )
+                    .OfType<string>(),
+            ];
+            if (rows.Count >= count)
+            {
+                break;
+            }
+
+            await Task.Delay(50, ct);
+        }
+
+        return rows;
     }
 
     private static TextMessage Text(string text) => new() { Text = text, Role = Role.User };
