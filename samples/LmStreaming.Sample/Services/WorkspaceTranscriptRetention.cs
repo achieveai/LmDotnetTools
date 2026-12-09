@@ -36,7 +36,8 @@ namespace LmStreaming.Sample.Services;
 ///     One background loop here sweeps the workspaces it was told about, deleting at most
 ///     <see cref="DefaultGroupsPerCall"/> conversations per workspace command. A workspace whose sweep is
 ///     queued or running is not queued again. Its next sweep is due <see cref="SweepInterval"/> after that
-///     sweep finished, or <see cref="RetryInterval"/> after if it failed.
+///     sweep finished, or <see cref="RetryInterval"/> after if it failed. Both are elapsed time
+///     (<see cref="TimeProvider.GetTimestamp"/>), so a step of the wall clock moves neither.
 ///     </para>
 ///     <para>
 ///     <b>The script is fixed text with positional parameters, as the writer's are</b>, and it deletes only
@@ -78,37 +79,42 @@ namespace LmStreaming.Sample.Services;
 ///     <b>Removal is best effort, and the sweep moves on.</b> A conversation whose check fails is kept. A
 ///     removal that fails part way can leave part of the group behind; what is left keeps its old file
 ///     times, so a later sweep finds it and tries again. Either way the conversation is counted and stepped
-///     over, within the batch and across batches: each command takes the next conversations in short-id
-///     order after the last one the previous command tried. The sweep then reports failure, so the workspace
-///     is retried after <see cref="RetryInterval"/>.
+///     over, within the batch, across batches and across sweeps: each command takes the next conversations in
+///     short-id order after the last one the previous command tried, in this sweep or the workspace's last
+///     one, and a command that reaches the last stale short id sends the next back to the first. So a
+///     conversation that keeps failing is not tried ahead of the rest on every sweep, and since each sweep
+///     with a command that completes moves on by at least one batch, every stale one is reached within a
+///     bounded number of them. The sweep then reports failure, so the workspace is retried after
+///     <see cref="RetryInterval"/>.
 ///     </para>
 ///     <para>
 ///     <b>It stops at a command whose operation record release could not be confirmed.</b> The SDK releases
 ///     the gateway's record of each command once its output is read, and reports whether it did
 ///     (<see cref="SandboxCommandResult.OperationRecordReleased"/>). The gateway caps the records one session
 ///     holds (256 by default, each kept an hour once finished), and the sweep runs in a session the
-///     conversation itself writes through, for up to <see cref="MaxCallsPerSweep"/> commands. The check can
-///     only come after the command has taken its slot, so a sweep ends as failed at the first unconfirmed
-///     release, leaving at most one such record per sweep rather than filling that cap.
+///     conversation itself writes through, for up to <see cref="MaxCallsPerSweep"/> commands. A sweep ends as
+///     failed at the first unconfirmed release, so it leaves at most one such record. That one record can
+///     still take the session's last free slot: the check can only come after the command has taken it.
 ///     </para>
 ///     <para>
 ///     <b>Its state lives in this process.</b> The queue, the reservation of a workspace whose sweep is
-///     queued or running, and each workspace's next due time are kept in memory, and the cursor lives only
-///     for one sweep. A restart forgets all of it, so a workspace may be swept again at its first committed
-///     splice after the restart.
+///     queued or running, each workspace's next due time and each workspace's cursor (where its next sweep
+///     starts) are kept in memory. A restart forgets all of it, so a workspace may be swept again at its first
+///     committed splice after the restart, starting from the first short id.
 ///     </para>
 ///     <para>
-///     <b>It stops when the host starts stopping.</b> From then on no sweep is queued and no further command
-///     starts, and the wait for the command in flight is abandoned. What becomes of that command depends on
-///     the gateway. A gateway that outlives the host, one this host found already running, runs it to its
-///     end, which removes at most one batch. A gateway this host spawned (<c>SandboxGateway:AutoSpawn</c>)
-///     is stopped with the host and can end the batch part way; what is left keeps its old file times, so a
-///     later sweep removes it.
+///     <b>It stops when the host starts stopping.</b> The sweep's token is cancelled first, then intake closes:
+///     from then on no further command starts and no sweep is queued, and the wait for the command in flight
+///     is abandoned. What becomes of that command depends on the gateway. A gateway that outlives the host,
+///     one this host found already running, runs it to its end, which removes at most one batch. A gateway
+///     this host spawned (<c>SandboxGateway:AutoSpawn</c>) is stopped with the host and can end the batch part
+///     way; what is left keeps its old file times, so a later sweep removes it.
 ///     </para>
 ///     <para>
 ///     <b>Accepted gap:</b> a conversation idle for longer than the period loses its files. If it then
-///     resumes, a writer that still holds its watermark starts a new file with only the rows after it; a
-///     cold write starts at the first projected row of the history. The store keeps every row either way.
+///     resumes, its writer starts a new file. A writer that still holds its watermark, and finds that row in
+///     the projection, puts only the rows after it there; if the projection no longer holds that row, it
+///     starts at the first projected row, as a cold write does. The store keeps every row either way.
 ///     </para>
 /// </remarks>
 public sealed class WorkspaceTranscriptRetention : IDisposable
@@ -139,8 +145,8 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
 
     private static readonly TimeSpan ShutdownWait = TimeSpan.FromSeconds(5);
 
-    /// <summary>The due time of a workspace whose sweep is queued or running: never reached.</summary>
-    private static readonly DateTimeOffset InFlight = DateTimeOffset.MaxValue;
+    /// <summary>The cooldown of a workspace whose sweep is queued or running: it never elapses.</summary>
+    private static readonly Cooldown InFlight = new(0, TimeSpan.MaxValue);
 
     /// <summary>
     ///     <c>$1</c> transcript directory, <c>$2</c> retention days, <c>$3</c> most conversations to try,
@@ -169,13 +175,13 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
     ///     The removal makes two passes over the listed names, sorting them by their type at that moment:
     ///     files and links (tested with <c>-L</c> first, so a link is never taken for its target) to
     ///     <c>rm -f</c>, then real directories to <c>rm -rf</c>; a name whose type no longer matches its suffix
-    ///     goes to neither. Each pass prints its names straight into <c>xargs</c> rather than collecting them
-    ///     in a variable, whose repeated copying would grow with the square of a conversation's names. A pass
-    ///     runs only when a first look, in the main shell (a pipeline's loop runs in a subshell and cannot
-    ///     report back), found a name of its kind, so a conversation with neither kind left is counted as
-    ///     neither deleted nor failed. A name that changes type between that look and its pass can still
-    ///     leave a pass with no names; its <c>rm</c> then runs once with none, which <c>-f</c> makes a
-    ///     success.
+    ///     goes to neither. Each pass lists its names in one command substitution, which reports back to the
+    ///     main shell as a pipeline's loop cannot, and runs <c>rm</c> only when that list is not empty. It is
+    ///     one capture, not a variable grown name by name, whose repeated copying would grow with the square of
+    ///     a conversation's names. A conversation counts as deleted only when a pass handed <c>rm</c> one of
+    ///     its names and every <c>rm</c> call succeeded. One with neither kind left counts as neither deleted
+    ///     nor failed, however its names changed type since the listings: no <c>rm</c> runs without a name,
+    ///     so none can succeed with nothing removed.
     ///     </para>
     /// </remarks>
     private static readonly string SweepScript =
@@ -229,27 +235,17 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
         + "    recent=$(printf '%s\\n' $now | xargs -n 64 sh -c 'find \"$@\" -maxdepth 1 ! -type d -mtime -\"$0\" -print' \"$2\")"
         + " || { failed=$((failed + 1)); continue; }\n"
         + "    [ -z \"$recent\" ] || continue\n"
-        + "    f= d=\n"
-        + "    for e in $names; do\n"
-        + "      if [ -L \"$e\" ]; then f=1\n"
-        + "      elif [ -f \"$e\" ]; then case $e in *.jsonl) f=1 ;; esac\n"
-        + "      elif [ -d \"$e\" ]; then case $e in *_agents | *_blobs) d=1 ;; esac; fi\n"
-        + "      [ -z \"$f\" ] || [ -z \"$d\" ] || break\n"
-        + "    done\n"
-        + "    [ -n \"$f$d\" ] || continue\n"
-        + "    ok=1\n"
-        + "    if [ -n \"$f\" ]; then\n"
-        + "      for e in $names; do\n"
-        + "        if [ -L \"$e\" ]; then printf '%s\\n' \"$e\"\n"
-        + "        elif [ -f \"$e\" ]; then case $e in *.jsonl) printf '%s\\n' \"$e\" ;; esac; fi\n"
-        + "      done | xargs -n 64 rm -f -- || ok=\n"
-        + "    fi\n"
-        + "    if [ -n \"$d\" ]; then\n"
-        + "      for e in $names; do\n"
-        + "        if [ ! -L \"$e\" ] && [ -d \"$e\" ]; then case $e in *_agents | *_blobs) printf '%s\\n' \"$e\" ;; esac; fi\n"
-        + "      done | xargs -n 64 rm -rf -- || ok=\n"
-        + "    fi\n"
-        + "    if [ -n \"$ok\" ]; then deleted=$((deleted + 1)); else failed=$((failed + 1)); fi\n"
+        + "    ok=1 took=\n"
+        + "    some=$(for e in $names; do\n"
+        + "      if [ -L \"$e\" ]; then printf '%s\\n' \"$e\"\n"
+        + "      elif [ -f \"$e\" ]; then case $e in *.jsonl) printf '%s\\n' \"$e\" ;; esac; fi\n"
+        + "    done)\n"
+        + "    if [ -n \"$some\" ]; then took=1; printf '%s\\n' \"$some\" | xargs -n 64 rm -f -- || ok=; fi\n"
+        + "    some=$(for e in $names; do\n"
+        + "      if [ ! -L \"$e\" ] && [ -d \"$e\" ]; then case $e in *_agents | *_blobs) printf '%s\\n' \"$e\" ;; esac; fi\n"
+        + "    done)\n"
+        + "    if [ -n \"$some\" ]; then took=1; printf '%s\\n' \"$some\" | xargs -n 64 rm -rf -- || ok=; fi\n"
+        + "    if [ -z \"$ok\" ]; then failed=$((failed + 1)); elif [ -n \"$took\" ]; then deleted=$((deleted + 1)); fi\n"
         + "  done\n"
         + "  [ -n \"$end\" ] || exit 72\n"
         + "  echo \"stale=$stale deleted=$deleted failed=$failed last=$last\"; }\n";
@@ -260,7 +256,11 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
     private readonly TimeProvider _time;
     private readonly ILogger<WorkspaceTranscriptRetention> _logger;
     private readonly object _gate = new();
-    private readonly Dictionary<string, DateTimeOffset> _nextSweep = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Cooldown> _nextSweep = new(StringComparer.Ordinal);
+
+    /// <summary>Per workspace, the last short id a sweep command tried; see <see cref="SweepAsync"/>.</summary>
+    private readonly Dictionary<string, string> _cursors = new(StringComparer.Ordinal);
+
     private readonly Channel<(string WorkspaceId, string SessionId)> _queue = Channel.CreateUnbounded<(string, string)>(
         new UnboundedChannelOptions { SingleReader = true }
     );
@@ -312,8 +312,9 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
     internal Task Loop => _loop;
 
     /// <summary>
-    ///     True once intake has closed: the host started stopping, or this was disposed. A test seam: the host
-    ///     runs its stopping callbacks inside <c>StopApplication</c>, so this is true when that call returns.
+    ///     True once intake has closed: the host started stopping, or this was disposed. By then the sweep's
+    ///     token is already cancelled (see <see cref="Stop"/>). A test seam: the host runs its stopping callbacks
+    ///     inside <c>StopApplication</c>, so this is true when that call returns.
     /// </summary>
     internal bool IsStopped
     {
@@ -368,10 +369,15 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
     /// </summary>
     public void Note(string workspaceId, string sessionId)
     {
-        var now = _time.GetUtcNow();
         lock (_gate)
         {
-            if (_stopped || (_nextSweep.TryGetValue(workspaceId, out var due) && now < due))
+            if (
+                _stopped
+                || (
+                    _nextSweep.TryGetValue(workspaceId, out var cooldown)
+                    && _time.GetElapsedTime(cooldown.Since) < cooldown.Wait
+                )
+            )
             {
                 return;
             }
@@ -384,16 +390,28 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
     }
 
     /// <summary>
-    ///     Deletes the stale conversations in the session's workspace, in bounded batches, until none is
-    ///     left after the last one tried or <see cref="MaxCallsPerSweep"/> commands have run. Returns how
-    ///     many were deleted, or null when a command failed, left its operation record unreleased, or could not
-    ///     check or remove a conversation; what was deleted stays deleted either way.
+    ///     Deletes the stale conversations in the workspace, through the session, in bounded batches, until
+    ///     none is left after the last one tried or <see cref="MaxCallsPerSweep"/> commands have run. Returns
+    ///     how many were deleted, or null when a command failed, left its operation record unreleased, or could
+    ///     not check or remove a conversation; what was deleted stays deleted either way.
     /// </summary>
-    internal async Task<int?> SweepAsync(string sessionId, CancellationToken ct)
+    /// <remarks>
+    ///     It starts after the last short id the workspace's previous sweep tried, and a command that reaches
+    ///     the last stale short id sends the next one, in this sweep or a later one, back to the first. So a
+    ///     sweep that stopped early, at a failed command, an unconfirmed release or the command cap, is
+    ///     resumed where it stopped, and conversations that keep failing are not tried ahead of the rest on
+    ///     every sweep.
+    /// </remarks>
+    internal async Task<int?> SweepAsync(string workspaceId, string sessionId, CancellationToken ct)
     {
         var deleted = 0;
         var failed = 0;
-        var cursor = NoCursor;
+        string cursor;
+        lock (_gate)
+        {
+            cursor = _cursors.GetValueOrDefault(workspaceId, NoCursor);
+        }
+
         var finished = false;
         for (var call = 0; call < MaxCallsPerSweep && !finished; call++)
         {
@@ -458,7 +476,14 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
             deleted += batch.Deleted;
             failed += batch.Failed;
             finished = batch.Stale <= _groupsPerCall;
-            cursor = batch.Last;
+
+            // Recorded as soon as it moves, so every way this sweep can end leaves the next one here. Past the
+            // last stale short id, the next command, in this sweep or a later one, starts again at the first.
+            cursor = finished ? NoCursor : batch.Last;
+            lock (_gate)
+            {
+                _cursors[workspaceId] = cursor;
+            }
 
             // An unreleased record holds one of the session's capped slots for an hour; see the class remarks.
             if (!result.OperationRecordReleased)
@@ -541,22 +566,18 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
     }
 
     /// <summary>
-    ///     Closes intake and cancels the sweep in flight, so no sweep is queued and no command starts after
-    ///     this. Runs when the host starts stopping and from <see cref="Dispose"/>; only the first call acts.
+    ///     Cancels the sweep in flight, then closes intake, so no command starts and no sweep is queued after
+    ///     this. Runs when the host starts stopping and from <see cref="Dispose"/>; a second call changes
+    ///     nothing.
     /// </summary>
+    /// <remarks>
+    ///     Cancelling first leaves no moment in which intake is closed but the token is live. The loop checks the
+    ///     token before each command, so in the other order a command could pass that check between the two
+    ///     steps and start with a live token after the host started stopping. Now any command that starts once
+    ///     <see cref="IsStopped"/> is true already holds a cancelled token, like the command in flight.
+    /// </remarks>
     private void Stop()
     {
-        lock (_gate)
-        {
-            if (_stopped)
-            {
-                return;
-            }
-
-            _stopped = true;
-        }
-
-        _ = _queue.Writer.TryComplete();
         try
         {
             _shutdown.Cancel();
@@ -565,6 +586,13 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
         {
             // Cancel() surfaces exceptions from downstream registrations; teardown proceeds regardless.
         }
+
+        lock (_gate)
+        {
+            _stopped = true;
+        }
+
+        _ = _queue.Writer.TryComplete();
     }
 
     private async Task RunAsync()
@@ -578,7 +606,7 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
                 int? deleted;
                 try
                 {
-                    deleted = await SweepAsync(sessionId, ct).ConfigureAwait(false);
+                    deleted = await SweepAsync(workspaceId, sessionId, ct).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
@@ -596,10 +624,10 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
 
                 // Counted from completion, not from when the sweep was queued: a first sweep of a large
                 // workspace can run for a long time, and a retry an hour after it STARTED could be due already.
-                var finishedAt = _time.GetUtcNow();
+                var finishedAt = _time.GetTimestamp();
                 lock (_gate)
                 {
-                    _nextSweep[workspaceId] = finishedAt + (deleted is null ? RetryInterval : SweepInterval);
+                    _nextSweep[workspaceId] = new Cooldown(finishedAt, deleted is null ? RetryInterval : SweepInterval);
                 }
 
                 _ = Interlocked.Increment(ref _completedSweeps);
@@ -663,4 +691,11 @@ public sealed class WorkspaceTranscriptRetention : IDisposable
         && value.All(c => c is (>= 'a' and <= 'z') or (>= '2' and <= '7'));
 
     private readonly record struct Batch(int Stale, int Deleted, int Failed, string Last);
+
+    /// <summary>
+    ///     A workspace's next sweep is due once <paramref name="Wait"/> has elapsed since
+    ///     <paramref name="Since"/>, a <see cref="TimeProvider.GetTimestamp"/> reading. Elapsed time, not the
+    ///     wall clock: a step of the system clock moves no due time.
+    /// </summary>
+    private readonly record struct Cooldown(long Since, TimeSpan Wait);
 }
