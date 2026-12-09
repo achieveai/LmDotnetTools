@@ -126,6 +126,8 @@ export function useSubAgentPanel(getParentThreadId: () => string | null) {
   let focusedOrder: string[] = [];
   // Keys of the optimistic copies of the user's own replies (BUG 7; see `recordOptimisticSend`).
   const optimisticSendKeys = new Set<string>();
+  // Replies a saved row with the same text retired, by key, with their text (see `mergeReloadedHistory`).
+  const textMatchedSends = new Map<string, string>();
   let optimisticSendSeq = 0;
   const toolResults = ref<Map<string, ToolCallResultMessage>>(new Map());
   // Same contract as useChat: a question the server settled early stays open until its answer has
@@ -295,6 +297,7 @@ export function useSubAgentPanel(getParentThreadId: () => string | null) {
     focusedIndex = new Map();
     focusedOrder = [];
     optimisticSendKeys.clear();
+    textMatchedSends.clear();
     toolResults.value = new Map();
     locallyAnsweredQuestionIds.value = new Set();
     childCurrentRunId = null;
@@ -567,6 +570,11 @@ export function useSubAgentPanel(getParentThreadId: () => string | null) {
    * user row with the same text that this read brings in, paired oldest first. One whose copy is not
    * saved yet, such as a reply sent while the read was in flight, stays, so the reply stays visible
    * and a later refusal of it can still take it back.
+   *
+   * The pairing is by text alone: a saved row carries no client message id (the server does not pass
+   * the id to the child), so it cannot tell this tab's reply from another writer's with the same text.
+   * A retired reply is therefore remembered, and a later refusal of it still finds it
+   * ({@link takeOptimisticSend}).
    */
   function mergeReloadedHistory(reloaded: PersistedMessage[]): void {
     const shownBefore = new Set(focusedIndex.keys());
@@ -583,11 +591,13 @@ export function useSubAgentPanel(getParentThreadId: () => string | null) {
     };
     const newlySavedUserRows = [...saved].filter((key) => !shownBefore.has(key) && userText(key) !== null);
     for (const key of [...optimisticSendKeys]) {
-      const copy = newlySavedUserRows.findIndex((savedKey) => userText(savedKey) === userText(key));
-      if (copy < 0) continue;
+      const text = userText(key);
+      const copy = newlySavedUserRows.findIndex((savedKey) => userText(savedKey) === text);
+      if (copy < 0 || text === null) continue;
       newlySavedUserRows.splice(copy, 1);
       optimisticSendKeys.delete(key);
       focusedIndex.delete(key);
+      textMatchedSends.set(key, text);
     }
 
     focusedOrder = [...saved, ...focusedOrder.filter((key) => !saved.has(key) && focusedIndex.has(key))];
@@ -747,6 +757,20 @@ export function useSubAgentPanel(getParentThreadId: () => string | null) {
           isFocusedStreaming.value = false;
         },
         onError: (err: string, code?: string, clientMessageId?: string) => {
+          // The child's transcript store is behind, so it refuses new input for now (#1038). The socket
+          // stays open and the child's own run goes on, so this is not terminal: the refused reply leaves
+          // the transcript and goes back to the caller to send again later. Only the reply the refusal
+          // names is taken back; without a known id nothing is guessed. Handled before the settle below:
+          // the refusal is about one text reply, and a tool answer in flight on the open socket still
+          // gets its own ack.
+          if (code === 'transcript_store_unresponsive') {
+            if (focusSeq !== token) return;
+            log.warn('Sub-agent refused a message while its transcript store is behind', { agentId });
+            const refused = clientMessageId === undefined ? null : takeOptimisticSend(clientMessageId);
+            if (refused !== null) refusedText.value = refused;
+            setStickyError(err || 'The sub-agent is not saving its transcript right now; the message was not sent.');
+            return;
+          }
           // Settle any pending submitToFocusedChild promise unconditionally (even for a superseded
           // focus) so a resolver never leaks — see settlePendingSubmissions doc comment.
           settlePendingSubmissions({
@@ -765,17 +789,6 @@ export function useSubAgentPanel(getParentThreadId: () => string | null) {
               clientMessageId === undefined ? takeOldestOptimisticSend() : takeOptimisticSend(clientMessageId);
             if (refused !== null) refusedText.value = refused;
             setStickyError(err || 'This sub-agent is read-only here; the message was not sent.');
-            return;
-          }
-          // The child's transcript store is behind, so it refuses new input for now (#1038). The socket
-          // stays open and the child's own run goes on, so this is not terminal: the refused reply leaves
-          // the transcript and goes back to the caller to send again later. Only the reply the refusal
-          // names is taken back; without a known id nothing is guessed.
-          if (code === 'transcript_store_unresponsive') {
-            log.warn('Sub-agent refused a message while its transcript store is behind', { agentId });
-            const refused = clientMessageId === undefined ? null : takeOptimisticSend(clientMessageId);
-            if (refused !== null) refusedText.value = refused;
-            setStickyError(err || 'The sub-agent is not saving its transcript right now; the message was not sent.');
             return;
           }
           // The server could not relay one reply, and named it. The socket stays open, so this is not
@@ -1095,6 +1108,22 @@ export function useSubAgentPanel(getParentThreadId: () => string | null) {
 
   /** Remove the optimistic reply with this key from the transcript and return its text, or null with none. */
   function takeOptimisticSend(key: string): string | null {
+    const matchedText = textMatchedSends.get(key);
+    if (matchedText !== undefined) {
+      // A saved row with this reply's text retired it, but the server now says the reply was not taken,
+      // so that row was another send's. If another of this tab's replies with the text is still shown,
+      // the row was that one's: it leaves in this one's place. Otherwise another writer sent it, and it
+      // stays. Either way this reply's text goes back to the caller.
+      textMatchedSends.delete(key);
+      const owner = [...optimisticSendKeys].find(
+        (held) => (focusedIndex.get(held)?.content as TextMessage | undefined)?.text === matchedText,
+      );
+      if (owner !== undefined) {
+        takeOptimisticSend(owner);
+        textMatchedSends.set(owner, matchedText);
+      }
+      return matchedText;
+    }
     if (!optimisticSendKeys.has(key)) return null;
     const content = focusedIndex.get(key)?.content as TextMessage | undefined;
     optimisticSendKeys.delete(key);
@@ -1106,6 +1135,7 @@ export function useSubAgentPanel(getParentThreadId: () => string | null) {
 
   /** Drop the optimistic replies before authoritative history lands on top of them. */
   function dropOptimisticSends(): void {
+    textMatchedSends.clear();
     if (optimisticSendKeys.size === 0) return;
     for (const key of optimisticSendKeys) focusedIndex.delete(key);
     focusedOrder = focusedOrder.filter((key) => !optimisticSendKeys.has(key));

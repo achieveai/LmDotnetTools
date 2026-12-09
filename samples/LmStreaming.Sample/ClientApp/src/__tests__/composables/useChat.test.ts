@@ -130,6 +130,11 @@ describe('useChat mode-aware websocket lifecycle', () => {
       'use the workspace',
       'use the workspace',
     ]);
+    // The resend is the same prompt, so it carries the same client message id: a later refusal of it
+    // names that id and must still find the prompt.
+    const [firstId, resendId] = wsMocks.sendWebSocketMessage.mock.calls.map((call) => call[2]);
+    expect(firstId, 'the first send names its prompt').toEqual(expect.stringMatching(/.+/));
+    expect(resendId, 'the resend names the same prompt').toBe(firstId);
   });
 
   it('does not replay a deferred sandbox message after switching conversations', async () => {

@@ -489,6 +489,10 @@ export function useChat(options: UseChatOptions = {}) {
       });
       return;
     }
+    // The advisory stands in for the withheld replay, and with it for the `run_assignment` at its head:
+    // the server sends it only while a run is live on this subscription. Recorded like an assignment,
+    // so a refused prompt does not read this socket as idle, and its `done` clears it as usual.
+    socketState.runAssigned = true;
     if (truncatedReplayRehydrate?.socket === socketState) return;
 
     const rehydrate = { socket: socketState, epoch: conversationEpoch, deferred: [] as Array<() => void> };
@@ -820,9 +824,10 @@ export function useChat(options: UseChatOptions = {}) {
     currentRunId.value = runId;
     // The SERVER decides when a run begins, and the connection outlives the run: full duplex sends
     // turn 2 on turn 1's socket, and the server starts that queued turn on its own schedule (after
-    // turn 1's `done`). Clearing the previous run's lifecycle flags here — not only at send time —
-    // is what keeps a drop on any turn but the first recoverable.
-    beginRunOnActiveSocket(runId);
+    // turn 1's `done`). The socket's `onMessage` clears the previous run's lifecycle flags when this
+    // frame arrives — not only at send time — which keeps a drop on any turn but the first
+    // recoverable. Not here: this runs when the frame is RENDERED, which an in-place fill can hold
+    // until after the run's own `done`.
     log.info('Run assignment received', { 
       runId, 
       generationId,
@@ -1665,13 +1670,20 @@ export function useChat(options: UseChatOptions = {}) {
       // Overrides the spread above. Every message kind reaches the transcript through here — text,
       // reasoning, tool calls and their results, run lifecycle, usage — so ONE gate covers them all
       // while an in-place `replay_truncated` fill is rewriting the index underneath us.
-      onMessage: (msg: Message) =>
+      onMessage: (msg: Message) => {
+        // That a run started on this socket is a fact about the connection, like `onDone`'s, so it is
+        // recorded on receipt; only the transcript half of the assignment waits behind a fill. Replayed
+        // after the run's `done`, it would mark a finished run live again.
+        if (isRunAssignmentMessage(msg) && activeSocketState === socketState) {
+          beginRunOnActiveSocket(msg.Assignment.runId);
+        }
         applyOrDefer(socketState, () => {
           // A retry notice held by that fill can drain after the run ended. Stop or a server error has
           // already cleared the banner, and nothing later on this socket would clear it again.
           if (isProviderRetryMessage(msg) && (socketState.closedByClient || socketState.terminalError)) return;
           callbacks.onMessage(msg);
-        }),
+        });
+      },
       onAuthEvent: handleAuthEvent,
       onGenerationAbandoned: handleGenerationAbandoned,
       onSandboxSessionRefresh: async (deferred) => {
@@ -1734,12 +1746,12 @@ export function useChat(options: UseChatOptions = {}) {
         }
         // Keep connection open for next message (don't close)
       },
-      onError: async (error, code, clientMessageId) => {
-        log.error('WebSocket error', { error, code });
+      onError: async (message, code, clientMessageId) => {
+        log.error('WebSocket error', { error: message, code });
         if (code === TRANSCRIPT_STORE_UNRESPONSIVE) {
           // Not terminal and not a drop: only the prompt was refused. Same live-socket guard as below.
           if (activeSocketState === socketState && !socketState.resyncRequested) {
-            refuseSend(socketState, error, clientMessageId);
+            refuseSend(socketState, message, clientMessageId);
           }
           return;
         }
@@ -1765,9 +1777,13 @@ export function useChat(options: UseChatOptions = {}) {
         settlePendingSubmissions({
           status: 'error',
           code: 'not_connected',
-          message: error || 'WebSocket connection error',
+          message: message || 'WebSocket connection error',
         });
-        callbacks.onError(error);
+        // A transport error says nothing about the prompt a store-behind refusal dropped, so the
+        // refusal's banner stays up through it (see `refusalBanner`). A server error frame replaces it.
+        const keepRefusalBanner = !code && refusalBanner !== null && error.value === refusalBanner;
+        callbacks.onError(message);
+        if (keepRefusalBanner) error.value = refusalBanner;
         // Cleanup — but NOT as a deliberate client close: wsClient emits onError then onClose for an
         // abnormal drop, and marking this socket client-closed would make that close unrecoverable.
         await closeActiveConnection({ deliberate: false });
