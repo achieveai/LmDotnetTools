@@ -3309,10 +3309,10 @@ public sealed class ReviewdRunnerTests
         private readonly ReviewdConfig _config = new(new ConfigurationBuilder().Build());
         private readonly string _database = Path.Combine(Path.GetTempPath(), $"reviewd-batch-{Guid.NewGuid():N}.db");
 
-        // The batch's slow-mode file (ReviewBatch.ResolveSlowFilePath); absent until a test throttles the batch.
+        // The slow-mode file (SlowUntil writes it as doctor.py throttle does) and the variables the batch finds it by.
         public string SlowFile { get; } = Path.Combine(Path.GetTempPath(), $"reviewd-slow-{Guid.NewGuid():N}");
+        public Func<string, string?>? SlowModeEnvironment { get; set; }
 
-        // Throttles the batch as doctor.py throttle does, until the given time.
         public void SlowUntil(DateTimeOffset until) =>
             File.WriteAllText(
                 SlowFile,
@@ -3587,7 +3587,7 @@ public sealed class ReviewdRunnerTests
                     }
                 },
                 () => DateTimeOffset.FromUnixTimeSeconds(_seconds),
-                SlowFile,
+                SlowModeEnvironment ?? (name => name == "REVIEWD_SLOW_FILE" ? SlowFile : null),
                 untilIdle,
                 Cancellation.Token
             );

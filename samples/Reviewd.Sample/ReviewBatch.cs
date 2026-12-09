@@ -448,11 +448,15 @@ internal static class ReviewBatch
     }
 
     /// <summary>
-    /// The batch as <see cref="RunBatchAsync"/> runs it: the slow-mode file is where <paramref name="environment" />
-    /// puts it (<see cref="ResolveSlowFilePath"/>), the default root's under this user's profile. The batch passes the
-    /// process's own variables.
+    /// Runs the batch from one saved queue per workspace (<see cref="QueueKey"/>). Each pass merges the latest
+    /// selection into the queue and starts queued PRs on the lowest free slots of their repo, so a picked PR never
+    /// waits for unrelated reviews. A retained owner resumes only on its own slot, and a held slot blocks only itself.
+    /// With <paramref name="untilIdle"/> it returns once nothing runs and nothing more can start; otherwise it runs
+    /// until <paramref name="ct"/> is canceled. Either way it waits for the reviews it started before it returns.
+    /// It finds the slow-mode file where <paramref name="environment"/> puts it (<see cref="ResolveSlowFilePath"/>),
+    /// the default root's under this user's profile: <see cref="RunBatchAsync"/> passes the process's own variables.
     /// </summary>
-    internal static Task ScheduleAsync(
+    internal static async Task ScheduleAsync(
         CliOptions options,
         ReviewdConfig config,
         Func<CancellationToken, Task<string?>> readSelection,
@@ -465,42 +469,6 @@ internal static class ReviewBatch
         Func<string, string?> environment,
         bool untilIdle,
         CancellationToken ct
-    ) =>
-        ScheduleAsync(
-            options,
-            config,
-            readSelection,
-            prepare,
-            eligibility,
-            run,
-            checkProducer,
-            delay,
-            now,
-            ResolveSlowFilePath(environment, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)),
-            untilIdle,
-            ct
-        );
-
-    /// <summary>
-    /// Runs the batch from one saved queue per workspace (<see cref="QueueKey"/>). Each pass merges the latest
-    /// selection into the queue and starts queued PRs on the lowest free slots of their repo, so a picked PR never
-    /// waits for unrelated reviews. A retained owner resumes only on its own slot, and a held slot blocks only itself.
-    /// With <paramref name="untilIdle"/> it returns once nothing runs and nothing more can start; otherwise it runs
-    /// until <paramref name="ct"/> is canceled. Either way it waits for the reviews it started before it returns.
-    /// </summary>
-    internal static async Task ScheduleAsync(
-        CliOptions options,
-        ReviewdConfig config,
-        Func<CancellationToken, Task<string?>> readSelection,
-        Func<string, CancellationToken, Task> prepare,
-        Func<string, string, int, string, CancellationToken, Task<JsonObject>> eligibility,
-        Func<CliOptions, Task<int>> run,
-        Action checkProducer,
-        Func<TimeSpan, CancellationToken, Task> delay,
-        Func<DateTimeOffset> now,
-        string slowFile,
-        bool untilIdle,
-        CancellationToken ct
     )
     {
         if (!options.Has("execute"))
@@ -508,6 +476,10 @@ internal static class ReviewBatch
             throw new InvalidOperationException("review batch requires --execute.");
         }
 
+        var slowFile = ResolveSlowFilePath(
+            environment,
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+        );
         var database = options.Required("db");
         var workspace = options.Required("workspace");
         var queueKey = QueueKey(workspace);

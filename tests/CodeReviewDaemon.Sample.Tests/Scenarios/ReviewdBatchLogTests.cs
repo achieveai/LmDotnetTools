@@ -295,104 +295,62 @@ public sealed class ReviewdBatchLogTests : IDisposable
     private static Func<string, string?> Variables(params (string Name, string Value)[] variables) =>
         name => variables.FirstOrDefault(variable => variable.Name == name).Value;
 
-    // The batch as RunBatchAsync wires it, given an environment instead of the process's: REVIEWD_ROOT names a root that
-    // is not the default one, and doctor.py's flag there is on. Of two free slots one pass starts one new PR, and the
+    // The batch as RunBatchAsync wires it, given variables instead of the process's: REVIEWD_ROOT names a root that is
+    // not the default one, and doctor.py's flag there is on. Of two free slots one pass starts one new PR, and the
     // other waits while it runs. Read anywhere else, the flag is missed and both start at once.
     [Fact]
     public async Task A_batch_under_REVIEWD_ROOT_starts_one_new_pr_while_doctors_flag_there_is_on()
     {
         var root = Path.Combine(Path.GetTempPath(), $"reviewd-root-{Guid.NewGuid():N}");
-        var database = Path.Combine(root, "reviewd.db");
         Directory.CreateDirectory(root);
-        using (var connection = PrThreadBindings.Connection(database))
-        {
-            _ = new SqliteKvStore(connection);
-        }
-
-        File.WriteAllText(
-            Path.Combine(root, "ADMISSION-SLOW"),
-            "2026-10-21T12:30:00Z\t3 upstream 429/503 (ADO 2, Bluebird 1)\n"
-        );
-        JsonNode Row(string pr) =>
-            new JsonObject
-            {
-                ["repository"] = BatchFixture.Repo,
-                ["prId"] = pr,
-                ["headSha"] = new string('a', 40),
-            };
-        var selection = new JsonObject
-        {
-            ["repositories"] = new JsonObject { [BatchFixture.Repo] = new JsonArray(Row("1"), Row("2")) },
-            ["lanes"] = BatchFixture.Lanes(0, 1),
-        }.ToJsonString();
-        var passes = 0;
-        List<string> runs = [];
-        int Started()
-        {
-            lock (runs)
-            {
-                return runs.Count;
-            }
-        }
-
-        using var config = new ReviewdConfig(new ConfigurationBuilder().Build());
-        using var cancellation = new CancellationTokenSource();
         try
         {
-            var schedule = ReviewBatch.ScheduleAsync(
-                CliOptions.Parse([
-                    "review",
-                    "batch",
-                    "--db",
-                    database,
-                    "--workspace",
-                    "workspace",
-                    "--session",
-                    "session",
-                    "--provider",
-                    "test",
-                    "--execute",
-                ]),
-                config,
-                token =>
-                {
-                    _ = Interlocked.Increment(ref passes);
-                    return Task.FromResult<string?>(selection);
-                },
-                (_, _) => Task.CompletedTask,
-                (_, pr, _, _, _) => Task.FromResult(BatchFixture.Live(pr)),
-                async options =>
-                {
-                    lock (runs)
-                    {
-                        runs.Add(options.Required("pr") + (options.Has("resume") ? ":resume" : ":fresh"));
-                    }
-
-                    // Each review runs until the batch stops.
-                    await Task.Delay(Timeout.InfiniteTimeSpan, cancellation.Token);
-                    return 0;
-                },
-                () => { },
-                (_, token) => Task.Delay(TimeSpan.FromMilliseconds(5), token),
-                () => new DateTimeOffset(2026, 10, 21, 12, 0, 0, TimeSpan.Zero),
-                Variables(("REVIEWD_ROOT", root)),
-                untilIdle: false,
-                cancellation.Token
+            using var batch = new BatchFixture(0, 1);
+            batch.WatchDelay = batch.LiveTick;
+            batch.SlowModeEnvironment = Variables(("REVIEWD_ROOT", root));
+            batch.Select(BatchFixture.Lanes(0, 1), (BatchFixture.Repo, "1", 'a'), (BatchFixture.Repo, "2", 'a'));
+            var until = batch.Now.AddMinutes(30);
+            File.WriteAllText(
+                Path.Combine(root, "ADMISSION-SLOW"),
+                until.UtcDateTime.ToString(
+                    "yyyy-MM-dd'T'HH:mm:ss'Z'",
+                    System.Globalization.CultureInfo.InvariantCulture
+                ) + "\t3 upstream 429/503 (ADO 2, Bluebird 1)\n"
             );
-            await Until(() => Started() >= 1);
-            // A pass that starts after this one began ran whole once the next one starts: 7 whole passes.
-            var seen = Volatile.Read(ref passes);
-            await Until(() => Volatile.Read(ref passes) >= seen + 8);
-            Started().Should().Be(1, "a slowed batch starts a new PR only while none of its reviews runs");
-            cancellation.Cancel();
-            await schedule;
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            batch.OnRunPrAsync = _ => release.Task;
+            int Started()
+            {
+                lock (batch.Runs)
+                {
+                    return batch.Runs.Count;
+                }
+            }
 
-            runs.Should().Equal("1:fresh");
-            Count(_out.ToString(), "Upstream slow mode until 2026-10-21 12:30:00Z").Should().Be(1);
+            var schedule = batch.RunLiveAsync();
+            try
+            {
+                await batch.UntilAsync(() => Started() >= 1);
+                await batch.AfterTicks(8);
+                Started().Should().Be(1, "a slowed batch starts a new PR only while none of its reviews runs");
+                release.SetResult();
+                await batch.UntilAsync(() => Started() == 2);
+            }
+            finally
+            {
+                // Stopped and joined before the fixture deletes its database, when an assertion above failed too. That
+                // failure stays the one reported: the join waits, bounded, and throws nothing.
+                _ = release.TrySetResult();
+                batch.Cancellation.Cancel();
+                _ = await Task.WhenAny(schedule, Task.Delay(TimeSpan.FromSeconds(10)));
+            }
+
+            await schedule.WaitAsync(TimeSpan.FromSeconds(10));
+            batch.Runs.Should().BeEquivalentTo(["1:fresh", "2:fresh"]);
+            Count(_out.ToString(), $"Upstream slow mode until {until:u}").Should().Be(1);
         }
         finally
         {
-            ReviewdSqlitePools.Clear(database);
             Directory.Delete(root, true);
         }
     }
@@ -432,20 +390,6 @@ public sealed class ReviewdBatchLogTests : IDisposable
         finally
         {
             File.Delete(path);
-        }
-    }
-
-    private static async Task Until(Func<bool> condition)
-    {
-        var deadline = DateTime.UtcNow.AddSeconds(10);
-        while (!condition())
-        {
-            if (DateTime.UtcNow > deadline)
-            {
-                throw new TimeoutException("The awaited batch state never arrived.");
-            }
-
-            await Task.Delay(5);
         }
     }
 

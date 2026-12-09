@@ -87,8 +87,6 @@ HOST_LOG_TAIL = 2 * 2**20
 # find it by this rule too (ReviewBatch.ResolveSlowFilePath, keepalive.sh): REVIEWD_SLOW_FILE, else $REVIEWD_ROOT/,
 # else the default root's, each read where it runs.
 SLOW_FILE = Path(os.environ.get("REVIEWD_SLOW_FILE") or ROOT / "ADMISSION-SLOW")
-# A file in a flag's staging directory this old is a run's leftover: see sweep.
-STAGING_LEFT = datetime.timedelta(minutes=10)
 SLOW_FOR = datetime.timedelta(minutes=30)
 THROTTLED = 3
 THROTTLE_WINDOW = datetime.timedelta(minutes=5)
@@ -812,44 +810,40 @@ def slow_until(path=None):
         return None
 
 
-def staging_dir(path):
-    """Where publish stages path's new text: a directory of that flag's own, beside it so the replace stays on one
-    filesystem. Only publish writes in it, so sweep can clear it without touching any other file, another store's flag
-    beside this one included."""
-    return path.with_name(f".{path.name}.staging")
+# A list while publish makes its staging file, None otherwise: a stop signal that arrives then waits in it (stopped).
+held = None
 
 
 def publish(path, text):
-    """Replaces path with text in one step, through a staging file of this run's own in staging_dir(path): a reader
-    sees the old file or the new one, and two runs never write the same staging file."""
-    staging_dir(path).mkdir(exist_ok=True)
-    handle, staging = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=staging_dir(path))
+    """Replaces path with text in one step, through a staging file this run makes new beside it (mkstemp: a name no
+    file had, so it never takes another store's flag, whatever that flag is named): a reader sees the old file or the
+    new one, and two runs never write the same staging file. Each run removes its own, a stopped one too: a stop that
+    arrives while mkstemp makes the file waits until publish holds its name. publish deletes no other file, so it
+    needs no sweep that could take a flag or follow a link. Only a run killed outright (SIGKILL) leaves its file."""
+    global held
+    handle = staging = None
     try:
+        held = []
+        try:
+            handle, staging = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+        finally:
+            signals, held = held, None
+            if signals:
+                raise SystemExit(128 + signals[0])
         with os.fdopen(handle, "w", encoding="utf-8") as out:
+            handle = None
             out.write(text)
         os.chmod(staging, 0o644)
         os.replace(staging, path)
     except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(staging)
+        # Closed first: Windows deletes no file that is still open.
+        if handle is not None:
+            with contextlib.suppress(OSError):
+                os.close(handle)
+        if staging is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(staging)
         raise
-
-
-def sweep(path):
-    """Removes the files in staging_dir(path) older than STAGING_LEFT. A run stopped between mkstemp and the try that
-    removes its file leaves one behind: a SIGTERM (a SystemExit) can land there, and a SIGKILL anywhere. Throttle sweeps
-    under the lock, so no run is staging; the age spares a file a writer without the lock (no flock) is still writing.
-    Blocking SIGTERM around mkstemp instead would be Linux-only (signal.pthread_sigmask) and miss a SIGKILL's file. A
-    sweep that fails only warns: a leftover file is no reason to leave slow mode off."""
-    try:
-        with os.scandir(staging_dir(path)) as entries:
-            for entry in entries:
-                if time.time() - entry.stat(follow_symlinks=False).st_mtime > STAGING_LEFT.total_seconds():
-                    os.unlink(entry.path)
-    except FileNotFoundError:
-        pass  # nothing staged yet, or a leftover already gone
-    except OSError as error:
-        print(f"slow mode's leftover staging files could not be swept: {error}", file=sys.stderr)
 
 
 def throttle(now, answers, path=None):
@@ -866,7 +860,6 @@ def throttle(now, answers, path=None):
     with open(path.with_name(path.name + ".lock"), "a") as lock:
         if fcntl:
             fcntl.flock(lock, fcntl.LOCK_EX)
-        sweep(path)
         until = max(now + SLOW_FOR, slow_until(path) or now).astimezone(datetime.timezone.utc)
         publish(path, f"{until:%Y-%m-%dT%H:%M:%SZ}\t{why}\n")
     try:
@@ -889,6 +882,9 @@ def check(now, probe, root=None):
 
 
 def stopped(signum, frame):
+    if held is not None:
+        held.append(signum)  # publish raises it once it holds its staging file's name
+        return
     raise SystemExit(128 + signum)
 
 
@@ -928,7 +924,7 @@ def main(argv):
         return check(now, probe)
     if command == "throttle":
         # systemd stops a run with SIGTERM. As SystemExit it unwinds through publish, which removes its staging file
-        # (a later run's sweep removes one the signal left before publish's try).
+        # (one that arrives while mkstemp makes it waits until publish holds its name).
         previous = signal.signal(signal.SIGTERM, stopped)
         try:
             return throttle_run(argv, now, probe)
