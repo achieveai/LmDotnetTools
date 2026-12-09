@@ -678,6 +678,11 @@ class Throttle(unittest.TestCase):
         """The last line doctor.log recorded."""
         return json.loads((self.root / "logs" / "doctor.log").read_text().splitlines()[-1])
 
+    def staged(self):
+        """The files in the flag's own staging directory."""
+        staging = self.root / ".ADMISSION-SLOW.staging"
+        return sorted(staging.iterdir()) if staging.exists() else []
+
     def test_three_ado_or_bluebird_429_or_503_set_slow_mode_whose_end_only_moves_later(self):
         # Two, a 500 and ADO's telemetry host are not throttling.
         telemetry = [("dc.services.visualstudio.com", 429)] * 5
@@ -769,33 +774,39 @@ class Throttle(unittest.TestCase):
                                               stderr="Error response from daemon: x\n"))
         self.assertEqual(code, 1)
         self.assertIn("CalledProcessError", err)
-        self.assertTrue(err.rstrip().endswith("exit status 1. Error response from daemon: x"), err[-200:])
+        self.assertTrue(err.rstrip().endswith("exit status 1. docker: the daemon refused the request"), err[-200:])
         self.assertEqual(self.slow.read_text(), "2026-10-21T12:30:00Z\tearlier\n")
         self.assertIn("CalledProcessError", (self.root / "logs" / "doctor.log").read_text())
 
-    def test_a_failed_read_names_its_exit_status_and_dockers_own_error_never_a_gateway_line(self):
-        # Nova's gateway prints lines that are not JSON, and one can name a destination. Docker prints its error last,
-        # so only a last line that starts as docker's does is kept.
+    def test_a_failed_read_names_its_exit_status_and_a_fixed_diagnostic_never_a_line_it_read(self):
+        # Nova's gateway prints lines that are not JSON, one can name a destination, and the gateway's own error starts
+        # "Error:". Only the start of docker's last line picks a fixed text; the line itself goes nowhere.
         failed = ("CalledProcessError: Command '['docker', 'logs', '--tail', '10000', "
                   "'lmdotnettools-gateway-gateway-1']' returned non-zero exit status 1.")
         banner = "gateway banner dev.azure.com\n"
-        for name, text, stderr, kept in [
-                ("a banner, then docker's error", banner, "Error response from daemon: x\n",
-                 " Error response from daemon: x"),
+        for name, text, stderr, said in [
+                ("no such container", banner,
+                 "Error response from daemon: No such container: lmdotnettools-gateway-gateway-1\n",
+                 " docker: no such container"),
+                ("another daemon error", banner, "Error response from daemon: dev.azure.com x\n",
+                 " docker: the daemon refused the request"),
+                ("no daemon", banner,
+                 "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. dev.azure.com?\n",
+                 " docker: cannot connect to the daemon"),
                 ("a banner and no error of docker's", banner, "", ""),
-                ("a gateway line shaped like docker's error, then a row",
-                 "Error: dev.azure.com refused\n" + gateway_line(NOW) + "\n", "", ""),
-                ("docker's own connection error", banner,
-                 "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n",
-                 " Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?")]:
+                ("the gateway's own error, last", gateway_line(NOW) + "\n",
+                 "Error: dev.azure.com/org refused: 401\n", ""),
+                ("the gateway's own error, then a row", "Error: dev.azure.com refused\n" + gateway_line(NOW) + "\n",
+                 "", "")]:
             with self.subTest(name):
                 self.slow.write_text("2026-10-21T12:30:00Z\tearlier\n")
                 code, err = self.main(gateway=Gateway(text, code=1, stderr=stderr))
                 self.assertEqual(code, 1)
-                self.assertEqual(self.logged()["error"], failed + kept)
-                self.assertEqual(err, f"could not read the gateway log: {failed}{kept}\n")
-                for gateway_text in ("banner", "azure"):
-                    self.assertNotIn(gateway_text, (self.root / "logs" / "doctor.log").read_text())
+                self.assertEqual(self.logged()["error"], failed + said)
+                self.assertEqual(err, f"could not read the gateway log: {failed}{said}\n")
+                for sink in ((self.root / "logs" / "doctor.log").read_text(), err):
+                    for gateway_text in ("banner", "azure", "refused:", "401", "docker.sock", "No such"):
+                        self.assertNotIn(gateway_text, sink)
                 self.assertEqual(self.slow.read_text(), "2026-10-21T12:30:00Z\tearlier\n")
 
     def test_docker_stderr_lines_are_read_and_counted_with_its_stdout(self):
@@ -871,9 +882,9 @@ class Throttle(unittest.TestCase):
         # About 3 MiB on Python 3.11 and 3.12; read whole, the line alone is 32 MiB.
         self.assertLess(peak, 5 * 2**20)
         self.assertIsNone(error.stderr, "not docker's error")
-        with self.subTest("docker's error is cut to 300 characters"):
-            error = read(Gateway([("Error: ", 1), ("x", long)], code=1))[1]
-            self.assertEqual(error.stderr, "Error: " + "x" * 293)
+        with self.subTest("a long last line of docker's is named by its start alone"):
+            error = read(Gateway([("Error response from daemon: ", 1), ("x", long)], code=1))[1]
+            self.assertEqual(error.stderr, "docker: the daemon refused the request")
         with self.subTest("the line after it is a line of its own"):
             found = read(Gateway([("x", long), ("\n" + gateway_line(NOW, "agency.internal", 503) + "\n", 1)]))[0]
             self.assertEqual(found, (collections.Counter(Bluebird=1), NOW, 2))
@@ -966,17 +977,37 @@ class Throttle(unittest.TestCase):
         self.assertEqual(doctor.slow_until(self.slow), NOW + minutes(20))
 
     def test_each_run_stages_its_own_file_and_leaves_none_behind(self):
-        other = self.root / "ADMISSION-SLOW.tmp"
-        other.write_text("keep")
         self.throttle(NOW, *[("agency.internal", 503)] * 3)
-        self.assertEqual(other.read_text(), "keep", "another writer's staging file is not this run's")
-        self.assertEqual(list(self.root.glob("ADMISSION-SLOW.*.tmp")), [])
+        self.assertTrue((self.root / ".ADMISSION-SLOW.staging").is_dir(), "staged in the flag's own directory")
+        self.assertEqual(self.staged(), [])
         for error in (OSError("disk full"), KeyboardInterrupt()):
             with self.subTest(type(error).__name__), mock.patch.object(doctor.os, "replace", side_effect=error), \
                     self.assertRaises(type(error)):
                 self.throttle(NOW, *[("agency.internal", 503)] * 3)
-            self.assertEqual(list(self.root.glob("ADMISSION-SLOW.*.tmp")), [],
-                             "a failed or interrupted publish removes its staging file")
+            self.assertEqual(self.staged(), [], "a failed or interrupted publish removes its staging file")
+
+    def test_the_sweep_leaves_every_file_beside_the_flag_another_stores_flag_included(self):
+        # REVIEWD_SLOW_FILE can put another store's flag beside this one, under any name, and a 30-minute flag is
+        # older than STAGING_LEFT while it is still on.
+        aged = time.time() - (doctor.STAGING_LEFT + minutes(1)).total_seconds()
+        siblings = [self.root / name for name in ("ADMISSION-SLOW.nova.tmp", "ADMISSION-SLOW.tmp", "OTHER-SLOW")]
+        for sibling in siblings:
+            sibling.write_text("2026-10-21T12:40:00Z\tanother store's\n")
+            os.utime(sibling, (aged, aged))
+        self.assertEqual(self.throttle(NOW, *[("agency.internal", 503)] * 3), NOW + doctor.SLOW_FOR)
+        self.assertEqual([sibling.name for sibling in siblings if not sibling.exists()], [], "none was swept")
+        for sibling in siblings:
+            self.assertEqual(sibling.read_text(), "2026-10-21T12:40:00Z\tanother store's\n", sibling.name)
+
+    def test_a_sweep_that_cannot_list_the_staging_directory_warns_and_still_publishes(self):
+        log = self.root / "gateway.log"
+        log.write_text("".join(gateway_line(utcnow() - minutes(1), "agency.internal", 503) + "\n" for _ in range(3)))
+        with mock.patch.object(doctor.os, "scandir", side_effect=PermissionError(13, "Permission denied")):
+            code, err = self.main("--from", str(log))
+        self.assertEqual((code, err), (0, "slow mode's leftover staging files could not be swept: "
+                                          "[Errno 13] Permission denied\n"))
+        self.assertTrue(self.slow.read_text().endswith("\t3 upstream 429/503 (Bluebird 3)\n"))
+        self.assertEqual(self.logged()["detail"], "3 upstream 429/503 (Bluebird 3)")
 
     @unittest.skipUnless(hasattr(signal, "raise_signal"), "Python 3.8+")
     def test_a_sigterm_while_publishing_exits_143_removes_the_staging_file_and_restores_the_handler(self):
@@ -994,7 +1025,7 @@ class Throttle(unittest.TestCase):
             self.assertIs(signal.getsignal(signal.SIGTERM), before, "and the earlier one is back")
         finally:
             signal.signal(signal.SIGTERM, saved)
-        self.assertEqual(list(self.root.glob("ADMISSION-SLOW.*.tmp")), [])
+        self.assertEqual(self.staged(), [])
         self.assertFalse(self.slow.exists())
 
     def test_a_staging_file_a_sigterm_left_before_publishs_try_is_swept_by_a_later_run(self):
@@ -1006,14 +1037,14 @@ class Throttle(unittest.TestCase):
             raise SystemExit(143)
         with mock.patch.object(doctor.tempfile, "mkstemp", stopped), self.assertRaises(SystemExit):
             self.throttle(NOW, *[("agency.internal", 503)] * 3)
-        [left] = self.root.glob("ADMISSION-SLOW.*.tmp")
+        [left] = self.staged()
         aged = time.time() - (doctor.STAGING_LEFT + minutes(1)).total_seconds()
         os.utime(left, (aged, aged))
         # One younger than STAGING_LEFT may still be written by a writer that took no lock.
-        young = self.root / "ADMISSION-SLOW.young.tmp"
+        young = left.with_name("ADMISSION-SLOW.young.tmp")
         young.write_text("x")
         self.assertEqual(self.throttle(NOW, *[("agency.internal", 503)] * 3), NOW + doctor.SLOW_FOR)
-        self.assertEqual(list(self.root.glob("ADMISSION-SLOW.*.tmp")), [young])
+        self.assertEqual(self.staged(), [young])
 
     @unittest.skipUnless(doctor.fcntl, "flock exists on Linux, where the timer runs")
     def test_a_run_waits_for_another_runs_lock_before_it_reads_the_end(self):

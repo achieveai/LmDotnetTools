@@ -44,8 +44,8 @@ except ImportError:  # Windows, where only the tests run
     fcntl = None
 
 HOME = Path(__file__).resolve().parent.parent  # the install this copy runs from (Nova's)
-# An empty REVIEWD_ROOT is unset, as in judge-tick.sh, keepalive.sh and ReviewBatch.SlowFilePath: Path("") is the
-# working directory, where no reader looks for ADMISSION-SLOW.
+# An empty REVIEWD_ROOT is unset, as in judge-tick.sh, keepalive.sh and ReviewBatch.ResolveSlowFilePath: Path("") is
+# the working directory, where no reader looks for ADMISSION-SLOW.
 ROOT = Path(os.environ.get("REVIEWD_ROOT") or HOME.parent)
 NO_PROGRESS = datetime.timedelta(hours=2)
 NO_PICK = datetime.timedelta(minutes=50)
@@ -84,10 +84,10 @@ STALL_KEY = "fleet:no-reviews:"
 HOST_LOG_TAIL = 2 * 2**20
 # Fleet slow mode. Every store shares one ADO and one Bluebird quota. While they answer 429/503, each batch starts a
 # new review only when none of its own runs (ReviewBatch reads this file), and keep-alive does not pick. Both readers
-# find it by this rule too (ReviewBatch.SlowFilePath, keepalive.sh): REVIEWD_SLOW_FILE, else $REVIEWD_ROOT/, else the
-# default root's, each read where it runs.
+# find it by this rule too (ReviewBatch.ResolveSlowFilePath, keepalive.sh): REVIEWD_SLOW_FILE, else $REVIEWD_ROOT/,
+# else the default root's, each read where it runs.
 SLOW_FILE = Path(os.environ.get("REVIEWD_SLOW_FILE") or ROOT / "ADMISSION-SLOW")
-# A staging file of SLOW_FILE this old is a run's leftover: see sweep.
+# A file in a flag's staging directory this old is a run's leftover: see sweep.
 STAGING_LEFT = datetime.timedelta(minutes=10)
 SLOW_FOR = datetime.timedelta(minutes=30)
 THROTTLED = 3
@@ -102,8 +102,12 @@ GATEWAY_TAILS = (10000, 50000)
 GATEWAY_TIMEOUT = 60
 # The longest gateway line read, in characters. Its rows are short JSON; a longer line is one line that is not a row.
 GATEWAY_LINE = 2**20
-# How docker's own error starts. Docker prints it after the log, so it is the run's last line.
-DOCKER_ERRORS = ("Error response from daemon:", "Error:", "Cannot connect to the Docker daemon")
+# What a failed read says of docker's own error, by how the run's last line starts (docker prints it after the log),
+# first match wins. Only this fixed text is logged, never the line: a gateway line can name a destination, which can
+# carry credentials. A bare "Error:" says nothing, since the gateway's own error starts so too.
+DOCKER_ERRORS = (("Error response from daemon: No such container", "docker: no such container"),
+                 ("Error response from daemon:", "docker: the daemon refused the request"),
+                 ("Cannot connect to the Docker daemon", "docker: cannot connect to the daemon"))
 
 
 def ts(value):
@@ -202,18 +206,18 @@ class Probe:
         gateway has no TTY and wrote no stderr in 24 h in December 2026; with a TTY docker prints one stream.) A line
         longer than GATEWAY_LINE reaches read as one blank line, and the rest of it is skipped unread, so a stream with
         no newline is never held whole. A run that times out or exits nonzero raises, whatever it printed first: part of
-        a log is no evidence either way. Its error names the exit status and, only when the last line starts as
-        docker's own error does (DOCKER_ERRORS), that line. Any other line is the gateway's: Nova's gateway prints
-        lines that are not JSON, and one can name a destination, which can carry credentials."""
+        a log is no evidence either way. Its error names the exit status and, when the last line starts as one of
+        docker's own errors does, that error's fixed text (DOCKER_ERRORS). It never carries a line it read: Nova's
+        gateway prints lines that are not JSON, and one can name a destination, which can carry credentials."""
         command = ["docker", "logs", "--tail", str(tail), GATEWAY]
-        expired, last = threading.Event(), [""]
+        expired, said = threading.Event(), [None]
         with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                               errors="replace") as proc:
 
             def lines():
                 while line := proc.stdout.readline(GATEWAY_LINE):
-                    if line.strip():
-                        last[0] = line.strip()[:300]
+                    if not line.isspace():
+                        said[0] = next((text for start, text in DOCKER_ERRORS if line.startswith(start)), None)
                     if len(line) == GATEWAY_LINE and not line.endswith("\n"):
                         line = "\n"
                         while (rest := proc.stdout.readline(GATEWAY_LINE)) and not rest.endswith("\n"):
@@ -240,8 +244,7 @@ class Probe:
             if expired.is_set():
                 raise subprocess.TimeoutExpired(command, GATEWAY_TIMEOUT)
             if proc.returncode != 0:
-                raise subprocess.CalledProcessError(proc.returncode, command,
-                                                    stderr=last[0] if last[0].startswith(DOCKER_ERRORS) else None)
+                raise subprocess.CalledProcessError(proc.returncode, command, stderr=said[0])
             return result
 
 
@@ -809,10 +812,18 @@ def slow_until(path=None):
         return None
 
 
+def staging_dir(path):
+    """Where publish stages path's new text: a directory of that flag's own, beside it so the replace stays on one
+    filesystem. Only publish writes in it, so sweep can clear it without touching any other file, another store's flag
+    beside this one included."""
+    return path.with_name(f".{path.name}.staging")
+
+
 def publish(path, text):
-    """Replaces path with text in one step, through a staging file of this run's own in the same directory: a reader
+    """Replaces path with text in one step, through a staging file of this run's own in staging_dir(path): a reader
     sees the old file or the new one, and two runs never write the same staging file."""
-    handle, staging = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    staging_dir(path).mkdir(exist_ok=True)
+    handle, staging = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=staging_dir(path))
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as out:
             out.write(text)
@@ -825,14 +836,20 @@ def publish(path, text):
 
 
 def sweep(path):
-    """Removes publish's staging files of path older than STAGING_LEFT. A run stopped between mkstemp and the try that
+    """Removes the files in staging_dir(path) older than STAGING_LEFT. A run stopped between mkstemp and the try that
     removes its file leaves one behind: a SIGTERM (a SystemExit) can land there, and a SIGKILL anywhere. Throttle sweeps
     under the lock, so no run is staging; the age spares a file a writer without the lock (no flock) is still writing.
-    Blocking SIGTERM around mkstemp instead would be Linux-only (signal.pthread_sigmask) and miss a SIGKILL's file."""
-    for staging in path.parent.glob(glob.escape(path.name) + ".*.tmp"):
-        with contextlib.suppress(OSError):
-            if time.time() - staging.stat().st_mtime > STAGING_LEFT.total_seconds():
-                staging.unlink()
+    Blocking SIGTERM around mkstemp instead would be Linux-only (signal.pthread_sigmask) and miss a SIGKILL's file. A
+    sweep that fails only warns: a leftover file is no reason to leave slow mode off."""
+    try:
+        with os.scandir(staging_dir(path)) as entries:
+            for entry in entries:
+                if time.time() - entry.stat(follow_symlinks=False).st_mtime > STAGING_LEFT.total_seconds():
+                    os.unlink(entry.path)
+    except FileNotFoundError:
+        pass  # nothing staged yet, or a leftover already gone
+    except OSError as error:
+        print(f"slow mode's leftover staging files could not be swept: {error}", file=sys.stderr)
 
 
 def throttle(now, answers, path=None):

@@ -89,7 +89,7 @@ internal static class ReviewBatch
                 EnsureNoDaemon,
                 (delay, cancellation) => Task.Delay(delay, cancellation),
                 () => DateTimeOffset.UtcNow,
-                SlowFilePath,
+                Environment.GetEnvironmentVariable,
                 untilIdle: false,
                 token
             );
@@ -403,14 +403,9 @@ internal static class ReviewBatch
     // How often a running batch rereads the selection and looks for a free slot.
     internal static readonly TimeSpan Tick = TimeSpan.FromSeconds(5);
 
-    // Fleet slow mode: doctor.py throttle writes "<UTC until>\t<why>" here while ADO or Bluebird answer 429/503. Every
-    // batch on the host shares their quota, so until then each starts a new review only when none of its own runs, and
-    // keep-alive picks nothing.
-    internal static readonly string SlowFilePath = ResolveSlowFilePath(
-        Environment.GetEnvironmentVariable,
-        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
-    );
-
+    // Fleet slow mode: doctor.py throttle writes "<UTC until>\t<why>" to the slow-mode file while ADO or Bluebird answer
+    // 429/503. Every batch on the host shares their quota, so until then each starts a new review only when none of its
+    // own runs, and keep-alive picks nothing.
     /// <summary>
     /// Where the slow-mode file is, by the rule doctor.py writes it and keepalive.sh reads it: <c>REVIEWD_SLOW_FILE</c>,
     /// else <c>$REVIEWD_ROOT/ADMISSION-SLOW</c>, else the default root's under <paramref name="userProfile" />. An
@@ -421,13 +416,23 @@ internal static class ReviewBatch
         : environment("REVIEWD_ROOT") is { Length: > 0 } root ? Path.GetFullPath(Path.Combine(root, "ADMISSION-SLOW"))
         : Path.Combine(userProfile, ".local", "share", "lmdotnettools-review-daemon", "ADMISSION-SLOW");
 
-    /// <summary>The slow-mode end the file at <paramref name="path" /> names, or null when it is missing or unreadable.</summary>
+    // UTF-8 that throws on a byte it cannot decode, where File.ReadAllText would replace it or honor a UTF-16 mark.
+    private static readonly System.Text.UTF8Encoding StrictUtf8 = new(false, throwOnInvalidBytes: true);
+
+    /// <summary>
+    /// The slow-mode end the file at <paramref name="path" /> names, or null when it is missing or unreadable. As the
+    /// ops readers do, it reads UTF-8 only, with or without a byte order mark: a file that is not UTF-8, UTF-16
+    /// included, is no slow mode, so the batch and keep-alive never disagree on one.
+    /// </summary>
     internal static DateTimeOffset? SlowUntil(string path)
     {
         try
         {
+            var bytes = File.ReadAllBytes(path).AsSpan();
+            var bom = System.Text.Encoding.UTF8.Preamble;
+            var text = StrictUtf8.GetString(bytes.StartsWith(bom) ? bytes[bom.Length..] : bytes);
             return DateTimeOffset.TryParse(
-                File.ReadAllText(path).Split('\t', 2)[0].Trim(),
+                text.Split('\t', 2)[0].Trim(),
                 System.Globalization.CultureInfo.InvariantCulture,
                 System.Globalization.DateTimeStyles.AssumeUniversal,
                 out var until
@@ -435,11 +440,46 @@ internal static class ReviewBatch
                 ? until
                 : null;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex)
+            when (ex is IOException or UnauthorizedAccessException or System.Text.DecoderFallbackException)
         {
             return null;
         }
     }
+
+    /// <summary>
+    /// The batch as <see cref="RunBatchAsync"/> runs it: the slow-mode file is where <paramref name="environment" />
+    /// puts it (<see cref="ResolveSlowFilePath"/>), the default root's under this user's profile. The batch passes the
+    /// process's own variables.
+    /// </summary>
+    internal static Task ScheduleAsync(
+        CliOptions options,
+        ReviewdConfig config,
+        Func<CancellationToken, Task<string?>> readSelection,
+        Func<string, CancellationToken, Task> prepare,
+        Func<string, string, int, string, CancellationToken, Task<JsonObject>> eligibility,
+        Func<CliOptions, Task<int>> run,
+        Action checkProducer,
+        Func<TimeSpan, CancellationToken, Task> delay,
+        Func<DateTimeOffset> now,
+        Func<string, string?> environment,
+        bool untilIdle,
+        CancellationToken ct
+    ) =>
+        ScheduleAsync(
+            options,
+            config,
+            readSelection,
+            prepare,
+            eligibility,
+            run,
+            checkProducer,
+            delay,
+            now,
+            ResolveSlowFilePath(environment, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)),
+            untilIdle,
+            ct
+        );
 
     /// <summary>
     /// Runs the batch from one saved queue per workspace (<see cref="QueueKey"/>). Each pass merges the latest
@@ -536,7 +576,7 @@ internal static class ReviewBatch
         string? mergeError = null;
         // The selection this batch last reported idle; reset once anything runs.
         string? reportedIdle = null;
-        // Set while the slow-mode file (slowFile) names a time still ahead: see SlowFilePath.
+        // Set while the slow-mode file (slowFile) names a time still ahead: see ResolveSlowFilePath.
         DateTimeOffset? slowUntil = null;
         try
         {
