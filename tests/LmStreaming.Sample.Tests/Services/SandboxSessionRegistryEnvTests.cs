@@ -363,8 +363,9 @@ public class SandboxSessionRegistryEnvTests
     /// <summary>
     /// A PATCH the gateway applied whose caller never saw the answer, because the caller stopped waiting or the
     /// reply was lost: the registry cannot know the session now carries the new map, so it must stop believing the
-    /// old one. Kept, the old entry made a sibling whose desired map equals it diff to nothing, and the session
-    /// went on carrying the abandoned map. The sibling now reads the env back and PATCHes it to its own map.
+    /// old one. Believed, the old map made a sibling whose desired map equals it diff to nothing, and the session
+    /// went on carrying the abandoned map. The sibling now reads the env back and PATCHes it to its own map. The
+    /// entry itself stays, under the last confirmed activation, so an edit-time reapply still finds the session.
     /// </summary>
     [Theory]
     [InlineData(true)]
@@ -404,17 +405,53 @@ public class SandboxSessionRegistryEnvTests
 
         gate.SetResult();
         gateway.Env.Should().Equal(new Dictionary<string, string> { ["A"] = "2" }, "the gateway applied the PATCH");
-        var entryKept = registry.TryGetLastActivatedThread(session.SessionId, out _);
+        // Between the two, the edit-time reapply readers still find the session, under the last confirmed thread.
+        registry
+            .TryGetLastActivatedThread(session.SessionId, out var between)
+            .Should()
+            .BeTrue("the entry stays, so an edit-time reapply still reaches this live session");
+        between.Should().Be("t1", "the unanswered PATCH confirmed nothing, so the stamp is the last confirmed one");
 
         var sibling = await registry.EnsureSessionEnvAsync(session.SessionId, shared, "t1");
 
         sibling.Should().Be(SandboxEnvApplyResult.Patched, "the session carries the abandoned map, not the sibling's");
         gateway.GetCalls.Should().Be(readsBefore + 1, "the next call reads the session's env back before diffing");
         gateway.Env.Should().Equal(shared);
-        // Between the two, the edit-time reapply readers saw no entry, so they skipped the session.
-        entryKept.Should().BeFalse("the entry no longer said what the session carries, so it was gone");
         registry.TryGetLastActivatedThread(session.SessionId, out var last).Should().BeTrue();
         last.Should().Be("t1");
+    }
+
+    /// <summary>
+    /// After an unanswered PATCH the cached map may be one the session no longer carries, so the read before the
+    /// diff is required. When that read fails, the reconcile fails too: falling back to the cached map, as a
+    /// create-time seed does, would diff a sibling with the old map to nothing and leave the abandoned map in
+    /// place. The entry stays as it was, so the next call reads the env back and corrects it.
+    /// </summary>
+    [Fact]
+    public async Task Ensure_AfterAnUnansweredPatch_AFailedReadFailsTheReconcile_InsteadOfDiffingAgainstTheOldMap()
+    {
+        using var baseDir = new SandboxEnvTestSupport.TempWorkspaceBase();
+        var gateway = new ApplyingEnvGateway();
+        await using var registry = CreateRegistry(baseDir.Path, gateway);
+        var session = await registry.GetOrCreateSessionAsync(new WorkspaceRef("ws"));
+        var shared = new Dictionary<string, string> { ["A"] = "1" };
+        _ = await registry.EnsureSessionEnvAsync(session.SessionId, shared, "t1");
+        _ = gateway.AbandonNextPatch(failReply: true);
+        var edit = () =>
+            registry.EnsureSessionEnvAsync(session.SessionId, new Dictionary<string, string> { ["A"] = "2" }, "t2");
+        _ = await edit.Should().ThrowAsync<SandboxException>();
+
+        gateway.FailGets = true;
+        var unread = () => registry.EnsureSessionEnvAsync(session.SessionId, shared, "t1");
+
+        _ = await unread.Should().ThrowAsync<SandboxException>("the session's env could not be read back");
+        gateway.Env.Should().Equal(new Dictionary<string, string> { ["A"] = "2" });
+
+        gateway.FailGets = false;
+        (await registry.EnsureSessionEnvAsync(session.SessionId, shared, "t1"))
+            .Should()
+            .Be(SandboxEnvApplyResult.Patched);
+        gateway.Env.Should().Equal(shared);
     }
 
     /// <summary>
@@ -593,6 +630,9 @@ public class SandboxSessionRegistryEnvTests
 
         public int GetCalls => Volatile.Read(ref _getCalls);
 
+        /// <summary>While set, GET .../env answers 500 instead of the map.</summary>
+        public bool FailGets { get; set; }
+
         public Dictionary<string, string> Env
         {
             get
@@ -649,7 +689,7 @@ public class SandboxSessionRegistryEnvTests
             if (request.Method == HttpMethod.Get)
             {
                 _ = Interlocked.Increment(ref _getCalls);
-                return EnvResponse();
+                return FailGets ? new HttpResponseMessage(HttpStatusCode.InternalServerError) : EnvResponse();
             }
 
             using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
