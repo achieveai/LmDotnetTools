@@ -20,9 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (#1001).** A retire queued while a conversation delete still reads its sandbox records used to take the sandbox out
   of its slot unseen by that delete, so the delete removed the conversation and left the sandbox running. The delete
   now deletes that sandbox, and the retire skips it; that delete removes the sandbox's webhook secret off the owner's
-  release queue, so the owner's queue does not wait for that removal (if the gateway refuses that DELETE, a later
-  release that retries it removes the secret on the queue, as for any other sandbox); if the delete is abandoned
-  instead, the retire retires it as before. Before it commits, the delete waits for the conversation's sandboxes still
+  release queue (if the gateway refuses that DELETE, a later release that retries it removes the secret on the queue,
+  as for any other sandbox), so the owner's release queue does not await that removal itself; a create waiting on the
+  store lock can still hold a later release of the same owner. If the delete is abandoned instead, the retire retires
+  it as before. Before it commits, the delete waits for the conversation's sandboxes still
   being created or adopted, so each is deleted once, and looks again before it commits; a delete still waiting when
   its 30-second wait ends is abandoned (503) and keeps the conversation and its records, even while an adoption is
   stuck in synchronous I/O: a sandbox's create or adoption now starts on the thread pool, so it blocks none of its
