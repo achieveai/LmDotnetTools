@@ -9,7 +9,8 @@ namespace LmStreaming.Sample.Tests.TestDoubles;
 /// A switch rather than a real agent with a held store, for the reason <see cref="FakeMultiTurnAgent.RefuseAccepts"/>
 /// is one: a host test needs the outcome, and the refusal itself is pinned where it lives, in
 /// <c>LmMultiTurn.Tests.Persistence.UnsavedRowLimitTests</c>. The sends are re-implemented on the interface
-/// because the base double's are not virtual.
+/// because the base double's are not virtual. A refused <c>TrySendAsync</c> honours
+/// <see cref="FakeMultiTurnAgent.SendGate"/> before it throws, so a test can act while a refusal is in flight.
 /// </remarks>
 internal sealed class BackloggedAgent(string threadId) : FakeMultiTurnAgent(threadId), IMultiTurnAgent
 {
@@ -22,12 +23,28 @@ internal sealed class BackloggedAgent(string threadId) : FakeMultiTurnAgent(thre
         CancellationToken ct
     ) => Backlogged ? throw Refusal() : SendAsync(messages, inputId, parentRunId, ct);
 
-    ValueTask<SendReceipt?> IMultiTurnAgent.TrySendAsync(
+    async ValueTask<SendReceipt?> IMultiTurnAgent.TrySendAsync(
         List<IMessage> messages,
         string? inputId,
         string? parentRunId,
         CancellationToken ct
-    ) => Backlogged ? throw Refusal() : TrySendAsync(messages, inputId, parentRunId, ct);
+    )
+    {
+        if (!Backlogged)
+        {
+            return await TrySendAsync(messages, inputId, parentRunId, ct);
+        }
+
+        if (SendGate is { } gate)
+        {
+            _ = SendEntered.TrySetResult();
+
+            // A guard, never a sleep: the wait ends the moment the test opens the gate.
+            await gate.Task.WaitAsync(TimeSpan.FromSeconds(30), ct);
+        }
+
+        throw Refusal();
+    }
 
     private TranscriptStoreUnresponsiveException Refusal() => new(ThreadId, unsavedRows: 200, limit: 200);
 }

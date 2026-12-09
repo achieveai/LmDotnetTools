@@ -201,4 +201,39 @@ public sealed class TodoNotificationDeliveryTests
             await Wait.ForTeardownAsync(manager, "the sub-agent manager under test");
         }
     }
+
+    /// <summary>
+    ///     A root conversation that refuses new input while its store is behind (#1038) answers a nudge with a
+    ///     refusal: the same <c>false</c> the sub-agent path returns for it, which the board's caller logs as a
+    ///     Warning. Thrown instead, the refusal reached the caller's catch-all and was logged as an Error.
+    /// </summary>
+    [Fact]
+    public async Task DeliverAsync_ToARootThatRefusesNewInputWhileItsStoreIsBehind_ReportsARefusal()
+    {
+        var root = new Mock<IMultiTurnAgent>();
+        root.Setup(p =>
+                p.TrySendAsync(
+                    It.IsAny<List<IMessage>>(),
+                    It.IsAny<string?>(),
+                    It.IsAny<string?>(),
+                    It.IsAny<CancellationToken>()
+                )
+            )
+            .Returns(
+                ValueTask.FromException<SendReceipt?>(
+                    new TranscriptStoreUnresponsiveException("root-thread", unsavedRows: 200, limit: 200)
+                )
+            );
+        var nudge = NotifyMessage.Create(NotifyKinds.TodoNudge, detail: "T1 is still assigned to you", label: "root");
+
+        var delivered = await TodoNotificationDelivery.DeliverAsync(
+            root.Object,
+            manager: null,
+            targetName: null,
+            nudge,
+            CancellationToken.None
+        );
+
+        delivered.Should().BeFalse("the root refused the nudge; nothing failed");
+    }
 }
