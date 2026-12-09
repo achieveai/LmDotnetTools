@@ -3309,7 +3309,7 @@ public sealed class ReviewdRunnerTests
         private readonly ReviewdConfig _config = new(new ConfigurationBuilder().Build());
         private readonly string _database = Path.Combine(Path.GetTempPath(), $"reviewd-batch-{Guid.NewGuid():N}.db");
 
-        // The batch's slow-mode file (ReviewBatch.SlowFilePath); absent until a test throttles the batch.
+        // The batch's slow-mode file (ReviewBatch.ResolveSlowFilePath); absent until a test throttles the batch.
         public string SlowFile { get; } = Path.Combine(Path.GetTempPath(), $"reviewd-slow-{Guid.NewGuid():N}");
 
         // Throttles the batch as doctor.py throttle does, until the given time.
