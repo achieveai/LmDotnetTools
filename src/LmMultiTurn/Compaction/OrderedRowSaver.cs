@@ -51,6 +51,9 @@ internal sealed class OrderedRowSaver(
     private Exception? _lastFailure;
     private Task? _pump;
 
+    // The drain still running, shared by every caller of DrainAsync until it ends. Guarded by _gate.
+    private Task? _drain;
+
     /// <summary>Rows not yet durable.</summary>
     public int Waiting
     {
@@ -99,7 +102,30 @@ internal sealed class OrderedRowSaver(
     ///     it is waited for and does not count as the retry. Completes when the queue is empty or a row still cannot
     ///     be written; it never faults, so the caller reads <see cref="Waiting" /> to tell which.
     /// </summary>
-    public async Task DrainAsync()
+    /// <remarks>
+    ///     A caller that arrives while a drain runs shares it. Each drain waits on the pump, so with a store that
+    ///     never answers a drain per caller left one more waiter on that pump for every stop and restart (#1039).
+    ///     A shared drain still covers rows queued after it began: it ends only once it finds the queue empty or
+    ///     not moving, and it stops being shared in the same lock.
+    /// </remarks>
+    public Task DrainAsync()
+    {
+        lock (_gate)
+        {
+            if (_drain is { IsCompleted: false } running)
+            {
+                return running;
+            }
+
+            var drain = DrainCoreAsync();
+            // One that finished before it returned has already let go of the field; keeping it would share a
+            // finished drain with a caller that has rows to wait for.
+            _drain = drain.IsCompleted ? null : drain;
+            return drain;
+        }
+    }
+
+    private async Task DrainCoreAsync()
     {
         Task? running;
         lock (_gate)
@@ -122,6 +148,7 @@ internal sealed class OrderedRowSaver(
                 before = _queue.Count;
                 if (before == 0)
                 {
+                    _drain = null;
                     return;
                 }
 
@@ -134,6 +161,7 @@ internal sealed class OrderedRowSaver(
             {
                 if (_queue.Count >= before)
                 {
+                    _drain = null;
                     return;
                 }
             }

@@ -197,6 +197,29 @@ public class OrderedRowSaverTests
     }
 
     [Fact]
+    public async Task ADrainRequestedWhileOneRuns_SharesIt_AndItStillCoversRowsQueuedMeanwhile()
+    {
+        // Each drain waits on the pump, so with a store that never answers, a drain per caller left one more
+        // waiter on that pump for every stop and restart (#1039).
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new ScriptedStore((row, _) => row.Id == "held" ? release.Task : null);
+        var saver = new OrderedRowSaver(store.Object, Thread, NullLogger.Instance);
+
+        _ = saver.Enqueue(Row("held"));
+        await store.FirstAttemptStarted.WaitAsync(Limit);
+        var first = saver.DrainAsync();
+        _ = saver.Enqueue(Row("later"));
+        var second = saver.DrainAsync();
+
+        second.Should().BeSameAs(first, "a drain still running is shared rather than waited on twice");
+
+        release.SetResult();
+        await first.WaitAsync(Limit);
+        (await StoredIdsAsync(store.Object)).Should().Equal(["held", "later"], "the shared drain covers both");
+        saver.Waiting.Should().Be(0);
+    }
+
+    [Fact]
     public async Task ARowAlreadyStored_DoesNotBlockTheRowsBehindIt_OnSqlite()
     {
         await using var stores = new ConversationStoreHarness();

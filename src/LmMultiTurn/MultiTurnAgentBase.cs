@@ -146,6 +146,20 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     // _issuedSaves.
     private Task _lastRowSave = Task.CompletedTask;
 
+    // How many unfinished saves TrackIssuedSave has recorded. A join over them ends only once a whole round
+    // of it saw no save issued meanwhile, so a wait that shares an older join still covers the rows issued
+    // since that join began. Guarded by _issuedSaves.
+    private long _issuedSaveCount;
+
+    // The one join over issued saves still running, or null. Every wait for issued saves shares it rather
+    // than starting its own: each join holds a continuation on every save it covers, so with a store that
+    // never answers a join per wait added one more for every stop and restart (#1039). Guarded by
+    // _issuedSaves.
+    private Task? _issuedJoin;
+
+    // How many rounds the issued-save join has started. Test seam only.
+    private int _issuedJoinRounds;
+
     // A wait for issued saves that ran out of budget, kept until it finishes. Every row issued since is
     // saved behind it, so waiting again while it is unfinished cannot succeed sooner.
     private Task? _expiredSaveWait;
@@ -653,6 +667,7 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
         lock (_issuedSaves)
         {
             _ = _issuedSaves.Add(save);
+            _issuedSaveCount++;
         }
 
         // Registered after the add, so a save that finished in between is still removed.
@@ -707,10 +722,17 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     internal Task ExpiredSaveWaitForTest => Volatile.Read(ref _expiredSaveWait) ?? Task.CompletedTask;
 
     /// <summary>
+    /// Test seam: how many rounds the shared join over issued row saves has started, each one a call to
+    /// <see cref="WaitForIssuedSavesAsync"/>. While a save is held this stays put however many waits come and go.
+    /// </summary>
+    internal int IssuedJoinRoundsForTest => Volatile.Read(ref _issuedJoinRounds);
+
+    /// <summary>
     /// Waits for the row saves issued so far, for at most <see cref="IssuedSavesWaitBudget"/>, and reports
     /// whether they all finished. Past the budget the saves carry on in the background. While a wait that
     /// ran out is still unfinished this does not wait again: every row issued since is saved behind it.
-    /// Cancellation, including one that lands as the budget runs out, is thrown.
+    /// Cancellation, including one that lands as the budget runs out, is thrown. Every wait shares one join
+    /// over the saves, so a wait that ends early leaves nothing of its own behind.
     /// </summary>
     internal async Task<bool> WaitForIssuedSavesWithinBudgetAsync(string? runId, CancellationToken ct)
     {
@@ -727,7 +749,7 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
             return false;
         }
 
-        var issued = WaitForIssuedSavesAsync();
+        var issued = JoinIssuedSaves();
         try
         {
             await issued.WaitAsync(IssuedSavesWaitBudget, SaveWaitClock, ct).ConfigureAwait(false);
@@ -736,9 +758,11 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
         catch (TimeoutException)
         {
             SaveWaitExpiredForTest?.Invoke();
+            // Recorded before a stop is honoured: the saves are as unfinished whatever ends this wait, and a run
+            // restarted after the stop must skip its wait, not run out a second budget behind them (#1039).
+            Volatile.Write(ref _expiredSaveWait, issued);
             // A stop that lands as the budget runs out still stops the run: nothing may report it completed.
             ct.ThrowIfCancellationRequested();
-            Volatile.Write(ref _expiredSaveWait, issued);
             Logger.LogWarning(
                 "Run {RunId} on thread {ThreadId} goes ahead with message saves still unfinished after {Budget}",
                 runId,
@@ -752,6 +776,74 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
             Logger.LogWarning(ex, "Waiting for issued message saves failed for thread {ThreadId}", ThreadId);
             return false;
         }
+    }
+
+    /// <summary>
+    /// The join every wait for issued saves shares: the one still running, or a new one once the last has
+    /// finished. It completes once every save issued before its final round has finished, so sharing an
+    /// older join still covers the rows issued after it began.
+    /// </summary>
+    private Task JoinIssuedSaves()
+    {
+        TaskCompletionSource joined;
+        lock (_issuedSaves)
+        {
+            if (_issuedJoin is { } running)
+            {
+                return running;
+            }
+
+            joined = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _issuedJoin = joined.Task;
+        }
+
+        // Started outside the lock: WaitForIssuedSavesAsync is virtual and may take locks of its own.
+        _ = RunIssuedJoinAsync(joined);
+        return joined.Task;
+    }
+
+    private async Task RunIssuedJoinAsync(TaskCompletionSource joined)
+    {
+        try
+        {
+            while (true)
+            {
+                long covered;
+                lock (_issuedSaves)
+                {
+                    covered = _issuedSaveCount;
+                }
+
+                _ = Interlocked.Increment(ref _issuedJoinRounds);
+                await WaitForIssuedSavesAsync().ConfigureAwait(false);
+
+                // Ended in the same lock that counts issued saves and hands this join out, so no wait can
+                // take it after a save it does not cover was issued.
+                lock (_issuedSaves)
+                {
+                    if (_issuedSaveCount == covered)
+                    {
+                        _issuedJoin = null;
+                        break;
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            lock (_issuedSaves)
+            {
+                _issuedJoin = null;
+            }
+
+            _ = joined.TrySetException(ex);
+            // Observed here so a fault no wait is left to see is not re-raised by the finaliser; a wait that
+            // awaits the join still gets it.
+            _ = joined.Task.Exception;
+            return;
+        }
+
+        _ = joined.TrySetResult();
     }
 
     /// <summary>
@@ -1391,11 +1483,21 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     {
         try
         {
-            // Converted before the first await, so the row is stamped when it is issued, not when the save
-            // ahead of it finally lets it through.
-            var persisted = MessagePersistenceConverter.ToPersistedMessage(message, ThreadId, runId);
-            // Never faults: every save completes its own source whatever happened to it.
-            await previous.ConfigureAwait(false);
+            PersistedMessage persisted;
+            try
+            {
+                // Converted before the first await, so the row is stamped when it is issued, not when the save
+                // ahead of it finally lets it through.
+                persisted = MessagePersistenceConverter.ToPersistedMessage(message, ThreadId, runId);
+            }
+            finally
+            {
+                // Waited for on every path, a row that cannot be converted included: this save finishing is what
+                // lets the next row through, so it must not finish ahead of the row before it (#1038). Never
+                // faults: every save completes its own source whatever happened to it.
+                await previous.ConfigureAwait(false);
+            }
+
             await Store!.AppendMessagesAsync(ThreadId, [persisted], ct).ConfigureAwait(false);
         }
         catch (Exception ex)

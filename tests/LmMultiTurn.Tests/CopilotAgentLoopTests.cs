@@ -290,8 +290,8 @@ public class CopilotAgentLoopTests : LoggingTestBase
     [Fact]
     public async Task A_failed_turn_on_a_store_that_never_finishes_a_save_still_reports_its_error_within_the_budget()
     {
-        // The error path completes the run with no cancellation token at all, so only the save-wait budget
-        // keeps a store that never answers from holding the failed run's end for good.
+        // Nothing stops this run, so only the save-wait budget keeps a store that never answers from holding the
+        // failed run's end for good.
         var fakeClient = new FakeCopilotClient(
             sessionId: "sess_hung_store",
             events: [],
@@ -350,6 +350,62 @@ public class CopilotAgentLoopTests : LoggingTestBase
             (await SaveWait.StoredTextsEventuallyAsync(inner, "thread-copilot-hung-store", 1, cts.Token))
                 .Should()
                 .Contain("hello");
+        }
+        finally
+        {
+            store.Release();
+            await cts.CancelAsync();
+        }
+    }
+
+    [Fact]
+    public async Task A_failed_turn_stopped_while_it_waits_for_its_row_saves_is_never_reported_completed()
+    {
+        // The error path used to complete the run on no token at all, so a stop that landed during its save wait
+        // was ignored: once the budget ran out the stopped run was still reported completed (#1039).
+        var fakeClient = new FakeCopilotClient(
+            sessionId: "sess_stopped_error",
+            events: [],
+            failWith: new InvalidOperationException("bridge crashed")
+        );
+        var store = new AppendGateStore(new InMemoryConversationStore(), holds: _ => true);
+        var logger = new CapturingLogger<CopilotAgentLoop>();
+        await using var loop = new CopilotAgentLoop(
+            new CopilotSdkOptions(),
+            threadId: "thread-copilot-stopped-error",
+            store: store,
+            clientFactory: (_, _) => fakeClient,
+            logger: logger
+        );
+        var budget = TimeSpan.FromMilliseconds(200);
+        loop.IssuedSavesWaitBudget = budget;
+        var clock = new SaveWaitTestClock();
+        loop.SaveWaitClock = clock;
+        var probe = new RunCompletionProbe<bool>(loop, _ => Task.FromResult(true));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var running = loop.RunAsync(cts.Token);
+        try
+        {
+            _ = Task.Run(() => SaveWait.RunAsync(loop, "hello", cts.Token), cts.Token);
+            await probe.Waiting.WaitAsync(cts.Token);
+            await clock.NextTimerAsync(cts.Token).WaitAsync(TimeSpan.FromSeconds(5), cts.Token);
+
+            // The stop is requested, then the budget runs out: a wait the stop did not reach would now go ahead.
+            var stop = loop.StopAsync(TimeSpan.FromSeconds(5));
+            clock.Advance(budget);
+            await stop;
+            try
+            {
+                await running;
+            }
+            catch (OperationCanceledException) { }
+
+            store.FirstHeld.IsCompleted.Should().BeTrue("non-vacuity: the user row's save was still unfinished");
+            probe.Published.Should().BeEmpty("a stopped run must not be reported completed, failed or not");
+            logger
+                .WarningCount("copilot.turn.complete_on_error")
+                .Should()
+                .Be(0, "a stop is not a failure to complete the run");
         }
         finally
         {
