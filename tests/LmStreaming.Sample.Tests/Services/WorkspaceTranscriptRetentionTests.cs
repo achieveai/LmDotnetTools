@@ -273,8 +273,10 @@ public sealed class WorkspaceTranscriptRetentionTests
     /// <summary>
     /// A pass left with no names must not run <c>rm</c>: <c>rm -f</c> with no names succeeds, and a conversation
     /// whose every pass did that would count as deleted with nothing removed. That case needs a name to change type
-    /// between two shell builtins, where no shim can reach, so this stages the same empty pass where one can: the
-    /// first pass's <c>rm</c> turns the conversation's only directory into a file before the second pass looks.
+    /// between two shell builtins, where no shim can reach, so this stages the same empty passes where one can: the
+    /// first conversation's file pass <c>rm</c> turns its only directory, and the second conversation's only name,
+    /// a directory too, into files before their directory passes look. The first then has one empty pass, the
+    /// second nothing but empty passes, and that second one must count as nothing.
     /// </summary>
     [SkippableFact]
     [UnsupportedOSPlatform("windows")]
@@ -288,9 +290,12 @@ public sealed class WorkspaceTranscriptRetentionTests
             var dir = Path.Combine(root, ConversationTranscriptWriter.TranscriptDirectory);
             Seed(dir, "x-kkkkkkkkkk.jsonl", stale: true);
             Seed(dir, "x-kkkkkkkkkk_blobs/b.json", stale: true);
-            // Logs every rm call's name count ("rmr" when recursive). The first non-recursive call, the file pass,
-            // also moves the _blobs directory away and leaves an old regular file at its name.
+            Seed(dir, "y-mmmmmmmmmm_blobs/c.json", stale: true);
+            // Logs every rm call's name count ("rmr" when recursive). The first non-recursive call, the file pass of
+            // the first conversation in short-id order, also moves both _blobs directories away and leaves an old
+            // regular file at each name.
             var blobs = Path.Combine(dir, "x-kkkkkkkkkk_blobs");
+            var otherBlobs = Path.Combine(dir, "y-mmmmmmmmmm_blobs");
             var log = Path.Combine(shims, "rm.log");
             var stamp = Old.ToString("yyyyMMddHHmm.ss", CultureInfo.InvariantCulture);
             Shim(
@@ -299,7 +304,9 @@ public sealed class WorkspaceTranscriptRetentionTests
                 "n=0 r=; for a in \"$@\"; do case $a in ./*) n=$((n + 1)) ;; -rf) r=r ;; esac; done; "
                     + $"echo \"rm$r $n\" >> '{log}'; "
                     + $"[ -n \"$r\" ] || [ ! -d '{blobs}' ] || {{ mv '{blobs}' '{Path.Combine(shims, "moved")}'"
-                    + $" && : > '{blobs}' && TZ=UTC0 touch -t {stamp} '{blobs}'; }}"
+                    + $" && : > '{blobs}' && TZ=UTC0 touch -t {stamp} '{blobs}'"
+                    + $" && mv '{otherBlobs}' '{Path.Combine(shims, "moved-other")}'"
+                    + $" && : > '{otherBlobs}' && TZ=UTC0 touch -t {stamp} '{otherBlobs}'; }}"
             );
             using var retention = new WorkspaceTranscriptRetention(
                 new LocalShellWorkspaceBrowser(root, shell) { CommandEnvironment = WithShims(shims) },
@@ -309,12 +316,17 @@ public sealed class WorkspaceTranscriptRetentionTests
 
             var deleted = await retention.SweepAsync(WorkspaceId, "sess-local", CancellationToken.None);
 
-            _ = File.ReadAllLines(log)
+            _ = File.ReadAllLines(log).Should().Equal(["rm 1"], "every pass left with nothing of its kind ran no rm");
+            _ = deleted
                 .Should()
-                .Equal(["rm 1"], "the directory pass found nothing of its kind left, so it ran no rm");
-            _ = deleted.Should().Be(1, "the transcript reached rm and was removed");
-            _ = Entries(dir).Should().BeEquivalentTo("x-kkkkkkkkkk_blobs");
+                .Be(
+                    1,
+                    "the first transcript reached rm and was removed, and the conversation whose passes all removed "
+                        + "nothing counts as 0 deleted"
+                );
+            _ = Entries(dir).Should().BeEquivalentTo("x-kkkkkkkkkk_blobs", "y-mmmmmmmmmm_blobs");
             _ = File.Exists(blobs).Should().BeTrue("a regular file at a _blobs name is not the writer's, so it stays");
+            _ = File.Exists(otherBlobs).Should().BeTrue();
         }
         finally
         {
