@@ -1273,6 +1273,69 @@ describe('useChat — automatic resync when the stream drops before done (TASK 4
     expect(chat.error.value, 'recovering the drop does not hide the refusal').toBe(STORE_BEHIND);
   });
 
+  // An abnormal drop is reported as a code-less error and then the close. The error lands first, so
+  // the refusal's banner must survive it as well as the recovery that follows.
+  it('keeps the refusal banner when the socket then drops abnormally', async () => {
+    const chat = await startStreaming();
+    await chat.sendMessage('follow-up');
+    refuse('follow-up');
+
+    captured[0].onError('WebSocket closed unexpectedly: Unknown reason');
+    captured[0].onClose({ wasClean: false, code: 1006, reason: '' });
+    await vi.waitFor(() =>
+      expect(wsMocks.createWebSocketConnection, 'the drop is recovered').toHaveBeenCalledTimes(2),
+    );
+
+    expect(chat.error.value, 'the drop says nothing about the refused prompt').toBe(STORE_BEHIND);
+  });
+
+  // A resumed socket whose run outgrew its replay buffer gets the `replay_truncated` advisory instead of
+  // the replay, so no `run_assignment` either. The run is still live on it: a refused follow-up that was
+  // the only prompt must not settle the socket as idle, or Stop goes and a later drop is not recovered.
+  it('keeps a run resumed behind a truncated replay live when its only follow-up is refused', async () => {
+    const chat = useChat({ getModeId: () => 'default' });
+    chat.setThreadId('thread-1');
+    await chat.resumeStreamIfActive('thread-1');
+    captured[0].onStreamRecovery?.({ reason: 'replay_truncated', threadId: 'thread-1', runId: RUN, generationId: GEN });
+    await settle();
+
+    await chat.sendMessage('follow-up');
+    refuse('follow-up');
+    expect(chat.isLoading.value, 'the resumed run is still streaming, so Stop stays').toBe(true);
+
+    captured[0].onClose(recoveryClose());
+    await vi.waitFor(() =>
+      expect(wsMocks.createWebSocketConnection, 'the drop is recovered').toHaveBeenCalledTimes(2),
+    );
+  });
+
+  // A follow-up taken after the advised run ended, while that run's history is still loading: its
+  // `run_assignment` and its `done` both arrive during the fill, which holds the assignment's rendering
+  // until after them. Its bookkeeping is not held: applied after `done`, it marked the ended run live
+  // again, and a later refused prompt on the idle socket then kept Stop up.
+  it('goes idle on a refused prompt after a run that started and ended during a truncated-replay fill', async () => {
+    const chat = await startStreaming();
+    captured[0].onMessage(assignInputs(RUN, 'in-hi'));
+    let resolveHistory!: (v: unknown) => void;
+    convMocks.loadConversationMessages.mockImplementation(
+      () => new Promise((resolve) => { resolveHistory = resolve; }),
+    );
+    captured[0].onStreamRecovery?.({ reason: 'replay_truncated', threadId: 'thread-1', runId: RUN, generationId: GEN });
+    await vi.waitFor(() => expect(convMocks.loadConversationMessages).toHaveBeenCalledTimes(1));
+
+    captured[0].onDone();
+    await chat.sendMessage('follow-up');
+    captured[0].onMessage(assignInputs('run-2', 'in-follow-up'));
+    captured[0].onDone();
+    resolveHistory([]);
+    await settle();
+    expect(chat.isLoading.value, 'both runs have ended').toBe(false);
+
+    await chat.sendMessage('again');
+    refuse('again');
+    expect(chat.isLoading.value, 'no run is left on the socket, so Stop clears').toBe(false);
+  });
+
   it('goes idle when the refused prompt was the only work on the socket', async () => {
     const chat = await startStreaming();
     captured[0].onMessage(assignInputs(RUN, 'in-hi'));

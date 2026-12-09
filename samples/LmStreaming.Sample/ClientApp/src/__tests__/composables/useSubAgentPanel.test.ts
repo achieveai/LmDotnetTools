@@ -1514,6 +1514,27 @@ describe('useSubAgentPanel — submitToFocusedChild settles on ws error/close be
     expect(() => captured[0].callbacks.onClientToolResultAck!('call-1', false)).not.toThrow();
   });
 
+  // A store-behind refusal (#1038) is about one text reply; the socket stays open, so a tool answer in
+  // flight on it still gets its own ack. Settling it as not_connected would show a false retryable error.
+  it('a store-behind refusal of a text reply leaves a pending submission to its own ack', async () => {
+    const panel = useSubAgentPanel(() => 'parent-1');
+    await focusFirst(panel);
+
+    const outcomePromise = panel.submitToFocusedChild('call-1', '{"answers":[]}');
+    expect(await panel.sendToFocusedChild('hello')).toBe(true);
+    captured[0].callbacks.onError(
+      'The conversation store is not saving; the message was not sent.',
+      'transcript_store_unresponsive',
+      wsMocks.sendWebSocketMessage.mock.calls[0][2] as string,
+    );
+    captured[0].callbacks.onClientToolResultAck!('call-1', false);
+
+    expect(await outcomePromise, 'the first settle wins, so this is only acked if the refusal left it').toEqual({
+      status: 'acked',
+      duplicate: false,
+    });
+  });
+
   it('settling on close/error does not affect a DIFFERENT still-pending toolCallId', async () => {
     const panel = useSubAgentPanel(() => 'parent-1');
     await focusFirst(panel);
@@ -2252,8 +2273,47 @@ describe('useSubAgentPanel — transcript_settled reloads a focus loaded before 
     await settle();
 
     expect(lines(panel), 'its saved copy replaces it, once').toEqual(['user: go', 'assistant: done!', 'user: go']);
+    // A saved row has no client message id, so that copy matched by text alone. A failure naming the reply
+    // says the row was another writer's: it stays, and the reply still goes back to the composer.
     captured[0].callbacks.onError("Failed to relay the message to sub-agent 'a1'. Please retry.", 'relay_failed',
       wsMocks.sendWebSocketMessage.mock.calls[0][2] as string);
-    expect(panel.refusedText.value, 'nothing optimistic is left to take back').toBeNull();
+    expect(panel.refusedText.value, 'the failed reply is still found').toBe('go');
+    expect(lines(panel), 'the saved row stays').toEqual(['user: go', 'assistant: done!', 'user: go']);
+  });
+
+  // A saved row carries no client message id, so a read retires a reply by text. When another send with
+  // the same text is the one that was saved, a refusal of this reply must still find it.
+  const storeBehind = 'The conversation store is not saving; the message was not sent.';
+  const sentIdAt = (i: number) => wsMocks.sendWebSocketMessage.mock.calls[i][2] as string;
+  const savedReply = (id: string, text: string) => ({ ...row(id, 0, 'user', text), runId: 'run-child-2', generationId: `gen-${id}` });
+
+  it('removes the refused one of two same-text replies when a read saved the other', async () => {
+    const panel = await focusWithHistory([row('p-user', 0, 'user', 'go')]);
+    await panel.sendToFocusedChild('yes');
+    await panel.sendToFocusedChild('yes');
+
+    convMocks.loadConversationMessages.mockResolvedValueOnce([row('p-user', 0, 'user', 'go'), savedReply('p-yes', 'yes')]);
+    captured[0].callbacks.onMessage(settled);
+    await settle();
+    expect(lines(panel), 'the saved row stands for one reply').toEqual(['user: go', 'user: yes', 'user: yes']);
+
+    captured[0].callbacks.onError(storeBehind, 'transcript_store_unresponsive', sentIdAt(0));
+
+    expect(lines(panel), 'only the saved reply is left').toEqual(['user: go', 'user: yes']);
+    expect(panel.refusedText.value, 'the refused reply goes back to the composer').toBe('yes');
+  });
+
+  it("still takes back a refused reply whose text a read matched to another writer's row", async () => {
+    const panel = await focusWithHistory([row('p-user', 0, 'user', 'go')]);
+    await panel.sendToFocusedChild('yes');
+
+    convMocks.loadConversationMessages.mockResolvedValueOnce([row('p-user', 0, 'user', 'go'), savedReply('p-other', 'yes')]);
+    captured[0].callbacks.onMessage(settled);
+    await settle();
+    captured[0].callbacks.onError(storeBehind, 'transcript_store_unresponsive', sentIdAt(0));
+
+    expect(lines(panel), "the other writer's row stays").toEqual(['user: go', 'user: yes']);
+    expect(panel.refusedText.value, 'the refused reply goes back to the composer').toBe('yes');
+    expect(panel.error.value).toBe(storeBehind);
   });
 });
