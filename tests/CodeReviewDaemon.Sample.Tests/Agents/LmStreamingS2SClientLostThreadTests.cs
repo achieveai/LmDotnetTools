@@ -53,6 +53,47 @@ public sealed class LmStreamingS2SClientLostThreadTests
     }
 
     /// <summary>
+    /// A stopped batch cancels the review, and the probe it is waiting on stops with it: the caller's token reaches the
+    /// probe's request, so a slow host cannot hold a stopping run for the HTTP client's own timeout.
+    /// </summary>
+    [Fact]
+    public async Task The_callers_cancellation_reaches_the_tree_probe_request()
+    {
+        var handler = new HeldHandler();
+        using var http = new HttpClient(handler) { BaseAddress = new Uri("http://localhost/") };
+        using var cancellation = new CancellationTokenSource();
+        var probe = new LmStreamingS2SClient(http, null, null, null).IsConversationServedAsync(
+            "t1",
+            cancellation.Token
+        );
+        var sent = await handler.Sent.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        await cancellation.CancelAsync();
+
+        // Bounded: a request the caller's token never reached would wait out the client's 100 s timeout instead.
+        var stopped = () => probe.WaitAsync(TimeSpan.FromSeconds(10));
+        _ = await stopped.Should().ThrowAsync<OperationCanceledException>();
+        sent.IsCancellationRequested.Should().BeTrue("the probe's request carries the caller's token");
+    }
+
+    // Holds every request until its token is cancelled, and hands the test that token.
+    private sealed class HeldHandler : HttpMessageHandler
+    {
+        public TaskCompletionSource<CancellationToken> Sent { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken
+        )
+        {
+            _ = Sent.TrySetResult(cancellationToken);
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        }
+    }
+
+    /// <summary>
     /// The host's identity configuration says whether it enforces access. A host without the route predates identity
     /// and hides nothing; any other failure throws, and a body without a boolean <c>enforce</c> is a contract error.
     /// </summary>

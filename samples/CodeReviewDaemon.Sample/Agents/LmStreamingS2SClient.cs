@@ -873,7 +873,7 @@ internal sealed class LmStreamingS2SClient
         ArgumentNullException.ThrowIfNull(matches);
         S2SConversationMatch? best = null;
         var bestUpdated = long.MinValue;
-        foreach (var row in await ListedConversationsAsync(stopAtThread: null, ct))
+        foreach (var row in await ListedConversationsAsync(ct))
         {
             if (
                 row.Title is null
@@ -906,24 +906,20 @@ internal sealed class LmStreamingS2SClient
     /// <c>AskUserQuestion</c> or <c>NotifyClient</c>. Null when the listing does not contain the thread. A host
     /// that predates the <c>clientToolsDisabled</c> field reports every conversation as not headless.
     /// <para>
-    /// The caller replaces a thread reported missing, so a miss in the shared copy, which may predate the thread
-    /// (another process can bind one within the copy's miss age), is confirmed with a refreshed copy. Lookups that
-    /// miss together share that refresh, so a burst of reviews whose threads are gone does not page the host once
-    /// each. A refresh already running when this lookup starts is not used: the caller read the thread from its
-    /// binding first, and that refresh may predate the thread.
+    /// The caller replaces a thread reported missing, so a miss is never read from a shared copy that may predate the
+    /// thread (another process can bind one after the copy was fetched): it is confirmed with a copy whose fetch
+    /// started no earlier than this lookup. A refresh already running when the lookup starts is waited for but not
+    /// used, since the caller read the thread from its binding first. Misses that queue behind one refresh share the
+    /// next one, so a burst of reviews whose threads are gone pages the host once per wave, not once per review.
     /// </para>
     /// </summary>
     public async Task<bool?> GetClientToolsDisabledAsync(string threadId, CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(threadId);
-        var listed = await ListedConversationAsync(threadId, ct);
-        if (listed is null && _listing is not null)
-        {
-            listed = (await _listing.RefreshedRowsAsync(token => FetchListingAsync(null, token), ct)).FirstOrDefault(
-                row => row.ThreadId == threadId
-            );
-        }
-        return listed?.ClientToolsDisabled;
+        var rows = _listing is null
+            ? await FetchListingAsync(threadId, ct)
+            : await _listing.RefreshedRowsAsync(token => FetchListingAsync(null, token), threadId, ct);
+        return rows.FirstOrDefault(row => row.ThreadId == threadId)?.ClientToolsDisabled;
     }
 
     /// <summary>
@@ -1042,9 +1038,6 @@ internal sealed class LmStreamingS2SClient
         }
     }
 
-    private async Task<ConversationListingCache.Row?> ListedConversationAsync(string threadId, CancellationToken ct) =>
-        (await ListedConversationsAsync(threadId, ct)).FirstOrDefault(row => row.ThreadId == threadId);
-
     /// <summary>
     /// <paramref name="threadId"/>'s row as the host lists it now, read past the shared copy, which then takes it.
     /// A binding check must see the current workspace, mode and provider: another caller may have switched the
@@ -1060,17 +1053,11 @@ internal sealed class LmStreamingS2SClient
         return current;
     }
 
-    /// <summary>
-    /// The host's conversation listing, newest first, from the shared copy when there is one. Without a copy, a
-    /// lookup for <paramref name="stopAtThread"/> stops paging at the page that holds it.
-    /// </summary>
-    private Task<IReadOnlyList<ConversationListingCache.Row>> ListedConversationsAsync(
-        string? stopAtThread,
-        CancellationToken ct
-    ) =>
+    /// <summary>The host's conversation listing, newest first, from the shared copy when there is one.</summary>
+    private Task<IReadOnlyList<ConversationListingCache.Row>> ListedConversationsAsync(CancellationToken ct) =>
         _listing is null
-            ? FetchListingAsync(stopAtThread, ct)
-            : _listing.RowsAsync(token => FetchListingAsync(null, token), stopAtThread, ct);
+            ? FetchListingAsync(stopAtThread: null, ct)
+            : _listing.RowsAsync(token => FetchListingAsync(null, token), threadId: null, ct);
 
     // The host reads every conversation's key for each created-order page, whatever its size, so the largest page
     // it allows costs the same per call as the smallest and needs a tenth of the calls.

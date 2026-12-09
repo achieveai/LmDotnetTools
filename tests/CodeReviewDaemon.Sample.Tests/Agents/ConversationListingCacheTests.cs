@@ -198,6 +198,82 @@ public class ConversationListingCacheTests
         (handler.CountRequests("/api/conversations?") - copies).Should().Be(1, "both misses share one refresh");
     }
 
+    [Fact]
+    public async Task Misses_queued_behind_a_slow_scan_share_the_next_scan_however_many_wait()
+    {
+        // A cold copy, and scans slower than the 30 s miss age. Reviews whose threads are gone arrive while the first
+        // scan pages; it started before them, so it cannot prove their misses. The next scan does, once for all.
+        var scanning = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scans = 0;
+        var handler = new FakeHttpMessageHandler().OnAsync(
+            r => r.Method == HttpMethod.Get && r.RequestUri!.Query.Contains("offset=", StringComparison.Ordinal),
+            async request =>
+            {
+                // Each scan takes 31 s.
+                _now += TimeSpan.FromSeconds(31);
+                if (Interlocked.Increment(ref scans) == 1)
+                {
+                    _ = scanning.TrySetResult();
+                    await release.Task;
+                }
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(Listing) };
+            }
+        );
+        using var http = new HttpClient(handler) { BaseAddress = new Uri("http://localhost/") };
+        var client = new LmStreamingS2SClient(http, null, null, null, NewCache());
+
+        var first = client.GetClientToolsDisabledAsync("gone-0", CancellationToken.None);
+        await scanning.Task;
+        var queued = Enumerable
+            .Range(1, 4)
+            .Select(i => client.GetClientToolsDisabledAsync($"gone-{i}", CancellationToken.None))
+            .ToList();
+        queued.Should().OnlyContain(lookup => !lookup.IsCompleted, "each miss waits for the scan running");
+        release.SetResult();
+
+        (await first).Should().BeNull();
+        (await Task.WhenAll(queued)).Should().OnlyContain(disabled => disabled == null);
+        handler.CountRequests("/api/conversations?").Should().Be(2, "the queued misses share one scan");
+    }
+
+    [Fact]
+    public async Task A_scan_that_started_before_a_bound_thread_appeared_does_not_prove_it_absent()
+    {
+        // A scan of the old listing is still paging when another process binds t9, and this process then looks t9 up.
+        var listing = Listing;
+        var scanning = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scans = 0;
+        var handler = new FakeHttpMessageHandler().OnAsync(
+            r => r.Method == HttpMethod.Get && r.RequestUri!.Query.Contains("offset=", StringComparison.Ordinal),
+            async request =>
+            {
+                var page = listing;
+                if (Interlocked.Increment(ref scans) == 1)
+                {
+                    _ = scanning.TrySetResult();
+                    await release.Task;
+                }
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(page) };
+            }
+        );
+        using var http = new HttpClient(handler) { BaseAddress = new Uri("http://localhost/") };
+        var client = new LmStreamingS2SClient(http, null, null, null, NewCache());
+
+        var oldScan = client.FindConversationAsync(Prefix("Nova-17-"), "ws", "m", CancellationToken.None);
+        await scanning.Task;
+        _now += TimeSpan.FromSeconds(1);
+        listing = NewerListing;
+        var t9 = client.GetClientToolsDisabledAsync("t9", CancellationToken.None);
+        t9.IsCompleted.Should().BeFalse();
+        release.SetResult();
+
+        (await oldScan).Should().Be(new S2SConversationMatch("t1", "p", true));
+        (await t9).Should().BeTrue("the lookup takes a scan that started after it, not the old one");
+        handler.CountRequests("/api/conversations?").Should().Be(2);
+    }
+
     private const string NewerListing =
         """[{"threadId":"t9","title":"Nova-19","workspace":"ws","mode":"m","provider":"p","lastUpdated":300,"clientToolsDisabled":true}]""";
 

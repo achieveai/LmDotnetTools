@@ -1064,10 +1064,11 @@ internal static class ReviewRunner
         // binding stays.
         var goneServed = goneThread is not null && await client.IsConversationServedAsync(goneThread, ct);
         // Replacing another app's conversation would start a second review of the PR beside it, so an enforcing host
-        // stops the review here, before the claim: the binding stays and nothing is sent.
+        // stops the review here, before the claim: the binding stays and nothing is sent. It is a refused admission, not
+        // a failed launch: it says nothing about the slot, so the batch does not count it toward holding the lane.
         if (goneThread is not null && !goneServed && await client.IsAccessEnforcedAsync(ct))
         {
-            throw new ReviewHostContractException(
+            throw new ReviewNotAdmittedException(
                 "The review host enforces access, so it answers another app's conversation like a deleted one; "
                     + $"the bound conversation {goneThread} is kept and nothing was sent."
             );
@@ -1506,6 +1507,14 @@ internal static class ReviewRunner
             {
                 receipt["resetThreadId"] = passedOver;
             }
+        }
+        // A binding still outgoing (lost, passed over, or set aside by a shadow run) is named too, so a run stopped
+        // before its replacement exists is offered again as the reset retry it becomes once the reaper resets it,
+        // rather than waiting for a push behind a binding no attempt claims. A prepare refusal releases its slot
+        // without a reset mark, so it is not offered again this way, on purpose.
+        if (!resume && !cleanupOnly && thread is null && boundThread is not null && receipt["resetThreadId"] is null)
+        {
+            receipt["resetThreadId"] = boundThread;
         }
         if (resume || cleanupOnly)
         {
