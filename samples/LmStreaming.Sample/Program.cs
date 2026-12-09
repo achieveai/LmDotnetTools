@@ -324,12 +324,33 @@ try
     // The pool is reached through a lookup delegate rather than injected — the pool's own registration
     // resolves this singleton, so a direct dependency would close a DI construction cycle. The delegate
     // only runs when a subscription ends, long after both singletons exist.
+    // Transcript retention (ADR 0021-transcript-retention-is-opt-in) is off unless
+    // TranscriptMirror:RetentionDays is a positive whole number; unset or zero, every transcript is kept, as
+    // ADR 0011-workspace-transcript-files decided. A value that is not a whole number leaves it off rather than
+    // stopping the host, and warns once the host's logger exists (after Build). Registered only when on, so the
+    // mirror's lookup finds none. It stops taking work when the host starts stopping, before the hosted services
+    // stop, a gateway this host spawned among them.
+    var transcriptRetentionSettingInvalid = !WorkspaceTranscriptRetention.TryParseRetentionDays(
+        builder.Configuration[WorkspaceTranscriptRetention.RetentionDaysKey],
+        out var transcriptRetentionDays
+    );
+    if (transcriptRetentionDays > 0)
+    {
+        _ = builder.Services.AddSingleton(sp => new WorkspaceTranscriptRetention(
+            sp.GetRequiredService<IWorkspaceFileBrowser>(),
+            transcriptRetentionDays,
+            sp.GetRequiredService<ILogger<WorkspaceTranscriptRetention>>(),
+            hostStopping: sp.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping
+        ));
+    }
+
     _ = builder.Services.AddSingleton(sp => new WorkspaceTranscriptMirror(
         threadId => sp.GetRequiredService<MultiTurnAgentPool>().TryGet(threadId, out var agent) ? agent : null,
         sp.GetRequiredService<IConversationStore>(),
         sp.GetRequiredService<IWorkspaceFileBrowser>(),
         sp.GetRequiredService<ConversationDescendantScanner>(),
-        sp.GetRequiredService<ILoggerFactory>()
+        sp.GetRequiredService<ILoggerFactory>(),
+        retention: sp.GetService<WorkspaceTranscriptRetention>()
     ));
 
     // Mock provider host: eagerly-started in-process Kestrel app that the *-mock providers
@@ -3489,6 +3510,14 @@ try
         "Application started. Environment: {Environment}, WebSocket path: /ws",
         app.Environment.EnvironmentName
     );
+    if (transcriptRetentionSettingInvalid)
+    {
+        logger.LogWarning(
+            "{Key} must be a whole number of days from 0 to {MaxDays}; transcript retention stays off",
+            WorkspaceTranscriptRetention.RetentionDaysKey,
+            int.MaxValue
+        );
+    }
 
     // Use Serilog request logging for HTTP requests
     // The message template is overridden for ONE reason (Bug#15): Serilog's default logs {RequestPath}, and

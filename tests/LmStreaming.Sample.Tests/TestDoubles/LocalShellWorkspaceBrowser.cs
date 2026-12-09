@@ -36,6 +36,13 @@ internal sealed class LocalShellWorkspaceBrowser(string root, string shell) : IW
     /// </summary>
     public Action<SandboxCommand>? AfterCommand { get; set; }
 
+    /// <summary>
+    /// Variables set on every command's process, over the inherited ones. A test puts a directory of tool
+    /// shims at the front of <c>PATH</c> here to make one step of a script fail, or change the filesystem,
+    /// at a point no hook between two commands can reach: inside a single script run.
+    /// </summary>
+    public IReadOnlyDictionary<string, string>? CommandEnvironment { get; init; }
+
     /// <summary>Resolves an <c>sh</c> on this machine, or null when there is none to run.</summary>
     /// <remarks>
     /// On Windows the shell ships with Git but is frequently absent from a non-Bash <c>PATH</c>, so the
@@ -134,6 +141,11 @@ internal sealed class LocalShellWorkspaceBrowser(string root, string shell) : IW
             RedirectStandardError = true,
             UseShellExecute = false,
         };
+
+        foreach (var (name, value) in CommandEnvironment ?? new Dictionary<string, string>())
+        {
+            startInfo.Environment[name] = value;
+        }
 
         if (string.Equals(command.Arguments[0], "sh", StringComparison.Ordinal))
         {

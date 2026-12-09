@@ -102,6 +102,9 @@ internal sealed class FakeFileBrowser : IWorkspaceFileBrowser
 
     public List<(string Path, byte[] Bytes)> Writes { get; } = [];
     public List<SandboxCommand> Commands { get; } = [];
+
+    /// <summary>The session each <see cref="ExecuteWorkspaceCommandAsync"/> call ran in, in order.</summary>
+    public List<string> CommandSessions { get; } = [];
     public int ReadCalls { get; private set; }
     public byte[] StreamBytes { get; set; } = [];
     public SandboxCommandBytesResult BinaryExecResult { get; set; } =
@@ -252,6 +255,7 @@ internal sealed class FakeFileBrowser : IWorkspaceFileBrowser
     )
     {
         Commands.Add(command);
+        CommandSessions.Add(sessionId);
         try
         {
             return Task.FromResult(ExecuteHandler is null ? ExecResult : ExecuteHandler(command));

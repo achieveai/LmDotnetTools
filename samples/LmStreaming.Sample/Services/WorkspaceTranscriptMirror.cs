@@ -87,6 +87,7 @@ public sealed class WorkspaceTranscriptMirror : IDisposable
     private readonly ILogger<WorkspaceTranscriptMirror> _logger;
     private readonly TimeSpan _resubscribeDelay;
     private readonly TimeSpan? _readSettleDelay;
+    private readonly WorkspaceTranscriptRetention? _retention;
     private readonly TranscriptFlushScheduler _scheduler;
 
     /// <summary>
@@ -140,6 +141,7 @@ public sealed class WorkspaceTranscriptMirror : IDisposable
     ///     Overrides <see cref="ConversationTranscriptWriter.DefaultReadSettleDelay"/> on every writer
     ///     this mirror creates.
     /// </param>
+    /// <param name="retention">Handed to each writer; null keeps every transcript (the default).</param>
     public WorkspaceTranscriptMirror(
         Func<string, IMultiTurnAgent?> agentLookup,
         IConversationStore store,
@@ -147,7 +149,8 @@ public sealed class WorkspaceTranscriptMirror : IDisposable
         ConversationDescendantScanner descendants,
         ILoggerFactory loggerFactory,
         TimeSpan? resubscribeDelay = null,
-        TimeSpan? readSettleDelay = null
+        TimeSpan? readSettleDelay = null,
+        WorkspaceTranscriptRetention? retention = null
     )
     {
         ArgumentNullException.ThrowIfNull(agentLookup);
@@ -164,12 +167,16 @@ public sealed class WorkspaceTranscriptMirror : IDisposable
         _logger = loggerFactory.CreateLogger<WorkspaceTranscriptMirror>();
         _resubscribeDelay = resubscribeDelay ?? DefaultResubscribeDelay;
         _readSettleDelay = readSettleDelay;
+        _retention = retention;
         _scheduler = new TranscriptFlushScheduler(
             FlushAsync,
             (threadId, error) =>
                 _logger.LogWarning(error, "Transcript flush for thread {ThreadId} faulted on the drain loop", threadId)
         );
     }
+
+    /// <summary>The retention sweeper every writer is handed, or null when retention is off.</summary>
+    internal WorkspaceTranscriptRetention? Retention => _retention;
 
     /// <summary>
     ///     How many times a subscription was detected as silently dropped and re-established. Zero on a
@@ -222,7 +229,8 @@ public sealed class WorkspaceTranscriptMirror : IDisposable
                 _fileBrowser,
                 _descendants,
                 _loggerFactory.CreateLogger<ConversationTranscriptWriter>(),
-                _readSettleDelay
+                _readSettleDelay,
+                retention: _retention
             )
         );
 
