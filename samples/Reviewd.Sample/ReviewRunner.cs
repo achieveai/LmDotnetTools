@@ -1209,16 +1209,16 @@ internal static class ReviewRunner
             && current["HeadSha"]?.GetValue<string>() is { Length: >= 8 } liveHead
         )
         {
-            var stamped = await client.FindConversationAsync(
+            // Every stamped conversation is read: one of another repository of the same short name can be newer than
+            // this PR's own.
+            var stamped = await client.FindConversationIdsAsync(
                 (title, preview) => IsStampedFor(title, preview, repo.RepoName, pr, liveHead),
                 workspace,
                 mode,
                 ct
             );
             // A lost conversation past the listing window is never found by its stamp, but may hold this head's review.
-            foreach (
-                var candidate in new[] { stamped?.ThreadId, goneServed ? goneThread : null }.OfType<string>().Distinct()
-            )
+            foreach (var candidate in stamped.Append(goneServed ? goneThread : null).OfType<string>().Distinct())
             {
                 var transcript = await client.GetConversationTranscriptAsync(candidate, ct);
                 // Our own reset review of this head is the one exception: it is told to post only what is missing.
@@ -1424,6 +1424,9 @@ internal static class ReviewRunner
                 }
                 else
                 {
+                    // A title match is written to (its model switched, then thawed) only while the PR's binding was
+                    // never cleared; the claim checks again.
+                    await RefuseIfTitleMatchClearedAsync();
                     await client.EnsureConversationReusableAsync(thread, workspace, provider, mode, ct);
                 }
             }
@@ -1454,6 +1457,7 @@ internal static class ReviewRunner
             // that cannot freeze was never frozen.
             if (!resume && !cleanupOnly)
             {
+                await RefuseIfTitleMatchClearedAsync();
                 if (
                     (await client.SetFrozenAsync(thread, frozen: false, ct)).Refusal
                     is { } refusal
@@ -2176,6 +2180,10 @@ internal static class ReviewRunner
             query.Parameters["@key"].Value = name;
             return await query.ExecuteScalarAsync(ct) is string json ? JsonNode.Parse(json) : null;
         }
+        Task RefuseIfTitleMatchClearedAsync() =>
+            titleMatch is null
+                ? Task.CompletedTask
+                : PrThreadBindings.RefuseIfClearedAsync(connection, null, repo, pr, ct);
         async Task SaveAsync(bool claimRequired = true)
         {
             // Extend the slot lease on every progress checkpoint so a live review is never mistaken for a dead one
@@ -2402,6 +2410,12 @@ internal static class ReviewRunner
             }
 
             var idempotency = "reviewd-" + Guid.NewGuid().ToString("N");
+            // An attempt saved before sends were recorded starts from what it shows of them. That is read before the
+            // receipt changes, so a failed read leaves no key for a send never made.
+            var shown =
+                receipt[SentThreadsKey] is JsonArray
+                    ? null
+                    : await EarlierSendsAsync(connection, repo, pr, receipt, ct);
             // What the receipt held before this send was recorded, put back if the record fails (below).
             var unrecorded = new[] { phase + "IdempotencyKey", SentThreadsKey, "stage" }.ToDictionary(
                 name => name,
@@ -2409,14 +2423,11 @@ internal static class ReviewRunner
             );
             receipt[phase + "IdempotencyKey"] = idempotency;
             // Recorded with the key, before the send: a send whose answer is lost may still have landed. A retry of
-            // this attempt's reset carries it, and may read this head's review in this conversation as its own. An
-            // attempt saved before sends were recorded starts from what it shows of them.
+            // this attempt's reset carries it, and may read this head's review in this conversation as its own.
             if (receipt[SentThreadsKey] is not JsonArray sentThreads)
             {
                 receipt[SentThreadsKey] = sentThreads = new JsonArray([
-                    .. (await EarlierSendsAsync(connection, repo, pr, receipt, ct)).Select(sentInto =>
-                        JsonValue.Create(sentInto)
-                    ),
+                    .. shown!.Select(sentInto => JsonValue.Create(sentInto)),
                 ]);
             }
             if (!sentThreads.Any(sent => sent?.GetValue<string>() == thread))
@@ -2520,9 +2531,9 @@ internal static class ReviewRunner
 
     /// <summary>
     ///     True when the conversation shows a review of <paramref name="head"/> of this PR ran: a user prompt naming the
-    ///     full head SHA and the PR (<see cref="ReviewSubject"/>; every review prompt does both), followed by output from
-    ///     that run. A conversation is found by a title that names the repository by its short name only, and a mirror
-    ///     can share the head, so the head alone can be another repository's review of its own PR.
+    ///     full head SHA and the PR (<see cref="ReviewSubject"/>; every live review prompt does both), followed by output
+    ///     from that run. A conversation is found by a title that names the repository by its short name only, and a
+    ///     mirror can share the head, so the head alone can be another repository's review of its own PR.
     /// </summary>
     internal static bool ReviewedHead(
         IReadOnlyList<ReviewAgentTranscriptEntry> transcript,
@@ -2549,7 +2560,11 @@ internal static class ReviewRunner
         return false;
     }
 
-    /// <summary>How every review prompt names the PR it reviews: the full repository name, never its short name.</summary>
+    /// <summary>
+    ///     How every live review prompt names the PR it reviews: the full repository name, never its short name. A
+    ///     shadow run's prompt comes from its arm's template and need not name the PR; only a live run makes the
+    ///     <see cref="ReviewedHead"/> check.
+    /// </summary>
     internal static string ReviewSubject(RepoIdentity repo, string pr) =>
         $"Review {repo.DisplayName} PR #{pr} in slot ";
 

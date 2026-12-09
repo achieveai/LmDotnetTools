@@ -645,8 +645,9 @@ internal sealed class CliOptions
                  [--selection-out <file>]   (writes a review batch selection: all picked PRs, lanes 0-5)
         pr bind-thread --repo <org/project/repo> --pr <id> --thread <conversation-id> [--db <path>]
         pr unbind-thread --repo <org/project/repo> --pr <id> --thread <conversation-id> [--db <path>]
-                 (clears the binding only while it names that conversation; prints whether it did. A successful
-                 unbind permanently stops this database adopting a conversation by its title for this PR)
+                 (clears the binding only while it names that conversation; prints whether it did. Only an unbind
+                 that prints removed: true marks the PR, which permanently stops this database adopting a
+                 conversation by its title for this PR)
         auth serve [--listen <url>] [--callback <gateway-reachable-url>]
         auth run [--listen <url>] [--callback <gateway-reachable-url>] -- <local-program> [args...]
         sandbox create --workspace <logical-leaf> --callback <gateway-reachable-url> [--marketplaces <csv>]
