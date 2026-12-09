@@ -29,6 +29,7 @@ import os
 import re
 import select
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -186,20 +187,28 @@ class Probe:
 
     def gateway_log(self, tail, read):
         """read(lines) over the gateway's last tail log lines as docker prints them, so no tail is held in memory.
-        `docker logs --since` reads the whole unrotated log from its start (over a minute). A run that times out or
-        exits nonzero raises, whatever it printed first: part of a log is no evidence either way."""
-        expired = threading.Event()
-        with tempfile.TemporaryFile() as stderr, subprocess.Popen(
-                ["docker", "logs", "--tail", str(tail), GATEWAY], stdout=subprocess.PIPE, stderr=stderr, text=True,
-                encoding="utf-8", errors="replace") as proc:
+        `docker logs --since` reads the whole unrotated log from its start (over a minute). Docker's stderr shares the
+        pipe: --tail counts the lines of both streams, so both are read and counted, and nothing is spooled. (The
+        gateway has no TTY and wrote no stderr in 24 h in December 2026; with a TTY docker prints one stream.) A run
+        that times out or exits nonzero raises, whatever it printed first: part of a log is no evidence either way. Its
+        error carries the first line that is not a log row (one not starting with "{"), such as docker's own error."""
+        expired, other = threading.Event(), []
+        with subprocess.Popen(["docker", "logs", "--tail", str(tail), GATEWAY], stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace") as proc:
+
+            def lines():
+                for line in proc.stdout:
+                    if not other and not line.startswith("{") and line.strip():
+                        other.append(line.strip()[:300])
+                    yield line
 
             def kill():
                 expired.set()
                 proc.kill()
             timer = threading.Timer(GATEWAY_TIMEOUT, kill)
-            timer.start()
             try:
-                result = read(proc.stdout)
+                timer.start()
+                result = read(lines())
                 proc.wait()
             except BaseException:
                 proc.kill()
@@ -209,9 +218,7 @@ class Probe:
             if expired.is_set():
                 raise subprocess.TimeoutExpired(proc.args, GATEWAY_TIMEOUT)
             if proc.returncode != 0:
-                stderr.seek(0)
-                raise subprocess.CalledProcessError(proc.returncode, proc.args,
-                                                    stderr=stderr.read(300).decode("utf-8", "replace").strip())
+                raise subprocess.CalledProcessError(proc.returncode, proc.args, stderr=other[0] if other else None)
             return result
 
 
@@ -756,11 +763,12 @@ def scan(lines, since, now):
 
 def gateway_window(probe, since, now):
     """The scan of the shortest gateway tail that covers since to now: it holds the whole log (fewer lines than
-    asked), reaches back to since, or already holds THROTTLED answers (the whole window holds at least as many).
+    asked), reaches back before since, or already holds THROTTLED answers (the whole window holds at least as many).
+    A tail whose oldest line is stamped exactly since does not cover it: lines with the same stamp may precede it.
     Raises ShortTail when even the last of GATEWAY_TAILS does none of these."""
     for tail in GATEWAY_TAILS:
         found = probe.gateway_log(tail, lambda lines: scan(lines, since, now))
-        if found.lines < tail or (found.first and found.first <= since) or sum(found.answers.values()) >= THROTTLED:
+        if found.lines < tail or (found.first and found.first < since) or sum(found.answers.values()) >= THROTTLED:
             return found
     reached = (f"its oldest line is stamped {found.first.astimezone(datetime.timezone.utc):%Y-%m-%dT%H:%M:%SZ}"
                if found.first else "none of its lines is stamped")
@@ -828,6 +836,36 @@ def check(now, probe, root=None):
     return 1 if found else 0
 
 
+def stopped(signum, frame):
+    raise SystemExit(128 + signum)
+
+
+def throttle_run(argv, now, probe):
+    """doctor.py throttle [--from <file>]: reads the window, then sets slow mode when it is due."""
+    source = argv[argv.index("--from") + 1] if "--from" in argv[:-1] else None
+    since = now - THROTTLE_WINDOW
+    try:
+        if source:
+            # A file counts only its last 5 minutes too, so a saved old log cannot start slow mode on stale evidence.
+            # It is the whole log, so it needs no longer tail.
+            with open(source, encoding="utf-8", errors="replace") as lines:
+                found = scan(lines, since, now)
+        else:
+            found = gateway_window(probe, since, now)
+    except (OSError, subprocess.SubprocessError, ShortTail, RuntimeError) as error:
+        # ADMISSION-SLOW stays as it is: a held end still runs out, and no new one starts on no evidence. A
+        # RuntimeError is a watchdog thread that could not start.
+        why = f"{type(error).__name__}: {error}" + (f" {error.stderr}" if getattr(error, "stderr", None) else "")
+        try:
+            record({"key": "fleet:slow-mode:", "error": why[:600]})
+        except OSError as failed:
+            print(f"doctor.log could not record this: {failed}", file=sys.stderr)
+        print(f"could not read the gateway log: {why}", file=sys.stderr)
+        return 1
+    throttle(now, found.answers)
+    return 0
+
+
 def main(argv):
     command = argv[1] if len(argv) > 1 else "check"
     now = datetime.datetime.now(datetime.timezone.utc)
@@ -837,27 +875,12 @@ def main(argv):
     if command == "check":
         return check(now, probe)
     if command == "throttle":
-        source = argv[argv.index("--from") + 1] if "--from" in argv[:-1] else None
-        since = now - THROTTLE_WINDOW
+        # systemd stops a run with SIGTERM. As SystemExit it unwinds through publish, which removes its staging file.
+        previous = signal.signal(signal.SIGTERM, stopped)
         try:
-            if source:
-                # A file counts only its last 5 minutes too, so a saved old log cannot start slow mode on stale
-                # evidence. It is the whole log, so it needs no longer tail.
-                with open(source, encoding="utf-8", errors="replace") as lines:
-                    found = scan(lines, since, now)
-            else:
-                found = gateway_window(probe, since, now)
-        except (OSError, subprocess.SubprocessError, ShortTail) as error:
-            # ADMISSION-SLOW stays as it is: a held end still runs out, and no new one starts on no evidence.
-            why = f"{type(error).__name__}: {error}" + (f" {error.stderr}" if getattr(error, "stderr", None) else "")
-            try:
-                record({"key": "fleet:slow-mode:", "error": why[:600]})
-            except OSError as failed:
-                print(f"doctor.log could not record this: {failed}", file=sys.stderr)
-            print(f"could not read the gateway log: {why}", file=sys.stderr)
-            return 1
-        throttle(now, found.answers)
-        return 0
+            return throttle_run(argv, now, probe)
+        finally:
+            signal.signal(signal.SIGTERM, previous)
     if command == "tick":
         return tick(now, probe, dry_run="--dry-run" in argv)
     if command == "digest":

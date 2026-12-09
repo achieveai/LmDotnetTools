@@ -6,9 +6,11 @@ import datetime
 import hashlib
 import io
 import json
+import os
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -110,6 +112,27 @@ class SelectionCheck(unittest.TestCase):
         india = end.astimezone(datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
         (self.root / "ADMISSION-SLOW").write_text(f"{india.isoformat()}\tx\n")
         self.assertEqual(self.state(selection(), IDLE), f"upstream slow mode until {end:%Y-%m-%dT%H:%M:%SZ}")
+
+    def test_an_end_written_without_an_offset_is_utc_whatever_the_local_zone(self):
+        end = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=30)
+        (self.root / "ADMISSION-SLOW").write_text(f"{end:%Y-%m-%dT%H:%M:%S}\tx\n")
+        expected = f"upstream slow mode until {end:%Y-%m-%dT%H:%M:%SZ}"
+        self.assertEqual(self.state(selection(), IDLE), expected)
+        with self.subTest("local zone UTC+5:30"):
+            if not hasattr(time, "tzset"):
+                self.skipTest("time.tzset exists only on Unix")
+            saved = os.environ.get("TZ")
+            os.environ["TZ"] = "IST-5:30"  # POSIX form of UTC+5:30: needs no zone files
+            time.tzset()
+            try:
+                self.assertEqual(time.localtime().tm_gmtoff, 19800)
+                self.assertEqual(self.state(selection(), IDLE), expected, "an end read as local time is 5:30 early")
+            finally:
+                if saved is None:
+                    del os.environ["TZ"]
+                else:
+                    os.environ["TZ"] = saved
+                time.tzset()
 
     def test_a_slow_mode_file_with_a_byte_order_mark_is_read_and_one_that_is_not_utf8_is_not_slow_mode(self):
         end = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=30)
