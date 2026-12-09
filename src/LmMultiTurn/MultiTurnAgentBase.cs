@@ -1562,9 +1562,10 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
     /// <remarks>
     /// The base takes its turn in the same chain as <see cref="PersistMessageAsync"/>: written directly, a
     /// placeholder reached the store ahead of a row still held there, and every row after it could follow
-    /// (#1038). Cancellation while it waits its turn withdraws it: nothing is written, and the rows issued
-    /// after it wait for the ones before it instead, so the chain keeps its order and nothing of the
-    /// placeholder is left behind.
+    /// (#1038). <paramref name="ct"/> withdraws it only while it waits its turn: nothing is written, and the
+    /// rows issued after it wait for the ones before it instead, so the chain keeps its order and nothing of
+    /// the placeholder is left behind. A write that has started is settled, and only disposal cuts it short,
+    /// as a row the caller must then record rather than unwind.
     /// </remarks>
     protected virtual async Task AppendDeferredPlaceholderAsync(PersistedMessage persisted, CancellationToken ct)
     {
@@ -1574,6 +1575,11 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
         {
             previous = _lastRowSave;
             _lastRowSave = saved.Task;
+        }
+
+        if (!previous.IsCompleted)
+        {
+            PlaceholderWaitingItsTurnForTest?.Invoke();
         }
 
         try
@@ -1594,7 +1600,7 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
 
         try
         {
-            await Store!.AppendMessagesAsync(ThreadId, [persisted], ct).ConfigureAwait(false);
+            await Store!.AppendMessagesAsync(ThreadId, [persisted], LifetimeToken).ConfigureAwait(false);
         }
         finally
         {
@@ -1602,6 +1608,9 @@ public abstract class MultiTurnAgentBase : IMultiTurnAgent, IAcceptanceReporting
             _ = saved.TrySetResult();
         }
     }
+
+    /// <summary>Test seam, null outside tests: a deferred placeholder is about to wait for rows issued before it.</summary>
+    internal Action? PlaceholderWaitingItsTurnForTest { get; set; }
 
     /// <summary>
     /// Last chance at disposal to write rows still waiting to be saved. Must not throw. Runs after every
