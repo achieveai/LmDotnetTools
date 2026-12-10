@@ -53,7 +53,7 @@ commit, so a gateway pinned there cannot serve this SDK's command or file operat
 the workflow is the operative pin.
 
 **Gateway compatibility:** error and operation semantics are synced to `SandboxedOstoolsMcpServer`
-`origin/master` `7f19413` (v0.1.16). CI pins image tag `0.1.23` (`IMAGE_TAG` in
+`origin/master` `7f19413` (v0.1.16). CI pins image tag `0.1.28` (`IMAGE_TAG` in
 `.github/workflows/sandbox-contract.yml`); images, homes, backups, per-agent state and leased browsers need
 0.1.16 or later. Per-app git marketplaces (below) are built against the gateway commit
 `bac5a32`, which is NOT in v0.1.16 — on v0.1.16 their routes do not exist. The working directory,
@@ -596,7 +596,7 @@ separately, and the SDK only carries the opaque connection id:
 ```
 
 ```csharp
-// 1. The host's broker (ASP.NET Core). The GATEWAY calls it before each clone or fetch; the SDK never does.
+// 1. The host's broker (ASP.NET Core). The GATEWAY calls it for clones and fetches; the SDK never does.
 //    `connections` is the host's own store of publisher grants and provider refresh credentials.
 app.MapPost("/gateway/marketplace-credential", async (HttpRequest http, BrokerRequest body) =>
 {
@@ -617,6 +617,10 @@ await client.RegisterAppMarketplaceAsync(
 
 The broker contract (request and reply fields, deny statuses) is the gateway's `Docs/app-marketplaces.md`,
 "Implement the broker".
+
+From gateway 0.1.24 the gateway reuses a granted reply for the same app, connection and URL for at most 60
+seconds, and never within 30 seconds of its `expiresAt`. It never reuses a denial or an error. So a revoked grant
+stops new reads within 60 seconds, not on the next read.
 
 Errors:
 

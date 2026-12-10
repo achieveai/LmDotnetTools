@@ -17,6 +17,15 @@ namespace AchieveAi.LmDotnetTools.Sandbox.Integration.Tests;
 /// </summary>
 internal sealed class FakePrivateProvider : IAsyncDisposable
 {
+    /// <summary>
+    /// How long a granted token stays valid. From gateway 0.1.24 (issues #381, #382) a granted reply is reused for
+    /// up to 60 s, but never within 30 s of its <c>expiresAt</c> (gateway <c>Docs/app-marketplaces.md</c>, "How
+    /// long a reply is reused"). A token valid for less than that margin is never reused, so every fetch asks the
+    /// broker again and a revoked grant is refused on the very next read, which is what the contract test checks.
+    /// A real broker should return tokens valid for minutes.
+    /// </summary>
+    private static readonly TimeSpan TokenLifetime = TimeSpan.FromSeconds(25);
+
     private readonly ConcurrentQueue<BrokerCall> _brokerCalls = new();
     private readonly string _bearer;
     private readonly string _gitDir;
@@ -182,7 +191,7 @@ internal sealed class FakePrivateProvider : IAsyncDisposable
                 url = call.Url,
                 scheme = "basic",
                 token = Token,
-                expiresAt = DateTimeOffset.UtcNow.AddMinutes(10).ToString("yyyy-MM-ddTHH:mm:ssZ"),
+                expiresAt = DateTimeOffset.UtcNow.Add(TokenLifetime).ToString("yyyy-MM-ddTHH:mm:ssZ"),
             }
         );
     }

@@ -125,8 +125,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `GetMcpServersAsync`, `GetSkillsAsync`, `PreviewMarketplacesAsync`, `ListDiscoveredAsync`, the backup calls, command
   submit (the error keeps its `OperationId`), and the file write and directory list reads. A caller cancel that lands
   as such a reply ends is `OperationCanceledException`, not `Protocol`. Without a caller cancel,
-  `GetGatewayVersionAsync` returns null for such a reply, as for one that is not JSON. The gateway submodule pin moves
-  to v0.1.23 (`cab783d6`), the release contract CI runs.
+  `GetGatewayVersionAsync` returns null for such a reply, as for one that is not JSON. The gateway submodule pin moved
+  to v0.1.23 (`cab783d6`), the release the contract CI ran then. The release it runs now is `IMAGE_TAG` in
+  `.github/workflows/sandbox-contract.yml`.
 
 - **Sandbox: private app marketplaces and source preparation (#1004, #1005).** `RegisterAppMarketplaceAsync(alias,
   SandboxAppMarketplaceRegistration)` sends an opaque `connectionId`; the old `(alias, url, gitRef, ct)` overload is
