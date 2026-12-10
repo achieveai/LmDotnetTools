@@ -516,6 +516,91 @@ public class UnsavedRowLimitTests
         }
     }
 
+    [Fact]
+    public async Task A_refused_foreground_follow_up_leaves_a_running_background_child_relaying_its_result()
+    {
+        // A background child relays its result to the parent when its run ends. A foreground follow-up turned that
+        // relay off before the child refused it, so the parent never got the result of the run still going.
+        const string ParentThread = "relay-parent-thread";
+        var parentStore = new InMemoryConversationStore();
+        await using var parent = new MultiTurnAgentLoop(
+            Model(() => "noted"),
+            new FunctionRegistry(),
+            ParentThread,
+            store: parentStore
+        )
+        {
+            MaxUnsavedRows = 1,
+        };
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        _ = parent.RunAsync(cts.Token);
+        var childStore = new AppendGateStore(new InMemoryConversationStore(), holds: _ => true);
+        var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var templates = new Dictionary<string, SubAgentTemplate>
+        {
+            ["helper"] = new()
+            {
+                SystemPrompt = "You help.",
+                AgentFactory = () => GatedModel(answer.Task, "child done"),
+                ConversationStoreFactory = _ => childStore,
+            },
+        };
+        var manager = new SubAgentManager(
+            parent,
+            [],
+            new Dictionary<string, ToolHandler>(),
+            new SubAgentOptions { Templates = templates },
+            new MutableSubAgentTemplateSource(templates)
+        );
+        try
+        {
+            _ = await manager.SpawnAsync("helper", "Look it up", runInBackground: true, ct: cts.Token);
+            var agentId = manager.ListAgents().Single().AgentId;
+            await childStore.FirstHeld.WaitAsync(Watchdog, cts.Token);
+            manager.ListAgents().Single().Status.Should().Be(SubAgentStatus.Running, "non-vacuity: the run is going");
+
+            var followUp = () =>
+                manager.SendMessageAsync(agentId, "Once more", runInBackground: false, cts.Token).WaitAsync(Watchdog);
+            await followUp.Should().ThrowAsync<TranscriptStoreUnresponsiveException>("the child's store holds its row");
+
+            childStore.Release();
+            answer.SetResult();
+            (await StoredRowsEventuallyAsync(parentStore, ParentThread, 2, cts.Token))
+                .Should()
+                .Equal(
+                    [NotifyKinds.SubAgentCompletion, "noted"],
+                    "the running child's result still reaches the parent"
+                );
+        }
+        finally
+        {
+            childStore.Release();
+            _ = answer.TrySetResult();
+            await Wait.ForTeardownAsync(manager, "the sub-agent manager under test");
+            await cts.CancelAsync();
+        }
+    }
+
+    /// <summary>A model that answers every request with <paramref name="reply"/> once <paramref name="gate"/> opens.</summary>
+    private static IStreamingAgent GatedModel(Task gate, string reply)
+    {
+        var model = new Mock<IStreamingAgent>();
+        _ = model
+            .Setup(a =>
+                a.GenerateReplyStreamingAsync(
+                    It.IsAny<IEnumerable<IMessage>>(),
+                    It.IsAny<GenerateReplyOptions>(),
+                    It.IsAny<CancellationToken>()
+                )
+            )
+            .Returns(async () =>
+            {
+                await gate.ConfigureAwait(false);
+                return Stream(new TextMessage { Text = reply, Role = Role.Assistant });
+            });
+        return model.Object;
+    }
+
     /// <summary>
     /// Spawns a sub-agent of <paramref name="parent"/> and runs it twice. The second run starts after
     /// <paramref name="hold"/>, so it completes with its rows still held by <paramref name="childStore"/>: a warm

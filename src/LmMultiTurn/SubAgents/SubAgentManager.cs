@@ -1938,6 +1938,11 @@ public sealed class SubAgentManager : IAsyncDisposable
         bool wasRunning;
         while (true)
         {
+            // A child whose store is behind refuses new input (#1038), and it is refused here, before anything about
+            // this send is recorded. Refused inside a restart, the restart's failure cleanup disposed the loop and every
+            // row still waiting to be saved. Refused after BeginContinuation, a foreground follow-up had already turned
+            // off a running background child's relay, so the parent never got that run's result.
+            (state.Agent as MultiTurnAgentBase)?.ThrowIfRefusingNewInput(message);
             var decision = state.BeginContinuation(runInBackground);
 
             if (decision.Mode == ContinuationMode.Inject)
@@ -1980,11 +1985,6 @@ public sealed class SubAgentManager : IAsyncDisposable
             {
                 try
                 {
-                    // A warm child whose store is behind refuses new input (#1038). Refused inside the restart,
-                    // its failure cleanup disposed the loop and every row still waiting to be saved, and the next
-                    // message rebuilt the child from a store missing them. So it is refused here, before the
-                    // restart touches anything: the loop keeps its rows and saves them once the store answers.
-                    (state.Agent as MultiTurnAgentBase)?.ThrowIfRefusingNewInput(message);
                     state.ResetCompletionIfFinished();
                     await RestartRunAsync(state, message, ct);
                 }

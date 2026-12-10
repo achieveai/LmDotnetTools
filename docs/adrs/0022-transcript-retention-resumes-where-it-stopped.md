@@ -59,8 +59,9 @@ just before removal, and the bounds of 200 conversations per command and 1,000 c
 ## Consequences
 
 * A stale conversation that cannot be removed is tried once per pass over the workspace, not ahead of the
-  rest on every sweep. It is still tried on every pass: removal fails only on a filesystem error, and
-  each failed sweep logs it.
+  rest on every sweep. It is still tried on every pass: it fails only when its check or its removal
+  fails, such as on a filesystem error. A sweep that runs to its end logs how many failed; one that stops
+  early because a command's operation record release could not be confirmed logs that instead.
 * Progress is bounded only while commands return a summary that can be read. Each sweep whose first
   command does so moves on by at least one batch, so every stale conversation is reached within a bounded
   number of such sweeps. A workspace whose command keeps failing before its summary, such as at a listing

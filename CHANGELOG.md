@@ -8,8 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 - **LmMultiTurn: an agent whose store stopped saving its transcript refuses new input instead of queuing rows without
-  limit (#1038).** New `MultiTurnAgentBase.MaxUnsavedRows` (default 200, at least 1) caps how many transcript rows may
-  wait for a store that has stopped answering. At the limit, `SendAsync` and `TrySendAsync` throw
+  limit (#1038).** New `MultiTurnAgentBase.MaxUnsavedRows` (default 200, at least 1) is how many transcript rows may
+  wait for a store that has stopped answering before new input is refused; a turn already taken can go past it. At
+  the limit, `SendAsync` and `TrySendAsync` throw
   `TranscriptStoreUnresponsiveException` (code `transcript_store_unresponsive`) before anything is recorded or
   announced, and keep refusing until every waiting row is saved; then they take input again on their own. While
   refusing, the agent asks for the waiting rows every 5 s, so a recovered store is noticed without new input. The run
@@ -19,7 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on work the agent already took on (a sub-agent finishing or asking a question, a workflow or a background task
   finishing) are still taken, so their results are not lost; raw re-enqueues (auto-resume, notify restore) are never
   refused. A peer agent's message or a workflow delivery refused this way is answered `target_busy_retry`, so its
-  sender tries again, and a finished sub-agent that is refused keeps its loop and the rows still waiting in it. A loop
+  sender tries again. A finished sub-agent that is refused keeps its loop and the rows still waiting in it, and a
+  running one still relays its result to the parent when a foreground follow-up to it is refused. A loop
   with rows still waiting to be saved counts as live work, so neither the agent pool's idle unload nor a finished
   sub-agent's release frees it until they are saved; each idle check asks for the rows again. The LmStreaming sample
   reads `Transcript:MaxUnsavedRows` (a value below 1 fails startup) and answers a refused send with a 503 carrying the
