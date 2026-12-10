@@ -98,6 +98,8 @@ env:
   # 0.1.28 replaces 0.1.23 after retention deleted 0.1.23 (leaving 0.1.26-0.1.28) and this job
   # failed at `docker pull` again (#773). It is tagged from gateway master 7c0acf63, the commit the
   # submodule now pins. Gateway, agent and proxy 0.1.28 tags were verified in GHCR before this bump.
+  # 0.1.24 started reusing a granted broker reply for up to 60 s (gateway #381, #382). The private
+  # marketplace test's broker returns 25 s tokens, which are never reused, so it still sees every fetch.
   #
   # The external/SandboxedOstoolsMcpServer submodule is pinned to a gateway master commit for
   # development (advance it with `git submodule update --remote`), so it may run ahead of this
