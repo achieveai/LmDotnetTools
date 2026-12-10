@@ -228,6 +228,73 @@ public sealed class ChatWebSocketManagerSubAgentTests
     }
 
     [Fact]
+    public async Task HandleSubAgentConnectionAsync_WhenTheReplacementsRunEndsBeforeTheTabFollowsIt_TellsTheTabToReadAgain()
+    {
+        // The follow-up swaps the replacement in before its run starts, but the tab reaches the replacement only
+        // after a thread-pool hop, and a quick run can end inside it. Nothing replays a run that has ended, so its
+        // reply never reaches the socket live. The tab is still told to read the transcript again once the
+        // replacement holds its subscriber, and that transcript already holds the reply.
+        const string settledType = "\"$type\":\"transcript_settled\"";
+        var childStore = new InMemoryConversationStore();
+        await using var loop = CreateParentLoop(
+            () => new ScriptedSubAgentProvider((messages, ct) => EchoLastUserText(messages)),
+            childStoreFactory: _ => childStore
+        );
+        await using var pool = CreatePoolReturning(loop);
+        RegisterParent(pool);
+        using var testCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var sam = loop.SubAgentManager!;
+        var agentId = await SpawnSettledAndReleaseAsync(sam, testCts.Token);
+        var childThreadId = ChildThreadId(sam, agentId);
+
+        var replacementSettled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        sam.AfterSettlingRunCompletionForTest = (state, completion) =>
+        {
+            if (state.AgentId == agentId)
+            {
+                _ = replacementSettled.TrySetResult();
+            }
+
+            return Task.CompletedTask;
+        };
+        // The tab gets the replacement only once the replacement's run has ended and settled.
+        sam.FollowingReplacementForTest = _ => replacementSettled.Task.WaitAsync(testCts.Token);
+
+        var socket = new FakeWebSocket();
+        var handlerTask = CreateManager(pool)
+            .HandleSubAgentConnectionAsync(
+                socket,
+                ParentThreadId,
+                agentId,
+                mayReplayPersistedTranscript: true,
+                mayWrite: true,
+                testCts.Token
+            );
+        await socket.WaitUntilAsync(() => socket.SentContains(settledType), testCts.Token);
+
+        _ = await sam.SendMessageAsync(agentId, "follow-up", runInBackground: true, testCts.Token);
+        await replacementSettled.Task.WaitAsync(testCts.Token);
+        await socket.WaitUntilAsync(() => SettledFrames(socket) == 2, testCts.Token);
+
+        socket
+            .SentContains("echo: follow-up")
+            .Should()
+            .BeFalse("the run ended before the tab followed the replacement, and an ended run is not replayed");
+        (await childStore.LoadMessagesAsync(childThreadId, testCts.Token))
+            .Should()
+            .Contain(
+                row => row.MessageJson.Contains("echo: follow-up", StringComparison.Ordinal),
+                "the transcript the tab is sent back to already holds the reply"
+            );
+
+        await testCts.CancelAsync();
+        await handlerTask;
+
+        static int SettledFrames(FakeWebSocket socket) =>
+            socket.SentFrames.Count(frame => frame.Contains(settledType, StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task HandleSubAgentConnectionAsync_WhenTheSocketDiesAtTheReplacementsNotice_EndsLikeAnyClosedSocket()
     {
         // The replacement's notice goes out while that subscription's first pull is still waiting, and an async
@@ -684,13 +751,14 @@ public sealed class ChatWebSocketManagerSubAgentTests
     {
         // The parent is back in the pool but its startup has not registered "alpha" yet. The tab waits for
         // that startup rather than falling to the read-only replay.
+        const string readOnly = "\"code\":\"read_only\"";
         GatedListingStore? gated = null;
         var (store, pool, agentId, mode) = await UnloadedParentWithAFinishedSubAgentAsync(inner =>
             gated = new GatedListingStore(inner)
         );
         await using var ownedPool = pool;
         using var testCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        _ = pool.GetOrCreateAgent(ParentThreadId, mode);
+        var parent = (MultiTurnAgentLoop)pool.GetOrCreateAgent(ParentThreadId, mode);
         await gated!.ListingEntered.Task.WaitAsync(testCts.Token);
 
         var modeStore = new LmStreaming.Sample.Tests.Services.InMemoryChatModeStoreFake();
@@ -724,15 +792,31 @@ public sealed class ChatWebSocketManagerSubAgentTests
         _ = Task.Delay(TimeSpan.FromMilliseconds(300), testCts.Token)
             .ContinueWith(_ => gated.Release(), TaskScheduler.Default);
 
+        // The follow-up rebuilds the finished child. Its reply reaches the tab live, or, when the rebuilt child's run
+        // ends before the tab follows it, through the transcript the replacement's settled notice sends the tab back
+        // to (see WhenTheReplacementsRunEndsBeforeTheTabFollowsIt).
         await socket.WaitUntilAsync(
-            () => socket.SentContains("echo: follow-up") || socket.SentContains("\"code\":\"read_only\""),
+            () => socket.SentContains("echo: follow-up") || SettledFrames(socket) >= 2 || socket.SentContains(readOnly),
             testCts.Token
         );
-        socket.SentContains("\"code\":\"read_only\"").Should().BeFalse("the tab reached the live sub-agent");
-        socket.SentContains("echo: follow-up").Should().BeTrue();
+        socket.SentContains(readOnly).Should().BeFalse("the tab reached the live sub-agent");
+        var childThreadId = ChildThreadId(parent.SubAgentManager!, agentId);
+        await Wait.UntilAsync(
+            async () =>
+                (await store.LoadMessagesAsync(childThreadId, testCts.Token)).Any(row =>
+                    row.MessageJson.Contains("echo: follow-up", StringComparison.Ordinal)
+                ),
+            "the follow-up's reply is in the child's transcript"
+        );
+        socket.SentContains(readOnly).Should().BeFalse("the tab never fell to the read-only replay");
 
         await testCts.CancelAsync();
         await handlerTask;
+
+        static int SettledFrames(FakeWebSocket socket) =>
+            socket.SentFrames.Count(frame =>
+                frame.Contains("\"$type\":\"transcript_settled\"", StringComparison.Ordinal)
+            );
     }
 
     /// <summary>

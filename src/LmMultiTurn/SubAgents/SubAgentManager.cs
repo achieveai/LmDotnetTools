@@ -177,6 +177,14 @@ public sealed class SubAgentManager : IAsyncDisposable
     internal Action<ObservationContinuation>? ObservationDecidedForTest;
 
     /// <summary>
+    /// TEST-ONLY seam, awaited by <see cref="SubscribeToAgentAcrossRestartsAsync"/> once it has the replacement
+    /// and before it subscribes to it. Null in production, where nothing is awaited at this point. The replacement
+    /// is swapped in before its run starts, but the observer reaches it only after a thread-pool hop, and a quick
+    /// run can end inside that hop; from outside, the hop almost always wins.
+    /// </summary>
+    internal Func<IMultiTurnAgent, Task>? FollowingReplacementForTest;
+
+    /// <summary>
     /// Ceiling for awaiting a background task this manager no longer wants to wait on unboundedly
     /// (#373, widened in the #396 review pass): <see cref="DisposeAsync"/>'s per-agent teardown loop
     /// (RunTask/MonitorTask, and the spawn pump itself), and <see cref="CleanupFailedSpawnAsync"/>'s
@@ -2708,6 +2716,11 @@ public sealed class SubAgentManager : IAsyncDisposable
             if (next is null)
             {
                 yield break;
+            }
+
+            if (FollowingReplacementForTest is { } following)
+            {
+                await following(next);
             }
 
             followedReplacement = true;
