@@ -1,3 +1,7 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text;
+using AchieveAi.LmDotnetTools.Sandbox;
 using LmStreaming.Sample.Tests.TestDoubles;
 using Microsoft.Extensions.Logging;
 
@@ -357,6 +361,100 @@ public class SandboxSessionRegistryEnvTests
     }
 
     /// <summary>
+    /// A PATCH the gateway applied whose caller never saw the answer, because the caller stopped waiting or the
+    /// reply was lost: the registry cannot know the session now carries the new map, so it must stop believing the
+    /// old one. Believed, the old map made a sibling whose desired map equals it diff to nothing, and the session
+    /// went on carrying the abandoned map. The sibling now reads the env back and PATCHes it to its own map. The
+    /// entry itself stays, under the last confirmed activation, so an edit-time reapply still finds the session.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Ensure_PatchAppliedButNeverAnswered_MakesTheNextCallReadTheEnvBack(bool callerStopsWaiting)
+    {
+        using var baseDir = new SandboxEnvTestSupport.TempWorkspaceBase();
+        var gateway = new ApplyingEnvGateway();
+        await using var registry = CreateRegistry(baseDir.Path, gateway);
+        var session = await registry.GetOrCreateSessionAsync(new WorkspaceRef("ws"));
+        var shared = new Dictionary<string, string> { ["A"] = "1" };
+        (await registry.EnsureSessionEnvAsync(session.SessionId, shared, "t1"))
+            .Should()
+            .Be(SandboxEnvApplyResult.Patched);
+        var readsBefore = gateway.GetCalls;
+
+        var gate = gateway.AbandonNextPatch(failReply: !callerStopsWaiting);
+        using var cancel = new CancellationTokenSource();
+        var edit = registry.EnsureSessionEnvAsync(
+            session.SessionId,
+            new Dictionary<string, string> { ["A"] = "2" },
+            "t2",
+            cancel.Token
+        );
+        await gateway.WaitForAbandonedPatchAsync();
+        if (callerStopsWaiting)
+        {
+            await cancel.CancelAsync();
+            await ((Func<Task>)(() => edit)).Should().ThrowAsync<OperationCanceledException>();
+        }
+        else
+        {
+            (await ((Func<Task>)(() => edit)).Should().ThrowAsync<SandboxException>())
+                .Which.Kind.Should()
+                .Be(SandboxErrorKind.TransportTimeout);
+        }
+
+        gate.SetResult();
+        gateway.Env.Should().Equal(new Dictionary<string, string> { ["A"] = "2" }, "the gateway applied the PATCH");
+        // Between the two, the edit-time reapply readers still find the session, under the last confirmed thread.
+        registry
+            .TryGetLastActivatedThread(session.SessionId, out var between)
+            .Should()
+            .BeTrue("the entry stays, so an edit-time reapply still reaches this live session");
+        between.Should().Be("t1", "the unanswered PATCH confirmed nothing, so the stamp is the last confirmed one");
+
+        var sibling = await registry.EnsureSessionEnvAsync(session.SessionId, shared, "t1");
+
+        sibling.Should().Be(SandboxEnvApplyResult.Patched, "the session carries the abandoned map, not the sibling's");
+        gateway.GetCalls.Should().Be(readsBefore + 1, "the next call reads the session's env back before diffing");
+        gateway.Env.Should().Equal(shared);
+        registry.TryGetLastActivatedThread(session.SessionId, out var last).Should().BeTrue();
+        last.Should().Be("t1");
+    }
+
+    /// <summary>
+    /// After an unanswered PATCH the cached map may be one the session no longer carries, so the read before the
+    /// diff is required. When that read fails, the reconcile fails too: falling back to the cached map, as a
+    /// create-time seed does, would diff a sibling with the old map to nothing and leave the abandoned map in
+    /// place. The entry stays as it was, so the next call reads the env back and corrects it.
+    /// </summary>
+    [Fact]
+    public async Task Ensure_AfterAnUnansweredPatch_AFailedReadFailsTheReconcile_InsteadOfDiffingAgainstTheOldMap()
+    {
+        using var baseDir = new SandboxEnvTestSupport.TempWorkspaceBase();
+        var gateway = new ApplyingEnvGateway();
+        await using var registry = CreateRegistry(baseDir.Path, gateway);
+        var session = await registry.GetOrCreateSessionAsync(new WorkspaceRef("ws"));
+        var shared = new Dictionary<string, string> { ["A"] = "1" };
+        _ = await registry.EnsureSessionEnvAsync(session.SessionId, shared, "t1");
+        _ = gateway.AbandonNextPatch(failReply: true);
+        var edit = () =>
+            registry.EnsureSessionEnvAsync(session.SessionId, new Dictionary<string, string> { ["A"] = "2" }, "t2");
+        _ = await edit.Should().ThrowAsync<SandboxException>();
+
+        gateway.FailGets = true;
+        var unread = () => registry.EnsureSessionEnvAsync(session.SessionId, shared, "t1");
+
+        _ = await unread.Should().ThrowAsync<SandboxException>("the session's env could not be read back");
+        gateway.Env.Should().Equal(new Dictionary<string, string> { ["A"] = "2" });
+
+        gateway.FailGets = false;
+        (await registry.EnsureSessionEnvAsync(session.SessionId, shared, "t1"))
+            .Should()
+            .Be(SandboxEnvApplyResult.Patched);
+        gateway.Env.Should().Equal(shared);
+    }
+
+    /// <summary>
     /// THE F-003 REGRESSION. Sessions are shared per (workspace, app), so two conversations — or a turn
     /// overlapping a workspace edit — reconcile the SAME session id concurrently. The body is
     /// read-cache, diff, <c>await</c> PATCH, write-cache; interleaved, the second writer stores its
@@ -489,5 +587,154 @@ public class SandboxSessionRegistryEnvTests
         await Task.WhenAll(first, second);
 
         captured.MaxConcurrentEnvCalls.Should().Be(2, "distinct sessions must not contend");
+    }
+
+    /// <summary>As <see cref="SandboxEnvTestSupport.CreateRegistry"/>, over <paramref name="gateway"/>.</summary>
+    private static SandboxSessionRegistry CreateRegistry(string workspaceBasePath, HttpMessageHandler gateway)
+    {
+        var options = new SandboxGatewayOptions
+        {
+            BaseUrl = "http://localhost:3000",
+            WorkspaceBasePath = workspaceBasePath,
+            Workspace = SandboxEnvTestSupport.DefaultLeaf,
+        };
+        return new SandboxSessionRegistry(
+            new SandboxGatewayLifetime(
+                options,
+                NullLogger<SandboxGatewayLifetime>.Instance,
+                new HttpClient(new SandboxEnvTestSupport.StubHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)))
+            ),
+            options,
+            NullLogger<SandboxSessionRegistry>.Instance,
+            new HttpClient(gateway),
+            new AuthOptions(),
+            new SessionSecretStore(
+                Path.Combine(Path.GetTempPath(), "lmstreaming-test-secrets", Guid.NewGuid().ToString("N")),
+                NullLogger<SessionSecretStore>.Instance
+            )
+        );
+    }
+
+    /// <summary>
+    /// One session's env, kept the way a gateway keeps it: a PATCH applies its diff (null unsets) and both env routes
+    /// answer with the resulting map. <see cref="AbandonNextPatch"/> makes the next PATCH apply, then never answer:
+    /// it waits until its caller stops waiting, or fails its reply.
+    /// </summary>
+    private sealed class ApplyingEnvGateway : HttpMessageHandler
+    {
+        private readonly Dictionary<string, string> _env = new(StringComparer.Ordinal);
+        private readonly SemaphoreSlim _abandonedPatches = new(0);
+        private TaskCompletionSource? _abandonGate;
+        private bool _failReply;
+        private int _getCalls;
+
+        public int GetCalls => Volatile.Read(ref _getCalls);
+
+        /// <summary>While set, GET .../env answers 500 instead of the map.</summary>
+        public bool FailGets { get; set; }
+
+        public Dictionary<string, string> Env
+        {
+            get
+            {
+                lock (_env)
+                {
+                    return new Dictionary<string, string>(_env, StringComparer.Ordinal);
+                }
+            }
+        }
+
+        /// <summary>The next PATCH applies, then waits on the returned gate for as long as its caller waits, or, with
+        /// <paramref name="failReply"/>, fails its reply at once.</summary>
+        public TaskCompletionSource AbandonNextPatch(bool failReply)
+        {
+            _failReply = failReply;
+            var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Volatile.Write(ref _abandonGate, gate);
+            return gate;
+        }
+
+        public async Task WaitForAbandonedPatchAsync() =>
+            (await _abandonedPatches.WaitAsync(TimeSpan.FromSeconds(10)))
+                .Should()
+                .BeTrue("the PATCH to abandon was expected");
+
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken
+        )
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (request.Method == HttpMethod.Post && path.EndsWith("/api/v1/sandboxes", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = JsonContent.Create(
+                        new SandboxEnvTestSupport.CreateSandboxResponseProbe(
+                            SessionId: "sess-1",
+                            ContainerId: "container-1",
+                            Volumes: new SandboxEnvTestSupport.VolumesProbe(
+                                new SandboxEnvTestSupport.WorkspaceVolumeProbe("/workspace", ReadOnly: false)
+                            )
+                        )
+                    ),
+                };
+            }
+
+            if (!path.EndsWith("/env", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK);
+            }
+
+            if (request.Method == HttpMethod.Get)
+            {
+                _ = Interlocked.Increment(ref _getCalls);
+                return FailGets ? new HttpResponseMessage(HttpStatusCode.InternalServerError) : EnvResponse();
+            }
+
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+            lock (_env)
+            {
+                foreach (var entry in body.RootElement.EnumerateObject())
+                {
+                    if (entry.Value.ValueKind == JsonValueKind.Null)
+                    {
+                        _ = _env.Remove(entry.Name);
+                    }
+                    else
+                    {
+                        _env[entry.Name] = entry.Value.GetString()!;
+                    }
+                }
+            }
+
+            if (Interlocked.Exchange(ref _abandonGate, null) is { } gate)
+            {
+                _ = _abandonedPatches.Release();
+                if (_failReply)
+                {
+                    // The SDK maps this to a transport failure: no answer reached the caller.
+                    throw new HttpRequestException("The PATCH reply was lost.");
+                }
+
+                await gate.Task.WaitAsync(cancellationToken);
+            }
+
+            return EnvResponse();
+        }
+
+        private HttpResponseMessage EnvResponse()
+        {
+            string json;
+            lock (_env)
+            {
+                json = JsonSerializer.Serialize(new { env = _env });
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(json, Encoding.UTF8, "application/json"),
+            };
+        }
     }
 }

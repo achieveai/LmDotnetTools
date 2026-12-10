@@ -7,6 +7,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **LmMultiTurn: an agent whose store stopped saving its transcript refuses new input instead of queuing rows without
+  limit (#1038).** New `MultiTurnAgentBase.MaxUnsavedRows` (default 200, at least 1) is how many transcript rows may
+  wait for a store that has stopped answering before new input is refused; a turn already taken can go past it. At
+  the limit, `SendAsync` and `TrySendAsync` throw
+  `TranscriptStoreUnresponsiveException` (code `transcript_store_unresponsive`) before anything is recorded or
+  announced, and keep refusing until every waiting row is saved; then they take input again on their own. While
+  refusing, the agent asks for the waiting rows every 5 s, so a recovered store is noticed without new input. The run
+  already under way finishes. Refusing input does not drop or reorder the rows already queued. A deferred tool
+  placeholder still waiting to be written counts toward the limit, and a sub-agent takes its parent's limit. The
+  episode is logged once at Error when it starts and at Information when it ends. Only new input is refused: reports
+  on work the agent already took on (a sub-agent finishing or asking a question, a workflow or a background task
+  finishing) are still taken, so their results are not lost; raw re-enqueues (auto-resume, notify restore) are never
+  refused. A peer agent's message or a workflow delivery refused this way is answered `target_busy_retry`, so its
+  sender tries again. A finished sub-agent that is refused keeps its loop and the rows still waiting in it, and a
+  running one still relays its result to the parent when a foreground follow-up to it is refused. A loop
+  with rows still waiting to be saved counts as live work, so neither the agent pool's idle unload nor a finished
+  sub-agent's release frees it until they are saved; each idle check asks for the rows again. The LmStreaming sample
+  reads `Transcript:MaxUnsavedRows` (a value below 1 fails startup) and answers a refused send with a 503 carrying the
+  code over REST, or an error frame with the code over the WebSocket (the conversation's socket and a focused
+  sub-agent's), which stays open. A REST retry of the same key while the first send still holds its admission, or has
+  written only its provisional accepted-input marker, gets 503 `admission_pending` instead of a 202 for input that was
+  never queued. A to-do nudge the store refuses is logged as a Warning. The chat client shows the error, keeps the
+  socket and a run already streaming on it, and drops the refused prompt, found by the client message id its send
+  carried and the refusal echoes, so a refusal never drops or swaps another prompt; the error stays up until the next
+  send, through a dropped socket too, and a resumed run whose only follow-up was refused keeps its Stop. The sub-agent
+  panel takes back the refused reply the same way, even after a reload matched its text to a saved row, and leaves a
+  tool answer still in flight alone. A Stop no longer hangs while the store is behind: a deferred tool placeholder
+  still waiting for earlier rows is withdrawn and its call answered, and the Stop waits for its own rows only as long
+  as a completing run would. A Stop's own rows get a second write attempt if the first fails.
+
+- **LmMultiTurn: readers are told when transcript rows a run completion went ahead of are finally saved (#1033).**
+  When a completion's wait for row saves ran out of budget, the agent now publishes a live `TranscriptSettledMessage`
+  (`transcript_settled`, carrying only the thread id) once those saves finish and no row is left waiting to be saved.
+  A completion that goes ahead of a row the store refused, which compaction's saver keeps queued, owes the same notice.
+  While the notice is owed, the agent asks for the waiting rows every 5 s, so it is sent even if no new input arrives.
+  The LmStreaming workspace transcript mirror flushes again on it, and a focused sub-agent view reloads the child's
+  transcript: saved rows first, in saved order, then what is still live, keeping any reply not saved yet. A focused
+  sub-agent socket also sends the notice once its subscription is live, and again each time it follows the child onto
+  a rebuilt instance, so a row saved before then is still read. Other clients ignore it.
+
+- **LmAgentInfra: a sandbox env PATCH that fails or is abandoned no longer leaves a stale env cache (#1043).** A
+  per-session env PATCH that throws after the gateway may have applied it (transport failure, invalid env, the
+  caller's cancellation, or the REST agent-resolution deadline) now marks the registry's cached env for that session
+  unconfirmed, keeping its last confirmed activation stamp and never touching its per-session lock. The next reconcile
+  reads the session's env back before it diffs, and fails if that read fails. A workspace or mode edit still reaches
+  the session. Before, a sibling conversation whose desired env equalled the stale cache skipped its PATCH and ran its
+  turn with the other conversation's env.
+
+- **LmStreaming: transcript retention resumes where the last sweep stopped, and a clock change moves no sweep
+  (#1044).** Each workspace's sweep now resumes after the last batch a command finished and reported, and starts again
+  from the first conversation once it reaches the end, so conversations that keep failing no longer hold the rest
+  back; a host restart starts from the first. A command that fails, or whose output cannot be read, moves nothing: the
+  next sweep retries that batch, so a workspace whose command keeps failing makes no progress, and each such sweep
+  logs a warning. The day and the hour between sweeps are measured as elapsed time, so a change of the system clock
+  neither hurries nor delays a sweep. A conversation counts as deleted only when `rm` received at least one of its
+  names and every `rm` call for it succeeded. On host shutdown the sweep is cancelled before intake closes, so no new
+  command can start in between; shutdown stops waiting for the command in flight, which the gateway can keep running.
+  See ADR `0022-transcript-retention-resumes-where-it-stopped`, which supersedes part of
+  `0021-transcript-retention-is-opt-in`.
+
 - **LmStreaming: mirrored transcripts can age out where a host opts in (#1037).** New setting
   `TranscriptMirror:RetentionDays`, off by default. Set it to a positive whole number of days, and the host deletes a
   conversation's workspace transcript files once none of them has changed for that long. Unset or `0`, every transcript
@@ -20,9 +80,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (#1001).** A retire queued while a conversation delete still reads its sandbox records used to take the sandbox out
   of its slot unseen by that delete, so the delete removed the conversation and left the sandbox running. The delete
   now deletes that sandbox, and the retire skips it; that delete removes the sandbox's webhook secret off the owner's
-  release queue, so the owner's queue does not wait for that removal (if the gateway refuses that DELETE, a later
-  release that retries it removes the secret on the queue, as for any other sandbox); if the delete is abandoned
-  instead, the retire retires it as before. Before it commits, the delete waits for the conversation's sandboxes still
+  release queue (if the gateway refuses that DELETE, a later release that retries it removes the secret on the queue,
+  as for any other sandbox), so the owner's release queue does not await that removal itself; a create waiting on the
+  store lock can still hold a later release of the same owner. If the delete is abandoned instead, the retire retires
+  it as before. Before it commits, the delete waits for the conversation's sandboxes still
   being created or adopted, so each is deleted once, and looks again before it commits; a delete still waiting when
   its 30-second wait ends is abandoned (503) and keeps the conversation and its records, even while an adoption is
   stuck in synchronous I/O: a sandbox's create or adoption now starts on the thread pool, so it blocks none of its
@@ -179,15 +240,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   budget (10 s) bounds that row wait; with compaction on, the ordered saver's read-back or retry of a refused row runs
   inside it. Past the budget the run completes with a warning and the unfinished saves carry on, in order: without
   compaction the base loop now also saves one ordinary row at a time, so a later one from the same loop does not land
-  before a held one. Two exceptions remain (#1038): a deferred tool placeholder is still written directly, and a row
-  that fails to serialize lets the next row go ahead. Each row keeps the time it was issued.
+  before a held one. A deferred tool placeholder takes its turn in the same order, and one withdrawn while it waits
+  leaves nothing behind (#1038). Each row keeps the time it was issued.
   While a wait that ran out is still unfinished, later completions and compaction store reads do not wait again, and a
   compaction that cannot place the held row skips the cut (`watermark_drift`, or `unsafe_state` when the store read
-  comes back empty or holds rows without a sequence). A stop that lands at any point of the wait, including as the budget runs out or while a skipped
-  wait is logged, still stops the run. The budget covers the row wait only: the terminal run-ledger write still comes
-  before the completion, and a store that serializes writes (SQLite) can hold it behind the same unfinished append.
-  Not yet bounded: a store that never answers keeps every later ordinary row queued behind the held one (#1038), and a
-  reader that loads the transcript after the budget ran out is not told when the held row lands (#1033).
+  comes back empty, holds rows without a sequence, or holds an unreadable row). A stop that lands at any point of the
+  wait, including as the budget runs out or while a skipped wait is logged, still stops the run, a failed run's
+  included. A wait that ran out stays recorded even when a stop ends it, so the restarted run skips its wait instead of
+  running out a second budget, and all waits share one join over the unfinished saves, so each stop and restart against
+  a stuck store no longer leaves another one behind (#1039). The budget covers the row wait only: the terminal
+  run-ledger write still comes before the completion, and a store that serializes writes (SQLite) can hold it behind
+  the same unfinished append.
+  A store that never answers keeps every later row queued behind the held one, in memory, until the agent stops taking
+  new input at `MaxUnsavedRows` (#1038). A reader that loads the transcript after the budget ran out is told when the
+  held rows land: the agent publishes a live `transcript_settled` notice (`TranscriptSettledMessage`), the workspace
+  transcript mirror flushes again on it, and a focused sub-agent view reloads (#1033).
 
 - **`ToolOutputSpillOptions.TimeProvider`.** The clock `SaveTimeout` is measured on; defaults to `TimeProvider.System`.
 

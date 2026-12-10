@@ -665,9 +665,12 @@ public sealed class WorkspaceTranscriptMirror : IDisposable
             writer.NoteSubAgentActivity();
         }
 
-        if (message is RunCompletedMessage)
+        if (message is RunCompletedMessage or TranscriptSettledMessage)
         {
-            // The turn boundary.
+            // The turn boundary, or the late end of one: a completion can go out while a row save is still on
+            // its way (the agent waits for those saves only so long), and the flush it scheduled then reads a
+            // transcript without that row. Nothing else follows the save to try again, so its notice is a
+            // trigger of its own (#1033).
             ScheduleFreshAttempt(threadId);
             return;
         }

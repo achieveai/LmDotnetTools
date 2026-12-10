@@ -5,6 +5,9 @@
 * Related issues, PRs, or commits: [#1037](https://github.com/achieveai/LmDotnetTools/pull/1037)
 * Annotates: property 2 of [`0011-workspace-transcript-files`](0011-workspace-transcript-files.md) ("The
   transcript survives conversation delete")
+* Superseded in part by:
+  [`0022-transcript-retention-resumes-where-it-stopped`](0022-transcript-retention-resumes-where-it-stopped.md)
+  (where each sweep starts, its cooldown clock and its stop order; it also corrects two statements here)
 
 ## Context
 

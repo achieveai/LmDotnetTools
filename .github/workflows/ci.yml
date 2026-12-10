@@ -20,10 +20,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
-  # Only PR runs are cancelled by a newer push. A main or tag run may be mid-way through pushing
-  # packages, and cancelling it there would ship part of a version.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Only a PR's first attempt joins the PR group and is cancelled by a newer push. Every other run
+  # (main, tag, manual, re-run) gets its own group: a main or tag run may be mid-way through pushing
+  # packages, and a queued one must not be replaced by another run for the same commit.
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == '1' && github.ref || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
 
 jobs:
   test-tooling:

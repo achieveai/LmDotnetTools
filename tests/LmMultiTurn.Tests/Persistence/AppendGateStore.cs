@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Persistence;
 
 namespace LmMultiTurn.Tests.Persistence;
@@ -19,12 +20,19 @@ internal sealed class AppendGateStore(
 
     private readonly TaskCompletionSource _held = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly ConcurrentQueue<PersistedMessage> _arrivals = new();
     private int _refused;
 
     public IConversationStore Inner => inner;
 
     /// <summary>Completes when the first held row has reached the store and is waiting there.</summary>
     public Task FirstHeld => _held.Task;
+
+    /// <summary>
+    /// Every row that reached the store, in the order it arrived, recorded before it is held or refused: what
+    /// the agent sent the store, whatever the store then did with it.
+    /// </summary>
+    public IReadOnlyCollection<PersistedMessage> Arrivals => _arrivals;
 
     /// <summary>How many appends were refused.</summary>
     public int Refused => Volatile.Read(ref _refused);
@@ -38,6 +46,11 @@ internal sealed class AppendGateStore(
         CancellationToken ct = default
     )
     {
+        foreach (var message in messages)
+        {
+            _arrivals.Enqueue(message);
+        }
+
         if (refuse)
         {
             _ = Interlocked.Increment(ref _refused);

@@ -56,7 +56,16 @@ public static class TodoNotificationDelivery
 
         if (targetName is null || manager is null || !manager.TryGetAgent(targetName, out _))
         {
-            return await root.TrySendAsync([message], ct: ct) is not null;
+            try
+            {
+                return await root.TrySendAsync([message], ct: ct) is not null;
+            }
+            catch (TranscriptStoreUnresponsiveException)
+            {
+                // The conversation refuses new input while its store is behind (#1038): a refusal the caller
+                // logs, as the sub-agent path below answers the same refusal, not a delivery fault.
+                return false;
+            }
         }
 
         try
@@ -80,7 +89,8 @@ public static class TodoNotificationDelivery
         }
         catch (InvalidOperationException)
         {
-            // Still queued, or the restart could not take a concurrency slot in time: an observable
+            // Still queued, the restart could not take a concurrency slot in time, or the child refuses new
+            // input while its store is behind (TranscriptStoreUnresponsiveException, #1038): an observable
             // refusal the caller logs, rather than a run nobody can complete.
             return false;
         }

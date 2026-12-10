@@ -47,6 +47,8 @@ internal static class SlotRelease
     ///     Claims the slot owner row and saves <paramref name="owner"/>, stamped with the claim token and
     ///     <c>cleanupState</c>, as the attempt at <paramref name="attemptKey"/> in the same transaction. A crash
     ///     can therefore never leave a durable claim whose attempt reconcile-slot cannot find.
+    ///     <paramref name="alsoInTransaction"/> writes what must land with the claim or not at all; when it throws,
+    ///     nothing is claimed.
     /// </summary>
     internal static async Task<string> ClaimAsync(
         SqliteConnection connection,
@@ -55,7 +57,8 @@ internal static class SlotRelease
         string? retainedToken,
         string attemptKey,
         CancellationToken ct,
-        DateTimeOffset? nowUtc = null
+        DateTimeOffset? nowUtc = null,
+        Func<SqliteTransaction, CancellationToken, Task>? alsoInTransaction = null
     )
     {
         using var transaction = connection.BeginTransaction();
@@ -113,6 +116,10 @@ internal static class SlotRelease
         write.Parameters["@key"].Value = attemptKey;
         write.Parameters["@value"].Value = owner.ToJsonString();
         await write.ExecuteNonQueryAsync(ct);
+        if (alsoInTransaction is not null)
+        {
+            await alsoInTransaction(transaction, ct);
+        }
         transaction.Commit();
         return token;
     }

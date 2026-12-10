@@ -177,6 +177,14 @@ public sealed class SubAgentManager : IAsyncDisposable
     internal Action<ObservationContinuation>? ObservationDecidedForTest;
 
     /// <summary>
+    /// TEST-ONLY seam, awaited by <see cref="SubscribeToAgentAcrossRestartsAsync"/> once it has the replacement
+    /// and before it subscribes to it. Null in production, where nothing is awaited at this point. The replacement
+    /// is swapped in before its run starts, but the observer reaches it only after a thread-pool hop, and a quick
+    /// run can end inside that hop; from outside, the hop almost always wins.
+    /// </summary>
+    internal Func<IMultiTurnAgent, Task>? FollowingReplacementForTest;
+
+    /// <summary>
     /// Ceiling for awaiting a background task this manager no longer wants to wait on unboundedly
     /// (#373, widened in the #396 review pass): <see cref="DisposeAsync"/>'s per-agent teardown loop
     /// (RunTask/MonitorTask, and the spawn pump itself), and <see cref="CleanupFailedSpawnAsync"/>'s
@@ -1938,6 +1946,11 @@ public sealed class SubAgentManager : IAsyncDisposable
         bool wasRunning;
         while (true)
         {
+            // A child whose store is behind refuses new input (#1038), and it is refused here, before anything about
+            // this send is recorded. Refused inside a restart, the restart's failure cleanup disposed the loop and every
+            // row still waiting to be saved. Refused after BeginContinuation, a foreground follow-up had already turned
+            // off a running background child's relay, so the parent never got that run's result.
+            (state.Agent as MultiTurnAgentBase)?.ThrowIfRefusingNewInput(message);
             var decision = state.BeginContinuation(runInBackground);
 
             if (decision.Mode == ContinuationMode.Inject)
@@ -1978,10 +1991,9 @@ public sealed class SubAgentManager : IAsyncDisposable
 
             if (decision.Mode == ContinuationMode.Restart)
             {
-                state.ResetCompletionIfFinished();
-
                 try
                 {
+                    state.ResetCompletionIfFinished();
                     await RestartRunAsync(state, message, ct);
                 }
                 finally
@@ -2623,6 +2635,11 @@ public sealed class SubAgentManager : IAsyncDisposable
     /// or ending when the child was torn down (<c>null</c>), pruned, or the caller cancelled. A borrowed-
     /// provider child never swaps instances, so it simply streams the one loop until cancellation.
     /// </para>
+    /// <para>
+    /// Each subscription to a replacement starts with one <see cref="TranscriptSettledMessage"/> for the child,
+    /// sent once that subscription is registered (#1033): see <see cref="SubscribeAndAnnounceSettledAsync"/>. The
+    /// first subscription carries none; a caller that needs one announces it itself.
+    /// </para>
     /// </summary>
     /// <param name="target">The sub-agent id or its caller-supplied name.</param>
     /// <param name="ct">Cancellation token; cancelling ends the enumeration.</param>
@@ -2632,6 +2649,7 @@ public sealed class SubAgentManager : IAsyncDisposable
         [EnumeratorCancellation] CancellationToken ct
     )
     {
+        var followedReplacement = false;
         while (!ct.IsCancellationRequested)
         {
             // Re-resolve at the loop top so a swap (or teardown) between iterations is observed against
@@ -2647,7 +2665,10 @@ public sealed class SubAgentManager : IAsyncDisposable
             // the SubscribeAsync below is delivered via `replaced` rather than lost.
             var (current, replaced) = state.SnapshotForObservation();
 
-            await foreach (var msg in SubscribeUntilDisposedAsync(current, ct))
+            var messages = followedReplacement
+                ? SubscribeAndAnnounceSettledAsync(current, ct)
+                : SubscribeUntilDisposedAsync(current, ct);
+            await foreach (var msg in messages)
             {
                 yield return msg;
             }
@@ -2696,6 +2717,67 @@ public sealed class SubAgentManager : IAsyncDisposable
             {
                 yield break;
             }
+
+            if (FollowingReplacementForTest is { } following)
+            {
+                await following(next);
+            }
+
+            followedReplacement = true;
+        }
+    }
+
+    /// <summary>
+    /// <see cref="SubscribeUntilDisposedAsync"/>, preceded by one <see cref="TranscriptSettledMessage"/> for
+    /// <paramref name="agent"/>'s thread, handed out once the subscription is registered (#1033).
+    /// <para>
+    /// A settled notice is one-shot and reaches only a registered subscriber. An observer that follows a child
+    /// onto its replacement misses those published in between: the old instance's after the observer's stream
+    /// on it ended, and the replacement's before this subscription registers. So the reader is told to load the
+    /// transcript again, after the first <c>MoveNextAsync</c> registered the subscriber and before that call is
+    /// awaited: a row saved before then is in that load, and one saved after it is announced live.
+    /// </para>
+    /// <para>
+    /// The notice goes out while that first pull is still waiting, and an async iterator cannot be disposed in
+    /// the middle of a pull. A reader that stops at the notice therefore has the pull ended, by cancelling the
+    /// subscription's own token, and awaited before the subscription is disposed.
+    /// </para>
+    /// </summary>
+    private static async IAsyncEnumerable<IMessage> SubscribeAndAnnounceSettledAsync(
+        IMultiTurnAgent agent,
+        [EnumeratorCancellation] CancellationToken ct
+    )
+    {
+        using var subscription = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var messages = SubscribeUntilDisposedAsync(agent, subscription.Token).GetAsyncEnumerator();
+        var first = messages.MoveNextAsync();
+        var firstAwaited = false;
+        try
+        {
+            yield return new TranscriptSettledMessage(agent.ThreadId);
+
+            firstAwaited = true;
+            for (var more = await first; more; more = await messages.MoveNextAsync())
+            {
+                yield return messages.Current;
+            }
+        }
+        finally
+        {
+            if (!firstAwaited)
+            {
+                await subscription.CancelAsync();
+                try
+                {
+                    _ = await first;
+                }
+                catch (OperationCanceledException)
+                {
+                    // The cancellation just above ended the pull.
+                }
+            }
+
+            await messages.DisposeAsync();
         }
     }
 
@@ -4035,6 +4117,10 @@ public sealed class SubAgentManager : IAsyncDisposable
                     : new ScopedPendingQuestionObserver(PendingQuestionObserver, agentName: spawnName ?? template.Name),
                 // A child works in its parent's sandbox, so its large output is saved to the same place.
                 ToolOutputSpill = (_parentAgent as MultiTurnAgentBase)?.ToolOutputSpill,
+                // A host sets the unsaved-row limit on the agents it builds, which are roots; a child, spawned or
+                // rebuilt here, takes its parent's, so the limit covers the whole tree (#1038).
+                MaxUnsavedRows =
+                    (_parentAgent as MultiTurnAgentBase)?.MaxUnsavedRows ?? MultiTurnAgentBase.DefaultMaxUnsavedRows,
             };
 
             // #635/#638/#644: an add_tools entry that matched no parent tool, a remove_tools entry that
@@ -6263,9 +6349,11 @@ public sealed class SubAgentManager : IAsyncDisposable
         {
             // Read under the claim, so no new run can add work in between. A finished child should hold
             // no deferred call (the monitor keeps a child with one Running), but freeing one that did would
-            // drop the call without a trace, so this does not rely on that. A loop with sub-agents of its
-            // own keeps them: its rebuilt loop would start without them. So does one without a store: its
-            // history lives only in the loop, and the rebuild would start from nothing.
+            // drop the call without a trace, so this does not rely on that. Nor is one freed while a row of
+            // its transcript waits to be saved: the dispose below gives that row a few last attempts, then its
+            // store goes too. A loop with sub-agents of its own keeps them: its rebuilt loop would start without
+            // them. So does one without a store: its history lives only in the loop, and the rebuild would start
+            // from nothing.
             if (
                 state.Store is null
                 || !ReferenceEquals(state.Agent, loop)

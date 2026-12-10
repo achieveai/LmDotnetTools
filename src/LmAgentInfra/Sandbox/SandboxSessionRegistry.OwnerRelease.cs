@@ -922,9 +922,27 @@ public sealed partial class SandboxSessionRegistry
                 var next = waiting.FindIndex(entry => entry.Key.Value.IsCompleted);
                 if (next < 0)
                 {
-                    _ = await Task.WhenAny(waiting.Select(entry => entry.Key.Value))
-                        .WaitAsync(ct)
-                        .ConfigureAwait(false);
+                    // Each slot is watched through a continuation that a token removes from it again: ct when it
+                    // cancels, else this wait's own once a slot resolved. A WhenAny over the slot tasks themselves
+                    // stays attached to every unresolved slot after a cancelled wait, so a slot stuck creating or
+                    // adopting would keep one more for each cancelled workspace release. The top of the loop then
+                    // throws the cancellation.
+                    using (var watch = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                    {
+                        _ = await Task.WhenAny(
+                                waiting.Select(entry =>
+                                    entry.Key.Value.ContinueWith(
+                                        static _ => { },
+                                        watch.Token,
+                                        TaskContinuationOptions.ExecuteSynchronously,
+                                        TaskScheduler.Default
+                                    )
+                                )
+                            )
+                            .ConfigureAwait(false);
+                        await watch.CancelAsync().ConfigureAwait(false);
+                    }
+
                     continue;
                 }
 
@@ -981,7 +999,8 @@ public sealed partial class SandboxSessionRegistry
     /// <remarks>
     /// A slot <paramref name="deletion"/> claimed from a queued retire has its webhook secret removed after that, into
     /// <see cref="OwnedSessionsDeletion.SecretRemovals"/> rather than <paramref name="evictions"/>: the retire would
-    /// have left the store alone, so a stalled store holds back the delete itself but not the owner's later releases.
+    /// have left the store alone, so the owner's release queue does not await that removal itself; a create waiting on
+    /// the store lock can still hold a later release of the same owner.
     /// </remarks>
     private void StartForgettingDeletedSlot(
         Lazy<Task<SandboxSession>> retiring,
@@ -1070,6 +1089,15 @@ public sealed partial class SandboxSessionRegistry
         _retiringSessions.Count(entry =>
             string.Equals(entry.Value.OwnerThreadId, ownerThreadId, StringComparison.Ordinal)
         );
+
+    /// <summary>The creation task of each retiring slot of <paramref name="ownerThreadId"/>, so a test can see what
+    /// waits on one still being created.</summary>
+    internal IReadOnlyList<Task<SandboxSession>> RetiringSlotTasksForTest(string ownerThreadId) =>
+        [
+            .. _retiringSessions
+                .Where(entry => string.Equals(entry.Value.OwnerThreadId, ownerThreadId, StringComparison.Ordinal))
+                .Select(entry => entry.Key.Value),
+        ];
 
     /// <summary>
     /// Sends the DELETE of <paramref name="session"/> for a retiring slot. Returns the refusal when the gateway refuses

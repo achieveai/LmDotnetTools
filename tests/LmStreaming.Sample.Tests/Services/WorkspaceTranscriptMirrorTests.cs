@@ -792,6 +792,46 @@ public sealed class WorkspaceTranscriptMirrorTests
     }
 
     /// <summary>
+    /// #1033: a run completion can go out while a row save is still on its way, and the flush it schedules then
+    /// reads the transcript without that row. A store append publishes nothing, so the agent's notice that the
+    /// save finished is the only thing that follows it, and it must schedule a flush of its own, or the row
+    /// stays out of the workspace until the next turn.
+    /// </summary>
+    [Fact]
+    public async Task Attach_MirrorsARowSavedAfterItsRunCompleted_WhenTheAgentSaysTheTranscriptSettled()
+    {
+        var store = new FlushCountingStore(new InMemoryConversationStore());
+        await SeedConversationAsync(store);
+        PersistedMessage[] first = [Msg("m1", 1)];
+        await store.AppendMessagesAsync(ThreadId, first);
+
+        var browser = new FakeFileBrowser();
+        await using var agent = new PublishingAgent(ThreadId);
+        using var mirror = CreateMirror(store, browser, _ => agent);
+
+        mirror.Attach(agent);
+        await PublishUntilFlushedAsync(agent, store, 1);
+        await WaitForAsync(
+            () => SplicedInto(browser, MainPath),
+            "The run completion never produced an append into the main transcript."
+        );
+        _ = LastPayload(browser).Should().Be(ExpectedAppend(first));
+        var baseline = await SettleAsync(store);
+
+        // The answer lands after the completion's flush read the store, and landing alone flushes nothing.
+        PersistedMessage[] all = [.. first, Msg("m2", 2)];
+        await store.AppendMessagesAsync(ThreadId, [all[1]]);
+        _ = (await SettleAsync(store)).Should().Be(baseline, "a store append on its own schedules no flush");
+
+        await agent.PublishAsync(new TranscriptSettledMessage(ThreadId));
+
+        await WaitForAsync(
+            () => LastPayload(browser) == ExpectedAppend(all, skip: 1),
+            "The transcript-settled notice never appended the row that landed after the run completed."
+        );
+    }
+
+    /// <summary>
     /// A sub-agent spawned mid-conversation must appear in the transcript. The descendant graph is cached
     /// (an empty result included), so the ONLY thing that makes a later spawn visible is the mirror
     /// noticing the spawn call and telling the writer — without that, this conversation's first, empty

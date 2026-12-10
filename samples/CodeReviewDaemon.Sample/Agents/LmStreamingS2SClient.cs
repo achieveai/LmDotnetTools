@@ -875,12 +875,7 @@ internal sealed class LmStreamingS2SClient
         var bestUpdated = long.MinValue;
         foreach (var row in await ListedConversationsAsync(ct))
         {
-            if (
-                row.Title is null
-                || !matches(row.Title, row.Preview)
-                || row.Workspace != workspaceId
-                || row.Mode != modeId
-            )
+            if (!Matches(row, matches, workspaceId, modeId))
             {
                 continue;
             }
@@ -900,6 +895,33 @@ internal sealed class LmStreamingS2SClient
         }
         return best;
     }
+
+    /// <summary>
+    /// Every listed conversation that <see cref="FindConversationAsync"/> would consider, newest first: for a caller
+    /// that must read each match rather than the one it would pick.
+    /// </summary>
+    public async Task<IReadOnlyList<string>> FindConversationIdsAsync(
+        Func<string, string?, bool> matches,
+        string workspaceId,
+        string modeId,
+        CancellationToken ct
+    )
+    {
+        ArgumentNullException.ThrowIfNull(matches);
+        return
+        [
+            .. (await ListedConversationsAsync(ct))
+                .Where(row => Matches(row, matches, workspaceId, modeId))
+                .Select(row => row.ThreadId),
+        ];
+    }
+
+    private static bool Matches(
+        ConversationListingCache.Row row,
+        Func<string, string?, bool> matches,
+        string workspaceId,
+        string modeId
+    ) => row.Title is not null && matches(row.Title, row.Preview) && row.Workspace == workspaceId && row.Mode == modeId;
 
     /// <summary>
     /// Whether the listed conversation <paramref name="threadId"/> was provisioned headless, so it has no

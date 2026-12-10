@@ -377,8 +377,15 @@ public sealed class CopilotAgentLoop : MultiTurnAgentBase
                         forkedToRunId: isExplicitFork ? assignment.RunId : null,
                         isError: true,
                         errorMessage: ex.Message,
-                        ct: CancellationToken.None
+                        // The run's own token, as on the success path: a stop that lands while the failed run
+                        // waits for its row saves stops it, and a stopped run is never reported completed.
+                        ct: ct
                     );
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    // A stop, not a failure to complete: StopAsync reports the run cancelled.
+                    throw;
                 }
                 catch (Exception completeEx)
                 {

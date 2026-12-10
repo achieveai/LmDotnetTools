@@ -2829,7 +2829,10 @@ public sealed class MultiTurnAgentLoop
     /// </summary>
     /// <remarks>
     /// Results go first because a tool call must be directly followed by its result in the next request.
-    /// Nothing here cancels a running tool. Its late result loses the claim and is dropped.
+    /// Nothing here cancels a running tool. Its late result loses the claim and is dropped. The rows are
+    /// saved in order, behind every row issued before them, and the Stop waits for them only as long as a
+    /// completing run waits for its own: behind a row the store holds, an unbounded wait held the Stop for as
+    /// long as the store did (#1038).
     /// </remarks>
     private async Task RecordStoppedTurnAsync(
         TurnAttemptState attempt,
@@ -2838,6 +2841,7 @@ public sealed class MultiTurnAgentLoop
         string generationId
     )
     {
+        var wroteRows = false;
         List<(ToolCallMessage Call, Task Execution)> answeredByTheirTool = [];
         foreach (var (toolCallId, toolCall) in dispatched)
         {
@@ -2865,11 +2869,14 @@ public sealed class MultiTurnAgentLoop
             );
 
             await AnswerStoppedCallAsync(toolCall, runId);
+            wroteRows = true;
         }
 
         // A tool that claimed its result before the Stop is writing it now. Wait for that with no time limit:
         // the next request must not go out without this answer, and past the claim the task only writes. A
         // stuck store therefore leaves the run "still running", which StopAsync reports, and disposal cancels it.
+        // A deferred placeholder still waiting for the rows ahead of it has written nothing: the Stop withdrew
+        // it, and it is answered below like a call that failed to write.
         foreach (var (toolCall, execution) in answeredByTheirTool)
         {
             try
@@ -2894,6 +2901,7 @@ public sealed class MultiTurnAgentLoop
             )
             {
                 await AnswerStoppedCallAsync(toolCall, runId);
+                wroteRows = true;
             }
         }
 
@@ -2910,7 +2918,7 @@ public sealed class MultiTurnAgentLoop
                 continue;
             }
 
-            await AddStoppedTurnRowAsync(
+            AddToHistory(
                 new TextMessage
                 {
                     Text = text,
@@ -2922,8 +2930,23 @@ public sealed class MultiTurnAgentLoop
                     MessageOrderIdx = block.MessageOrderIdx,
                     IsInterrupted = true,
                 },
-                runId
+                runId,
+                retryFailedSave: true
             );
+            wroteRows = true;
+        }
+
+        // A Stop is often followed at once by disposal, which does not wait for these rows.
+        if (wroteRows)
+        {
+            try
+            {
+                _ = await WaitForIssuedSavesWithinBudgetAsync(runId, LifetimeToken);
+            }
+            catch (OperationCanceledException)
+            {
+                Logger.LogDebug("Disposal cut off the wait for the rows of stopped run {RunId}", runId);
+            }
         }
     }
 
@@ -2945,7 +2968,10 @@ public sealed class MultiTurnAgentLoop
             stopped = stopped with { MessageOrderIdx = callOrderIdx + 1 };
         }
 
-        await AddStoppedTurnRowAsync(stopped, runId);
+        // Into memory whatever the store does: an unanswered tool call would break the next request. A failed
+        // save is tried once more in its turn, so one transient failure does not leave the call unanswered in
+        // the store.
+        AddToHistory(stopped, runId, retryFailedSave: true);
         try
         {
             await PublishToAllAsync(stopped, LifetimeToken);
@@ -2953,23 +2979,6 @@ public sealed class MultiTurnAgentLoop
         catch (OperationCanceledException)
         {
             Logger.LogDebug("Disposal cut off the stopped result for {ToolCallId}", toolCall.ToolCallId);
-        }
-    }
-
-    /// <summary>
-    /// Adds a row and waits for the store, because a Stop is often followed at once by disposal. If the
-    /// store fails the row still goes into memory: an unanswered tool call would break the next request.
-    /// </summary>
-    private async Task AddStoppedTurnRowAsync(IMessage message, string runId)
-    {
-        try
-        {
-            await AddDeferredToHistoryAsync(message, CancellationToken.None);
-        }
-        catch (Exception ex)
-        {
-            Logger.LogError(ex, "Could not save a row of stopped run {RunId}", runId);
-            AddToHistory(message, runId);
         }
     }
 
@@ -3490,9 +3499,13 @@ public sealed class MultiTurnAgentLoop
             // future resolution doesn't find a half-applied state — the exception propagates
             // up to the run loop and surfaces as a RunFailed. After a Stop the run is already
             // over, so RecordStoppedTurnAsync sees the failed write and answers the call instead.
+            // The run's token ends only the wait for the rows ahead of it: held there by a store that is
+            // behind, the placeholder held the Stop, which waits for a claimed answer, until disposal. The
+            // Stop withdraws it then and answers the call itself; a write that has started still lands.
+            using var placeholderCts = CancellationTokenSource.CreateLinkedTokenSource(ct, writeCt);
             try
             {
-                await AddDeferredToHistoryAsync(result, writeCt);
+                await AddDeferredToHistoryAsync(result, placeholderCts.Token);
             }
             catch
             {
@@ -5119,7 +5132,9 @@ public sealed class MultiTurnAgentLoop
     /// Whether this loop, or any sub-agent under it, holds work that only this process can finish: work
     /// of its own (<see cref="HasOwnLiveWork"/>), or a sub-agent that is queued or running (see
     /// <see cref="SubAgentManager.HasLiveWorkAsync"/>). Freeing the loop would lose that work, because its
-    /// runtime half is not persisted (#830). A disposed loop holds nothing.
+    /// runtime half is not persisted (#830). A disposed loop holds nothing. Rows still waiting to be saved are
+    /// asked for again here: on an idle loop nothing else retries a row the store refused, so the loop would
+    /// stay loaded for it long after the store recovered.
     /// </summary>
     public async ValueTask<bool> HasLiveWorkAsync(CancellationToken ct = default)
     {
@@ -5128,30 +5143,39 @@ public sealed class MultiTurnAgentLoop
             return false;
         }
 
+        if (HasUnsavedRows)
+        {
+            AskForUnsavedRows();
+            return true;
+        }
+
         return HasOwnLiveWork || (SubAgentManager is { } manager && await manager.HasLiveWorkAsync(ct));
     }
 
     /// <summary>
     /// Whether this loop itself, not counting its sub-agents, holds work that only this process can
     /// finish (#830): a deferred tool call (a parked <c>Wait</c>, an unanswered <c>AskUserQuestion</c>);
-    /// and, while the run loop is alive and not frozen, an armed <c>Wait</c>, whose trigger would be
+    /// while the run loop is alive and not frozen, an armed <c>Wait</c>, whose trigger would be
     /// cancelled with the loop, a turn it still owes (a queued input, or a resolved call's continuation),
     /// an operator's manual compaction that is queued or running until its result is saved (no run id
-    /// marks it, #869), or a run in progress. Synchronous, so the pool can read it under its per-thread lock.
+    /// marks it, #869), or a run in progress; and a transcript row still waiting to be saved, which freeing
+    /// the loop would leave to disposal's last few attempts, and lose if the store were still down then.
+    /// Synchronous, so the pool can read it under its per-thread lock.
     /// </summary>
     /// <remarks>
     /// <para>
-    /// A frozen loop runs none of the latter until it is unfrozen, and the host that froze it (the review
-    /// slot reaper) is done with it. A loop whose run loop has ended (it failed) never runs them. Counting
-    /// them would keep either loaded for ever. Unloaded, it comes back running, unfrozen, and without that
-    /// owed turn, as after a host restart.
+    /// A frozen loop runs none of the run-loop work until it is unfrozen, and the host that froze it (the
+    /// review slot reaper) is done with it. A loop whose run loop has ended (it failed) never runs it.
+    /// Counting it would keep either loaded for ever. Unloaded, it comes back running, unfrozen, and without
+    /// that owed turn, as after a host restart. A waiting row counts either way: it is saved whether or not
+    /// the loop runs.
     /// </para>
     /// <para>
     /// The reads follow the order work moves in: a wait delivers into the input queue or a deferred call,
-    /// a deferred call resolves into a queued continuation, and input or a continuation becomes a run. So
-    /// work that moves on between two reads is caught by the later one. A manual compaction needs no place
-    /// in that order: it reads as live from its request until its result is saved, and a run that claims
-    /// it keeps its run id throughout.
+    /// a deferred call resolves into a queued continuation, input or a continuation becomes a run, and a run
+    /// leaves rows that outlive it. So work that moves on between two reads is caught by the later one. A
+    /// manual compaction needs no place in that order: it reads as live from its request until its result
+    /// is saved, and a run that claims it keeps its run id throughout.
     /// </para>
     /// </remarks>
     public bool HasOwnLiveWork
@@ -5170,13 +5194,14 @@ public sealed class MultiTurnAgentLoop
 
             if (!IsRunning || IsFrozen)
             {
-                return false;
+                return HasUnsavedRows;
             }
 
             return _triggerRuntime?.HasPendingWaits == true
                 || HasPendingLoopWork
                 || _compaction is { IsManualActive: true }
-                || CurrentRunId != null;
+                || CurrentRunId != null
+                || HasUnsavedRows;
         }
     }
 
@@ -5214,6 +5239,16 @@ public sealed class MultiTurnAgentLoop
         _compaction.TrackPersisted(message, persisted.Id);
         return _compaction.Saver!.Enqueue(persisted);
     }
+
+    /// <inheritdoc />
+    /// <remarks>
+    ///     The compaction saver needs no retry of its own: it keeps a failed row first in its queue and tries it
+    ///     again on the next drain, which is what a Stop's wait for its rows runs.
+    /// </remarks>
+    private protected override Task PersistRetryingOnceAsync(IMessage message, string runId) =>
+        _compaction is null
+            ? base.PersistRetryingOnceAsync(message, runId)
+            : PersistMessageAsync(message, runId, CancellationToken.None);
 
     /// <inheritdoc />
     protected override Task AppendDeferredPlaceholderAsync(PersistedMessage persisted, CancellationToken ct) =>

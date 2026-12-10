@@ -4,6 +4,7 @@ using AchieveAi.LmDotnetTools.LmCore.Approval;
 using AchieveAi.LmDotnetTools.LmCore.Core;
 using AchieveAi.LmDotnetTools.LmCore.Messages;
 using AchieveAi.LmDotnetTools.LmCore.Middleware;
+using AchieveAi.LmDotnetTools.LmMultiTurn;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Collaboration;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Lifecycle;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Persistence;
@@ -668,6 +669,35 @@ public class WorkflowCollaborationTests
         (await endpoint.GetTranscriptAsync())
             .Should()
             .BeEmpty();
+    }
+
+    [Fact]
+    public async Task TheControllerEndpointRefusesRecoverablyWhileItsLoopRefusesNewInput()
+    {
+        // A controller loop whose store is behind refuses new input until the store catches up, by itself
+        // (#1038). Escaping the endpoint, that refusal was recorded as a delivery error, which tells the sender
+        // not to try again.
+        var loop = new Mock<IMultiTurnAgent>();
+        _ = loop.Setup(l =>
+                l.TrySendAsync(
+                    It.IsAny<List<IMessage>>(),
+                    It.IsAny<string?>(),
+                    It.IsAny<string?>(),
+                    It.IsAny<CancellationToken>()
+                )
+            )
+            .ThrowsAsync(new TranscriptStoreUnresponsiveException("wf-refusing-thread", unsavedRows: 200, limit: 200));
+        var endpoint = new WorkflowControllerEndpoint(
+            () => AgentCollaborationStatuses.Running,
+            "wf-refusing-thread",
+            conversationStore: null
+        );
+        endpoint.Attach(loop.Object);
+
+        var outcome = await endpoint.DeliverAsync(Message());
+
+        outcome.Disposition.Should().Be(AgentDeliveryDisposition.Refused, "a refusal can be tried again later");
+        outcome.ReasonCode.Should().Be(TranscriptStoreUnresponsiveException.ErrorCode);
     }
 
     [Fact]
