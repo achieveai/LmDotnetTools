@@ -16,6 +16,7 @@ using AchieveAi.LmDotnetTools.LmMultiTurn.Messages;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Persistence;
 using AchieveAi.LmDotnetTools.LmMultiTurn.SubAgents;
 using AchieveAi.LmDotnetTools.LmMultiTurn.TodoBoard;
+using AchieveAi.LmDotnetTools.LmTestUtils;
 using FluentAssertions;
 using LmMultiTurn.Tests.Lifecycle;
 using LmMultiTurn.Tests.Persistence;
@@ -2533,6 +2534,48 @@ public class CompactionLoopTests
     }
 
     [Fact]
+    public async Task CompactMode_AStoreThatKeepsRefusingRows_RefusesNewInputAtTheLimit_AndTakesItAgainOnceItRecovers()
+    {
+        // The saver keeps a refused row first and every later row behind it, and tries again only when something
+        // asks for the rows. New input used to be taken however many rows were queued (#1038). Once input is
+        // refused no new row comes to ask, so the agent asks on a schedule of its own: a store that recovers then
+        // gets every row, in order, and input is taken again without anyone sending first.
+        var refusing = true;
+        var store = new FailSaveStore(new InMemoryConversationStore(), (_, _, _) => Volatile.Read(ref refusing));
+        var caughtUp = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var h = new Harness(
+            EchoThenDone(0, "answer"),
+            Options(CompactionMode.Compact),
+            _ => 1_000_000,
+            store: store,
+            logger: new ActOnLogLogger(("accepts input again", () => caughtUp.TrySetResult()))
+        );
+        h.Loop.MaxUnsavedRows = 2;
+        h.Loop.BacklogRetryInterval = TimeSpan.FromMilliseconds(20);
+
+        var started = await h.RunAsync("start").WaitAsync(Watchdog);
+
+        started.IsError.Should().BeFalse("the run in progress finishes: {0}", started.ErrorMessage);
+        var send = () => h.Loop.SendAsync([new TextMessage { Text = "refused", Role = Role.User }]).AsTask();
+        var refused = (await send.Should().ThrowAsync<TranscriptStoreUnresponsiveException>()).Which;
+        refused.Limit.Should().Be(2);
+        refused.UnsavedRows.Should().BeGreaterThanOrEqualTo(2);
+        (await h.StoredRowsAsync()).Should().BeEmpty("non-vacuity: the store has taken none of the rows");
+
+        Volatile.Write(ref refusing, false);
+        await caughtUp.Task.WaitAsync(Watchdog);
+
+        var again = await h.RunAsync("again").WaitAsync(Watchdog);
+
+        again.IsError.Should().BeFalse(again.ErrorMessage);
+        (await h.StoredRowsAsync())
+            .OfType<TextMessage>()
+            .Select(m => m.Text)
+            .Should()
+            .Equal(["start", "answer", "again", "answer"], "no row is dropped or reordered while input is refused");
+    }
+
+    [Fact]
     public async Task CompactMode_AnAnswerRowThatNeverSaves_HoldsCompletionOnlyForTheBudget_AndStaysQueuedInOrder()
     {
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -2587,6 +2630,206 @@ public class CompactionLoopTests
         {
             _ = release.TrySetResult();
         }
+    }
+
+    [Fact]
+    public async Task CompactMode_AHeldAnswerThatFailsAfterTheBudgetRanOut_IsAnnouncedOnlyOnceItIsSaved()
+    {
+        // The saver keeps a row the store refused queued, and its drain returns while that row still waits. The
+        // wait that ran out ended with that drain, so readers were told the transcript had settled while the
+        // answer was still missing, and nothing told them again once it landed (#1033). Owed instead, the notice
+        // then waited for a drain that nothing below the unsaved-row limit asked for: with no new input, a store
+        // that recovered still never got the answer, and readers were never told.
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var heldWrite = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var refusing = true;
+        var store = new FailSaveStore(
+            new InMemoryConversationStore(),
+            (row, attempt, _) => attempt > 1 && Volatile.Read(ref refusing) && HasText(row, "answer"),
+            hold: (row, attempt) =>
+            {
+                if (attempt != 1 || !HasText(row, "answer"))
+                {
+                    return null;
+                }
+
+                _ = held.TrySetResult();
+                return heldWrite.Task;
+            }
+        );
+        await using var h = new Harness(
+            EchoThenDone(0, "answer"),
+            Options(CompactionMode.Compact),
+            _ => 1_000_000,
+            store: store
+        );
+        h.Loop.IssuedSavesWaitBudget = SaveBudget;
+        var clock = new SaveWaitTestClock();
+        h.Loop.SaveWaitClock = clock;
+        var probe = ProbeStoredTexts(h);
+
+        // Seen inside the loop, so a reader that runs late cannot hide a notice published early.
+        var published = 0;
+        h.Loop.PublishingTranscriptSettledForTest = () => Interlocked.Increment(ref published);
+        var decided = new TaskCompletionSource<(int Waiting, int Published)>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        h.Loop.SettlementDecidedForTest = waiting => decided.TrySetResult((waiting, Volatile.Read(ref published)));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        // A reader that reads the store the moment each notice arrives: what a reader the notice sent back finds.
+        var notices = new System.Collections.Concurrent.ConcurrentQueue<IReadOnlyList<string>>();
+        var settled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var subscription = h.Loop.SubscribeAsync(cts.Token).GetAsyncEnumerator(cts.Token);
+        var registered = subscription.MoveNextAsync();
+        _ = Task.Run(
+            async () =>
+            {
+                for (var more = await registered; more; more = await subscription.MoveNextAsync())
+                {
+                    if (subscription.Current is TranscriptSettledMessage)
+                    {
+                        notices.Enqueue(await StoredTextsAsync(h));
+                        _ = settled.TrySetResult();
+                    }
+                }
+            },
+            cts.Token
+        );
+        try
+        {
+            var run = h.RunAsync("start");
+            await held.Task.WaitAsync(Watchdog);
+            await clock.RunOutAsync(SaveBudget, probe, publishedBefore: 0, cts.Token);
+            (await run.WaitAsync(Watchdog)).IsError.Should().BeFalse();
+
+            // The held write fails after the deadline and the store refuses the retry, so the answer stays queued.
+            _ = heldWrite.TrySetException(new InvalidOperationException("SQLite Error 5: 'database is locked'."));
+            var (waiting, publishedThen) = await decided.Task.WaitAsync(Watchdog);
+            publishedThen.Should().Be(0, "the answer is still waiting to be saved, so the transcript has not settled");
+            waiting.Should().Be(1, "one row is queued, far below the limit, so no input is refused");
+            (await StoredTextsAsync(h)).Should().Equal(["start"], "non-vacuity: the answer is not stored");
+
+            // The store recovers. Nothing is sent and nothing drains by hand: the agent asks for the waiting row on
+            // its own schedule, so the answer is saved, and only then announced.
+            Volatile.Write(ref refusing, false);
+            clock.Advance(h.Loop.BacklogRetryInterval);
+            await settled.Task.WaitAsync(Watchdog);
+
+            notices.Should().ContainSingle().Which.Should().Equal(["start", "answer"]);
+            Volatile.Read(ref published).Should().Be(1);
+        }
+        finally
+        {
+            _ = heldWrite.TrySetResult();
+            await cts.CancelAsync();
+        }
+    }
+
+    [Fact]
+    public async Task CompactMode_AnAnswerTheStoreRefusesWithinTheBudget_IsAnnouncedOnlyOnceItIsSaved()
+    {
+        // A refused row does not hold completion: the saver's drain returns once the store refuses it again, so the
+        // wait ends well inside its budget with the answer still queued. The run completed without it, exactly as
+        // after a wait that ran out, but no notice was owed, so a reader that loaded the transcript on completion
+        // was never told once the answer landed (#1033).
+        var refusing = true;
+        var store = new FailSaveStore(
+            new InMemoryConversationStore(),
+            (row, _, _) => Volatile.Read(ref refusing) && HasText(row, "answer")
+        );
+        await using var h = new Harness(
+            EchoThenDone(0, "answer"),
+            Options(CompactionMode.Compact),
+            _ => 1_000_000,
+            store: store
+        );
+        var clock = new SaveWaitTestClock();
+        h.Loop.SaveWaitClock = clock;
+
+        var published = 0;
+        h.Loop.PublishingTranscriptSettledForTest = () => Interlocked.Increment(ref published);
+        var decided = new TaskCompletionSource<(int Waiting, int Published)>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        h.Loop.SettlementDecidedForTest = waiting => decided.TrySetResult((waiting, Volatile.Read(ref published)));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        // Reads the store the moment each notice arrives: what a reader the notice sent back finds.
+        var notices = new System.Collections.Concurrent.ConcurrentQueue<IReadOnlyList<string>>();
+        var settled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var subscription = h.Loop.SubscribeAsync(cts.Token).GetAsyncEnumerator(cts.Token);
+        var registered = subscription.MoveNextAsync();
+        _ = Task.Run(
+            async () =>
+            {
+                for (var more = await registered; more; more = await subscription.MoveNextAsync())
+                {
+                    if (subscription.Current is TranscriptSettledMessage)
+                    {
+                        notices.Enqueue(await StoredTextsAsync(h));
+                        _ = settled.TrySetResult();
+                    }
+                }
+            },
+            cts.Token
+        );
+        try
+        {
+            (await h.RunAsync("start").WaitAsync(Watchdog)).IsError.Should().BeFalse();
+
+            var (waiting, publishedThen) = await decided.Task.WaitAsync(Watchdog);
+            waiting.Should().Be(1, "the refused answer is still queued");
+            publishedThen.Should().Be(0, "the answer is still waiting to be saved, so the transcript has not settled");
+            (await StoredTextsAsync(h)).Should().Equal(["start"], "non-vacuity: the answer is not stored");
+
+            // The store recovers. Nothing is sent: the agent asks for the waiting row on its own schedule.
+            Volatile.Write(ref refusing, false);
+            clock.Advance(h.Loop.BacklogRetryInterval);
+            await settled.Task.WaitAsync(Watchdog);
+
+            notices.Should().ContainSingle().Which.Should().Equal(["start", "answer"]);
+            Volatile.Read(ref published).Should().Be(1);
+        }
+        finally
+        {
+            await cts.CancelAsync();
+        }
+    }
+
+    [Fact]
+    public async Task CompactMode_AnIdleLoopWithARefusedRow_IsLiveWork_AndEachCheckAsksForTheRowUntilItIsSaved()
+    {
+        // An idle sweep keeps a loop while a row of its transcript waits to be saved. On an idle loop nothing else
+        // retries a row the store refused, so the sweep's own check asks for it: otherwise the loop would stay
+        // loaded long after the store recovered, and the row would still be waiting.
+        var refusing = true;
+        var store = new FailSaveStore(
+            new InMemoryConversationStore(),
+            (row, _, _) => Volatile.Read(ref refusing) && HasText(row, "answer")
+        );
+        await using var h = new Harness(
+            EchoThenDone(0, "answer"),
+            Options(CompactionMode.Compact),
+            _ => 1_000_000,
+            store: store
+        );
+        // The owed settled notice asks for the row on its own schedule; kept out of reach, so only the checks ask.
+        h.Loop.BacklogRetryInterval = TimeSpan.FromHours(1);
+
+        (await h.RunAsync("start").WaitAsync(Watchdog)).IsError.Should().BeFalse();
+        h.Loop.HasOwnLiveWork.Should().BeTrue("the refused answer is still waiting to be saved");
+        (await h.Loop.HasLiveWorkAsync()).Should().BeTrue();
+        (await StoredTextsAsync(h)).Should().Equal(["start"], "non-vacuity: the answer is not stored");
+
+        Volatile.Write(ref refusing, false);
+        await Wait.UntilAsync(
+            async () => !await h.Loop.HasLiveWorkAsync(),
+            "a check has asked for the answer and it is saved",
+            Watchdog
+        );
+
+        (await StoredTextsAsync(h)).Should().Equal(["start", "answer"]);
     }
 
     [Fact]

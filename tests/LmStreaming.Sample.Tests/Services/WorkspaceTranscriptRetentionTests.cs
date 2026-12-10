@@ -99,7 +99,7 @@ public sealed class WorkspaceTranscriptRetentionTests
                 groupsPerCall: 2
             );
 
-            var deleted = await retention.SweepAsync("sess-local", CancellationToken.None);
+            var deleted = await retention.SweepAsync(WorkspaceId, "sess-local", CancellationToken.None);
             File.SetUnixFileMode(busy, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
 
             _ = deleted.Should().Be(5);
@@ -153,7 +153,7 @@ public sealed class WorkspaceTranscriptRetentionTests
                 NullLogger<WorkspaceTranscriptRetention>.Instance
             );
 
-            var deleted = await retention.SweepAsync("sess-local", CancellationToken.None);
+            var deleted = await retention.SweepAsync(WorkspaceId, "sess-local", CancellationToken.None);
 
             _ = deleted.Should().BeNull("a redirected directory is refused, not swept");
             _ = File.Exists(Path.Combine(elsewhere, "zzzzzzzzzz.jsonl")).Should().BeTrue();
@@ -194,7 +194,7 @@ public sealed class WorkspaceTranscriptRetentionTests
                 NullLogger<WorkspaceTranscriptRetention>.Instance
             );
 
-            var deleted = await retention.SweepAsync("sess-local", CancellationToken.None);
+            var deleted = await retention.SweepAsync(WorkspaceId, "sess-local", CancellationToken.None);
 
             _ = deleted.Should().Be(1);
             _ = Entries(dir)
@@ -252,7 +252,7 @@ public sealed class WorkspaceTranscriptRetentionTests
                 NullLogger<WorkspaceTranscriptRetention>.Instance
             );
 
-            var deleted = await retention.SweepAsync("sess-local", CancellationToken.None);
+            var deleted = await retention.SweepAsync(WorkspaceId, "sess-local", CancellationToken.None);
 
             // The names of the wrong type are kept, and the group's other names still go. The second
             // conversation had nothing of its expected type left: nothing removed, so it counts as neither
@@ -262,6 +262,71 @@ public sealed class WorkspaceTranscriptRetentionTests
             _ = Directory.Exists(jsonl).Should().BeTrue();
             _ = File.Exists(agents).Should().BeTrue();
             _ = Directory.Exists(only).Should().BeTrue();
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+            Directory.Delete(shims, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// A pass left with no names must not run <c>rm</c>: <c>rm -f</c> with no names succeeds, and a conversation
+    /// whose every pass did that would count as deleted with nothing removed. That case needs a name to change type
+    /// between two shell builtins, where no shim can reach, so this stages the same empty passes where one can: the
+    /// first conversation's file pass <c>rm</c> turns its only directory, and the second conversation's only name,
+    /// a directory too, into files before their directory passes look. The first then has one empty pass, the
+    /// second nothing but empty passes, and that second one must count as nothing.
+    /// </summary>
+    [SkippableFact]
+    [UnsupportedOSPlatform("windows")]
+    public async Task A_removal_pass_left_with_no_names_runs_no_rm()
+    {
+        var shell = LiveShell();
+        var root = Directory.CreateTempSubdirectory("transcript-retention-").FullName;
+        var shims = Directory.CreateTempSubdirectory("transcript-retention-shims-").FullName;
+        try
+        {
+            var dir = Path.Combine(root, ConversationTranscriptWriter.TranscriptDirectory);
+            Seed(dir, "x-kkkkkkkkkk.jsonl", stale: true);
+            Seed(dir, "x-kkkkkkkkkk_blobs/b.json", stale: true);
+            Seed(dir, "y-mmmmmmmmmm_blobs/c.json", stale: true);
+            // Logs every rm call's name count ("rmr" when recursive). The first non-recursive call, the file pass of
+            // the first conversation in short-id order, also moves both _blobs directories away and leaves an old
+            // regular file at each name.
+            var blobs = Path.Combine(dir, "x-kkkkkkkkkk_blobs");
+            var otherBlobs = Path.Combine(dir, "y-mmmmmmmmmm_blobs");
+            var log = Path.Combine(shims, "rm.log");
+            var stamp = Old.ToString("yyyyMMddHHmm.ss", CultureInfo.InvariantCulture);
+            Shim(
+                shims,
+                "rm",
+                "n=0 r=; for a in \"$@\"; do case $a in ./*) n=$((n + 1)) ;; -rf) r=r ;; esac; done; "
+                    + $"echo \"rm$r $n\" >> '{log}'; "
+                    + $"[ -n \"$r\" ] || [ ! -d '{blobs}' ] || {{ mv '{blobs}' '{Path.Combine(shims, "moved")}'"
+                    + $" && : > '{blobs}' && TZ=UTC0 touch -t {stamp} '{blobs}'"
+                    + $" && mv '{otherBlobs}' '{Path.Combine(shims, "moved-other")}'"
+                    + $" && : > '{otherBlobs}' && TZ=UTC0 touch -t {stamp} '{otherBlobs}'; }}"
+            );
+            using var retention = new WorkspaceTranscriptRetention(
+                new LocalShellWorkspaceBrowser(root, shell) { CommandEnvironment = WithShims(shims) },
+                14,
+                NullLogger<WorkspaceTranscriptRetention>.Instance
+            );
+
+            var deleted = await retention.SweepAsync(WorkspaceId, "sess-local", CancellationToken.None);
+
+            _ = File.ReadAllLines(log).Should().Equal(["rm 1"], "every pass left with nothing of its kind ran no rm");
+            _ = deleted
+                .Should()
+                .Be(
+                    1,
+                    "the first transcript reached rm and was removed, and the conversation whose passes all removed "
+                        + "nothing counts as 0 deleted"
+                );
+            _ = Entries(dir).Should().BeEquivalentTo("x-kkkkkkkkkk_blobs", "y-mmmmmmmmmm_blobs");
+            _ = File.Exists(blobs).Should().BeTrue("a regular file at a _blobs name is not the writer's, so it stays");
+            _ = File.Exists(otherBlobs).Should().BeTrue();
         }
         finally
         {
@@ -293,7 +358,7 @@ public sealed class WorkspaceTranscriptRetentionTests
                 NullLogger<WorkspaceTranscriptRetention>.Instance
             );
 
-            var deleted = await retention.SweepAsync("sess-local", CancellationToken.None);
+            var deleted = await retention.SweepAsync(WorkspaceId, "sess-local", CancellationToken.None);
 
             _ = deleted.Should().Be(1);
             _ = Entries(dir)
@@ -328,7 +393,7 @@ public sealed class WorkspaceTranscriptRetentionTests
                 NullLogger<WorkspaceTranscriptRetention>.Instance
             );
 
-            var deleted = await retention.SweepAsync("sess-local", CancellationToken.None);
+            var deleted = await retention.SweepAsync(WorkspaceId, "sess-local", CancellationToken.None);
 
             _ = deleted.Should().Be(1, "only the conversation nothing wrote to is idle");
             _ = Entries(dir)
@@ -369,7 +434,7 @@ public sealed class WorkspaceTranscriptRetentionTests
                 NullLogger<WorkspaceTranscriptRetention>.Instance
             );
 
-            var deleted = await retention.SweepAsync("sess-local", CancellationToken.None);
+            var deleted = await retention.SweepAsync(WorkspaceId, "sess-local", CancellationToken.None);
 
             _ = deleted.Should().Be(1, "only the other conversation is idle");
             _ = Entries(dir)
@@ -430,7 +495,7 @@ public sealed class WorkspaceTranscriptRetentionTests
                 NullLogger<WorkspaceTranscriptRetention>.Instance
             );
 
-            var deleted = await retention.SweepAsync("sess-local", CancellationToken.None);
+            var deleted = await retention.SweepAsync(WorkspaceId, "sess-local", CancellationToken.None);
 
             _ = deleted.Should().Be(1);
             _ = Entries(dir).Should().BeEmpty();
@@ -488,7 +553,7 @@ public sealed class WorkspaceTranscriptRetentionTests
                 groupsPerCall: 2
             );
 
-            var deleted = await retention.SweepAsync("sess-local", CancellationToken.None);
+            var deleted = await retention.SweepAsync(WorkspaceId, "sess-local", CancellationToken.None);
 
             _ = deleted.Should().Be(1);
             _ = commands.Should().Be(2, "a command that deleted nothing still moves the cursor past what it tried");
@@ -534,7 +599,7 @@ public sealed class WorkspaceTranscriptRetentionTests
                 groupsPerCall: 1
             );
 
-            var deleted = await retention.SweepAsync("sess-local", CancellationToken.None);
+            var deleted = await retention.SweepAsync(WorkspaceId, "sess-local", CancellationToken.None);
 
             _ = deleted.Should().BeNull("a conversation that could not be checked or removed fails the sweep");
             _ = commands.Should().Be(3, "one conversation per command, and the failed one does not stop the next");
@@ -545,6 +610,115 @@ public sealed class WorkspaceTranscriptRetentionTests
             Directory.Delete(root, recursive: true);
             Directory.Delete(shims, recursive: true);
         }
+    }
+
+    [SkippableFact]
+    [UnsupportedOSPlatform("windows")]
+    public async Task A_later_sweep_resumes_after_the_conversations_an_earlier_one_could_not_remove()
+    {
+        var shell = LiveShell();
+        var root = Directory.CreateTempSubdirectory("transcript-retention-").FullName;
+        var shims = Directory.CreateTempSubdirectory("transcript-retention-shims-").FullName;
+        try
+        {
+            var dir = Path.Combine(root, ConversationTranscriptWriter.TranscriptDirectory);
+            foreach (var id in new[] { "aaaaaaaaaa", "bbbbbbbbbb", "cccccccccc" })
+            {
+                Seed(dir, $"g-{id}.jsonl", stale: true);
+            }
+
+            // The first two conversations cannot be removed, and the gateway keeps every command's operation
+            // record, so each sweep ends after its first command: two conversations, both failing.
+            Shim(shims, "rm", "case \"$*\" in *aaaaaaaaaa* | *bbbbbbbbbb*) echo refused >&2; exit 1 ;; esac");
+            var local = new LocalShellWorkspaceBrowser(root, shell) { CommandEnvironment = WithShims(shims) };
+            var cursors = new List<string>();
+            var browser = new CommandsOnly(
+                async (command, ct) =>
+                {
+                    cursors.Add(command.Arguments[^1]);
+                    var result = await local.ExecuteWorkspaceCommandAsync("sess-local", command, ct);
+                    return result with { OperationRecordReleased = false };
+                }
+            );
+            using var retention = new WorkspaceTranscriptRetention(
+                browser,
+                14,
+                NullLogger<WorkspaceTranscriptRetention>.Instance,
+                groupsPerCall: 2
+            );
+
+            var first = await retention.SweepAsync(WorkspaceId, "sess-local", CancellationToken.None);
+            var second = await retention.SweepAsync(WorkspaceId, "sess-local", CancellationToken.None);
+
+            _ = first.Should().BeNull();
+            _ = second.Should().BeNull();
+            _ = cursors
+                .Should()
+                .Equal(["-", "bbbbbbbbbb"], "the second sweep starts after the last one the first tried");
+            // The third conversation goes on the second sweep.
+            _ = Entries(dir).Should().BeEquivalentTo("g-aaaaaaaaaa.jsonl", "g-bbbbbbbbbb.jsonl");
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+            Directory.Delete(shims, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task A_sweep_starts_after_the_last_conversation_its_workspace_tried_and_wraps_once_it_reached_the_end()
+    {
+        var sweeps = new FakeFileBrowser();
+        var outcomes = new Queue<SandboxCommandResult>([
+            // Workspace A: two of three stale conversations tried, and the record stays, so the sweep stops.
+            sweeps.ExecResult with
+            {
+                StandardOutput = "stale=3 deleted=1 failed=1 last=bbbbbbbbbb",
+                OperationRecordReleased = false,
+            },
+            // Workspace B keeps its own place: it starts from the first short id.
+            sweeps.ExecResult with
+            {
+                StandardOutput = NothingStale,
+            },
+            // A resumes after bbbbbbbbbb, and that command fails outright: nothing moves.
+            sweeps.ExecResult with
+            {
+                ExitCode = 70,
+            },
+            // A resumes there again and reaches the last stale conversation...
+            sweeps.ExecResult with
+            {
+                StandardOutput = "stale=1 deleted=1 failed=0 last=cccccccccc",
+            },
+            // ...so its next sweep starts from the first again.
+            sweeps.ExecResult with
+            {
+                StandardOutput = NothingStale,
+            },
+        ]);
+        sweeps.ExecuteHandler = _ => outcomes.Dequeue();
+        using var retention = new WorkspaceTranscriptRetention(
+            sweeps,
+            14,
+            NullLogger<WorkspaceTranscriptRetention>.Instance,
+            groupsPerCall: 2
+        );
+
+        int?[] results =
+        [
+            await retention.SweepAsync("ws-a", "sess-a", CancellationToken.None),
+            await retention.SweepAsync("ws-b", "sess-b", CancellationToken.None),
+            await retention.SweepAsync("ws-a", "sess-a", CancellationToken.None),
+            await retention.SweepAsync("ws-a", "sess-a", CancellationToken.None),
+            await retention.SweepAsync("ws-a", "sess-a", CancellationToken.None),
+        ];
+
+        _ = results.Should().Equal(null, 0, null, 1, 0);
+        _ = sweeps
+            .Commands.Select(command => command.Arguments[^1])
+            .Should()
+            .Equal("-", "-", "bbbbbbbbbb", "bbbbbbbbbb", "-");
     }
 
     [Fact]
@@ -573,7 +747,7 @@ public sealed class WorkspaceTranscriptRetentionTests
 
         async Task FlushAtAsync(TimeSpan elapsed, int expectedWorkspaceSweeps)
         {
-            clock.Now = Clock.Start + elapsed;
+            clock.Elapsed = elapsed;
             // Every flush commits a new row: only a committed splice may ask for a sweep.
             rows++;
             await store.AppendMessagesAsync(ThreadId, [Row($"m{rows}", rows)]);
@@ -630,24 +804,65 @@ public sealed class WorkspaceTranscriptRetentionTests
         retention.Note(WorkspaceId, "sess-1");
         _ = (await started.WaitAsync(TimeSpan.FromSeconds(10))).Should().BeTrue("the first sweep should be running");
         // Two days pass while that sweep runs, past both intervals: it is still in flight, so not queued again.
-        clock.Now = Clock.Start + TimeSpan.FromDays(2);
+        clock.Elapsed = TimeSpan.FromDays(2);
         retention.Note(WorkspaceId, "sess-1");
         release.Set();
         await WaitForAsync(() => retention.CompletedSweeps >= 1);
 
         // It failed at day two, so its retry is due an hour after that, not an hour after it started.
-        clock.Now = Clock.Start + TimeSpan.FromDays(2) + TimeSpan.FromMinutes(59);
+        clock.Elapsed = TimeSpan.FromDays(2) + TimeSpan.FromMinutes(59);
         retention.Note(WorkspaceId, "sess-1");
         await SentinelAsync(retention, sweeps);
         _ = WorkspaceSweeps(sweeps)
             .Should()
             .HaveCount(1, "neither the note during the sweep nor one before its retry is due queues another");
 
-        clock.Now = Clock.Start + TimeSpan.FromDays(2) + TimeSpan.FromHours(1);
+        clock.Elapsed = TimeSpan.FromDays(2) + TimeSpan.FromHours(1);
         retention.Note(WorkspaceId, "sess-1");
         await WaitForAsync(() => retention.CompletedSweeps >= 3);
 
         _ = WorkspaceSweeps(sweeps).Should().HaveCount(2);
+    }
+
+    [Fact]
+    public async Task A_wall_clock_step_moves_no_due_time_and_only_elapsed_time_does()
+    {
+        var clock = new Clock();
+        var sweeps = new FakeFileBrowser();
+        var failNext = true;
+        sweeps.ExecuteHandler = _ =>
+        {
+            var exitCode = failNext ? 70 : 0;
+            failNext = false;
+            return sweeps.ExecResult with { ExitCode = exitCode, StandardOutput = NothingStale };
+        };
+        using var retention = new WorkspaceTranscriptRetention(
+            sweeps,
+            14,
+            NullLogger<WorkspaceTranscriptRetention>.Instance,
+            clock
+        );
+        var sentinels = 0;
+
+        async Task NoteAsync(int expectedWorkspaceSweeps, string because)
+        {
+            retention.Note(WorkspaceId, "sess-1");
+            sentinels++;
+            await SentinelAsync(retention, sweeps, sentinels);
+            _ = WorkspaceSweeps(sweeps).Should().HaveCount(expectedWorkspaceSweeps, because);
+        }
+
+        await NoteAsync(1, "the first note sweeps; that sweep fails, so its retry waits an hour");
+        clock.Now += TimeSpan.FromDays(2);
+        await NoteAsync(1, "the wall clock jumped two days ahead, but no time passed");
+        clock.Now -= TimeSpan.FromDays(3);
+        clock.Elapsed += TimeSpan.FromHours(1);
+        await NoteAsync(2, "an hour passed, though the wall clock reads a day before the failure; the retry succeeds");
+        clock.Now += TimeSpan.FromDays(5);
+        clock.Elapsed += TimeSpan.FromDays(1) - TimeSpan.FromTicks(1);
+        await NoteAsync(2, "a tick short of a day has passed since the retry, whatever the wall clock reads");
+        clock.Elapsed += TimeSpan.FromTicks(1);
+        await NoteAsync(3, "a day has passed since the retry finished");
     }
 
     [Fact]
@@ -696,7 +911,7 @@ public sealed class WorkspaceTranscriptRetentionTests
         _ = sweeps.CommandSessions.Should().Equal(SentinelSession, session);
 
         // Two days on, only the sub-agent's retried splice commits: a descendant's splice is enough on its own.
-        clock.Now = Clock.Start + TimeSpan.FromDays(2);
+        clock.Elapsed = TimeSpan.FromDays(2);
         failAgents = false;
         _ = (await writer.FlushAsync()).Should().Be(TranscriptFlushOutcome.Written);
         await WaitForAsync(() => retention.CompletedSweeps >= 3);
@@ -722,7 +937,7 @@ public sealed class WorkspaceTranscriptRetentionTests
         var logger = new CapturingLogger<WorkspaceTranscriptRetention>();
         using var retention = new WorkspaceTranscriptRetention(sweeps, 14, logger, groupsPerCall: 1);
 
-        var deleted = await retention.SweepAsync("sess-1", CancellationToken.None);
+        var deleted = await retention.SweepAsync(WorkspaceId, "sess-1", CancellationToken.None);
 
         _ = deleted.Should().BeNull("a sweep that leaves records on the gateway fails, so it is retried in an hour");
         _ = sweeps.Commands.Should().HaveCount(1, "no command follows one whose record was not released");
@@ -777,6 +992,97 @@ public sealed class WorkspaceTranscriptRetentionTests
         }
         finally
         {
+            retention.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task Once_the_host_starts_stopping_the_wait_for_the_command_in_flight_is_abandoned()
+    {
+        using var hostStopping = new CancellationTokenSource();
+        using var started = new SemaphoreSlim(0);
+        // Ended only in the finally below, so the command's wait can end early only through the token it was given.
+        var never = new TaskCompletionSource<SandboxCommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var abandoned = false;
+        var retention = new WorkspaceTranscriptRetention(
+            new CommandsOnly(
+                async (command, ct) =>
+                {
+                    _ = started.Release();
+                    try
+                    {
+                        return await never.Task.WaitAsync(ct);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        abandoned = true;
+                        throw;
+                    }
+                }
+            ),
+            14,
+            NullLogger<WorkspaceTranscriptRetention>.Instance,
+            hostStopping: hostStopping.Token
+        );
+        try
+        {
+            retention.Note(WorkspaceId, "sess-1");
+            _ = (await started.WaitAsync(TimeSpan.FromSeconds(10))).Should().BeTrue("the sweep's command should run");
+
+            hostStopping.Cancel();
+
+            _ = (await Task.WhenAny(retention.Loop, Task.Delay(TimeSpan.FromSeconds(10))))
+                .Should()
+                .BeSameAs(retention.Loop, "the loop stops waiting for the command once the host starts stopping");
+            _ = abandoned.Should().BeTrue("the wait ended through the token the sweep handed the command");
+        }
+        finally
+        {
+            _ = never.TrySetCanceled();
+            retention.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task Stopping_cancels_the_command_in_flight_before_intake_reports_closed()
+    {
+        using var hostStopping = new CancellationTokenSource();
+        using var started = new SemaphoreSlim(0);
+        var never = new TaskCompletionSource<SandboxCommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        WorkspaceTranscriptRetention retention = null!;
+        bool? stoppedWhenCancelled = null;
+        retention = new WorkspaceTranscriptRetention(
+            new CommandsOnly(
+                async (command, ct) =>
+                {
+                    // Runs inside the cancel, on the thread stopping the host, between Stop's two steps: what
+                    // intake reports at the moment the command's token is cancelled.
+                    _ = ct.Register(() => stoppedWhenCancelled = retention.IsStopped);
+                    _ = started.Release();
+                    return await never.Task.WaitAsync(ct);
+                }
+            ),
+            14,
+            NullLogger<WorkspaceTranscriptRetention>.Instance,
+            hostStopping: hostStopping.Token
+        );
+        try
+        {
+            retention.Note(WorkspaceId, "sess-1");
+            _ = (await started.WaitAsync(TimeSpan.FromSeconds(10))).Should().BeTrue("the sweep's command should run");
+
+            hostStopping.Cancel();
+
+            // Had intake closed first, a command could pass the loop's token check in between and start with a
+            // live token after the host started stopping.
+            _ = stoppedWhenCancelled
+                .Should()
+                .BeFalse("the token is cancelled before intake closes, so no moment has intake closed and it live");
+            _ = retention.IsStopped.Should().BeTrue("intake has closed once the host's stopping callbacks return");
+        }
+        finally
+        {
+            _ = never.TrySetCanceled();
             retention.Dispose();
         }
     }
@@ -996,12 +1302,71 @@ public sealed class WorkspaceTranscriptRetentionTests
         }
     }
 
+    /// <summary>
+    /// Two clocks a test moves apart: <see cref="Now"/> is the wall clock, which a system clock step moves, and
+    /// <see cref="Elapsed"/> is the monotonic one behind <see cref="GetTimestamp"/>, which only time passing moves.
+    /// </summary>
     private sealed class Clock : TimeProvider
     {
         public static readonly DateTimeOffset Start = new(2026, 12, 5, 0, 0, 0, TimeSpan.Zero);
 
         public DateTimeOffset Now { get; set; } = Start;
 
+        public TimeSpan Elapsed { get; set; }
+
         public override DateTimeOffset GetUtcNow() => Now;
+
+        public override long GetTimestamp() => Elapsed.Ticks;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+    }
+
+    /// <summary>
+    /// A sandbox that only runs commands, each through <paramref name="execute"/> with the token the caller passed;
+    /// retention uses nothing else. <see cref="FakeFileBrowser"/> answers a command at once and never reads its
+    /// token, and the local shell always confirms the operation record's release, so neither can stand for a
+    /// command the host stops waiting on or a gateway that keeps its records.
+    /// </summary>
+    private sealed class CommandsOnly(Func<SandboxCommand, CancellationToken, Task<SandboxCommandResult>> execute)
+        : IWorkspaceFileBrowser
+    {
+        public Task<SandboxCommandResult> ExecuteWorkspaceCommandAsync(
+            string sessionId,
+            SandboxCommand command,
+            CancellationToken ct = default
+        ) => execute(command, ct);
+
+        public Task<SandboxSessionResolution> ResolveThreadWorkspaceSessionAsync(
+            string threadId,
+            string persistedWorkspaceId,
+            SandboxCredential? requestCredential,
+            CancellationToken ct = default
+        ) => throw new NotSupportedException();
+
+        public Task<SandboxSessionResolution> ResolveThreadWorkspaceSessionForBackgroundAsync(
+            string threadId,
+            string persistedWorkspaceId,
+            CancellationToken ct = default
+        ) => throw new NotSupportedException();
+
+        public Task<IReadOnlyList<SandboxDirectoryEntry>> ListWorkspaceDirectoryAsync(
+            string sessionId,
+            string relativePath,
+            CancellationToken ct = default
+        ) => throw new NotSupportedException();
+
+        public Task<byte[]> ReadWorkspaceFileBytesAsync(
+            string sessionId,
+            string relativePath,
+            long? maxBytes,
+            CancellationToken ct = default
+        ) => throw new NotSupportedException();
+
+        public Task WriteWorkspaceFileBytesAsync(
+            string sessionId,
+            string relativePath,
+            byte[] bytes,
+            CancellationToken ct = default
+        ) => throw new NotSupportedException();
     }
 }

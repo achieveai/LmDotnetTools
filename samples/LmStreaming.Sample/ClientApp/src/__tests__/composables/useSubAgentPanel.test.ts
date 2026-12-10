@@ -1514,6 +1514,27 @@ describe('useSubAgentPanel — submitToFocusedChild settles on ws error/close be
     expect(() => captured[0].callbacks.onClientToolResultAck!('call-1', false)).not.toThrow();
   });
 
+  // A store-behind refusal (#1038) is about one text reply; the socket stays open, so a tool answer in
+  // flight on it still gets its own ack. Settling it as not_connected would show a false retryable error.
+  it('a store-behind refusal of a text reply leaves a pending submission to its own ack', async () => {
+    const panel = useSubAgentPanel(() => 'parent-1');
+    await focusFirst(panel);
+
+    const outcomePromise = panel.submitToFocusedChild('call-1', '{"answers":[]}');
+    expect(await panel.sendToFocusedChild('hello')).toBe(true);
+    captured[0].callbacks.onError(
+      'The conversation store is not saving; the message was not sent.',
+      'transcript_store_unresponsive',
+      wsMocks.sendWebSocketMessage.mock.calls[0][2] as string,
+    );
+    captured[0].callbacks.onClientToolResultAck!('call-1', false);
+
+    expect(await outcomePromise, 'the first settle wins, so this is only acked if the refusal left it').toEqual({
+      status: 'acked',
+      duplicate: false,
+    });
+  });
+
   it('settling on close/error does not affect a DIFFERENT still-pending toolCallId', async () => {
     const panel = useSubAgentPanel(() => 'parent-1');
     await focusFirst(panel);
@@ -2078,6 +2099,39 @@ describe('useSubAgentPanel — an error that names the reply it is about', () =>
     expect(captured, 'the tab reconnected once').toHaveLength(2);
   });
 
+  it('a store-behind refusal takes back only the reply it names and leaves the tab streaming (#1038)', async () => {
+    const storeBehind = "The conversation store is not saving; the message was not sent.";
+    const panel = useSubAgentPanel(() => 'parent-1');
+    await focusRunningChild(panel);
+    expect(await panel.sendToFocusedChild('first')).toBe(true);
+    expect(await panel.sendToFocusedChild('second')).toBe(true);
+
+    captured[0].callbacks.onError(storeBehind, 'transcript_store_unresponsive', sentIds()[0]);
+
+    expect(userBubbles(panel), 'the refused reply leaves; the other stays').toEqual(['second']);
+    expect(panel.refusedText.value, 'the refused reply goes back to the composer').toBe('first');
+    expect(panel.error.value).toBe(storeBehind);
+    expect(panel.isFocusedStreaming.value, "the child's own run goes on").toBe(true);
+
+    // Not terminal: a later backpressure (clean) close still resumes the tab.
+    captured[0].callbacks.onClose!({ wasClean: true, code: 1000, reason: '' });
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+    expect(captured, 'the tab reconnected once').toHaveLength(2);
+  });
+
+  it('a store-behind refusal that names no held reply takes nothing back', async () => {
+    const panel = useSubAgentPanel(() => 'parent-1');
+    await focusRunningChild(panel);
+    expect(await panel.sendToFocusedChild('hello')).toBe(true);
+
+    captured[0].callbacks.onError('The conversation store is not saving.', 'transcript_store_unresponsive', undefined);
+
+    expect(userBubbles(panel), 'no reply is guessed at').toEqual(['hello']);
+    expect(panel.refusedText.value).toBeNull();
+    expect(panel.error.value).toContain('not saving');
+    expect(panel.isFocusedStreaming.value).toBe(true);
+  });
+
   it('a read_only naming the second of two replies takes back that reply, not the oldest', async () => {
     const panel = useSubAgentPanel(() => 'parent-1');
     await focusRunningChild(panel);
@@ -2089,5 +2143,177 @@ describe('useSubAgentPanel — an error that names the reply it is about', () =>
     expect(userBubbles(panel)).toEqual(['first']);
     expect(panel.refusedText.value).toBe('second');
     expect(panel.error.value).toContain('read-only');
+  });
+});
+
+describe('useSubAgentPanel — transcript_settled reloads a focus loaded before its last row landed (#1033)', () => {
+  // A child's run was reported complete while a row it issued was still on its way to the store. A focus
+  // opened in between loaded the transcript without that row, and no live frame carries it again, so the
+  // notice that the row landed is the panel's cue to read the transcript back.
+  function row(id: string, idx: number, role: 'user' | 'assistant', text: string) {
+    return {
+      id, threadId: 'subagent-a1', runId: RUN, generationId: GEN, messageOrderIdx: idx,
+      timestamp: 1000 + idx, messageType: 'text', role,
+      messageJson: JSON.stringify({ $type: MessageType.Text, role, text }),
+    };
+  }
+
+  async function focusWithHistory(...loads: ReturnType<typeof row>[][]) {
+    for (const load of loads) convMocks.loadConversationMessages.mockResolvedValueOnce(load);
+    subAgentsMocks.listSubAgents.mockResolvedValue([summary('a1', { status: 'completed' })]);
+    const panel = useSubAgentPanel(() => 'parent-1');
+    await panel.refreshChildren();
+    await panel.focusChild('a1');
+    return panel;
+  }
+
+  /** Lets the reload's fetch resolve and its rows apply. */
+  const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+  it('reads the transcript again and shows the row that landed after the run completed', async () => {
+    const panel = await focusWithHistory(
+      [row('p-user', 0, 'user', 'go')],
+      [row('p-user', 0, 'user', 'go'), row('p-asst', 1, 'assistant', 'done!')],
+    );
+    expect(assistantText(panel.focusedDisplayItems.value), 'the first read came before the answer was stored').toEqual([]);
+
+    captured[0].callbacks.onMessage({ $type: 'transcript_settled', threadId: 'subagent-a1' });
+    await settle();
+
+    expect(convMocks.loadConversationMessages).toHaveBeenCalledTimes(2);
+    expect(assistantText(panel.focusedDisplayItems.value)).toEqual(['done!']);
+    // Merged by key on top of what was shown: the row both reads returned appears once, and the notice
+    // itself renders nothing.
+    expect(panel.focusedDisplayItems.value.filter((i) => i.type === 'user-message')).toHaveLength(1);
+    expect(panel.focusedDisplayItems.value).toHaveLength(2);
+  });
+
+  // The reload runs while the socket is live, so the user can reply and the child can stream a newer
+  // turn while it reads.
+
+  /** The focused transcript in display order, one `role: text` line per bubble. */
+  const lines = (panel: ReturnType<typeof useSubAgentPanel>) =>
+    panel.focusedDisplayItems.value
+      .filter((i) => i.type === 'user-message' || i.type === 'assistant-message')
+      .map((i) => `${i.type === 'user-message' ? 'user' : 'assistant'}: ${(i as { content?: { text?: string } }).content?.text}`);
+
+  /** Parks the next transcript read until the returned function hands it its rows. */
+  function parkNextRead(): (rows: ReturnType<typeof row>[]) => void {
+    let release: (rows: ReturnType<typeof row>[]) => void = () => {};
+    convMocks.loadConversationMessages.mockImplementationOnce(
+      () => new Promise((resolve) => { release = resolve; }),
+    );
+    return (rows) => release(rows);
+  }
+
+  const settled = { $type: 'transcript_settled', threadId: 'subagent-a1' };
+
+  it('shows an answer saved late before the newer turn the child is streaming live', async () => {
+    const panel = await focusWithHistory(
+      [row('p-user', 0, 'user', 'go')],
+      [row('p-user', 0, 'user', 'go'), row('p-asst', 1, 'assistant', 'done!')],
+    );
+    await panel.sendToFocusedChild('next');
+    captured[0].callbacks.onMessage({
+      $type: MessageType.RunAssignment,
+      Assignment: { runId: 'run-child-2', generationId: 'gen-child-2', inputIds: [] },
+    });
+    captured[0].callbacks.onMessage({
+      $type: MessageType.TextUpdate, text: 'second answer', role: 'assistant', generationId: 'gen-child-2', messageOrderIdx: 0,
+    });
+
+    captured[0].callbacks.onMessage(settled);
+    await settle();
+
+    expect(lines(panel), 'saved rows in saved order, then what the read does not hold yet').toEqual([
+      'user: go',
+      'assistant: done!',
+      'user: next',
+      'assistant: second answer',
+    ]);
+  });
+
+  it('keeps a reply sent while the reload reads, so a refusal of it can still take it back', async () => {
+    const panel = await focusWithHistory([row('p-user', 0, 'user', 'go')]);
+    const release = parkNextRead();
+    captured[0].callbacks.onMessage(settled);
+
+    expect(await panel.sendToFocusedChild('sent mid-read')).toBe(true);
+    release([row('p-user', 0, 'user', 'go'), row('p-asst', 1, 'assistant', 'done!')]);
+    await settle();
+
+    expect(lines(panel), 'the read could not hold the reply, so it stays').toEqual([
+      'user: go',
+      'assistant: done!',
+      'user: sent mid-read',
+    ]);
+
+    const sentId = wsMocks.sendWebSocketMessage.mock.calls[0][2] as string;
+    captured[0].callbacks.onError("Failed to relay the message to sub-agent 'a1'. Please retry.", 'relay_failed', sentId);
+    expect(panel.refusedText.value, 'the refused reply goes back to the composer').toBe('sent mid-read');
+    expect(lines(panel)).toEqual(['user: go', 'assistant: done!']);
+  });
+
+  it('retires a reply once a read holds its saved copy, and not for an earlier row with the same text', async () => {
+    const panel = await focusWithHistory([row('p-user', 0, 'user', 'go')]);
+    const release = parkNextRead();
+    captured[0].callbacks.onMessage(settled);
+    await panel.sendToFocusedChild('go');
+    release([row('p-user', 0, 'user', 'go'), row('p-asst', 1, 'assistant', 'done!')]);
+    await settle();
+
+    expect(lines(panel), 'the earlier "go" is not the reply').toEqual(['user: go', 'assistant: done!', 'user: go']);
+
+    convMocks.loadConversationMessages.mockResolvedValueOnce([
+      row('p-user', 0, 'user', 'go'),
+      row('p-asst', 1, 'assistant', 'done!'),
+      { ...row('p-reply', 0, 'user', 'go'), runId: 'run-child-2', generationId: 'gen-child-2' },
+    ]);
+    captured[0].callbacks.onMessage(settled);
+    await settle();
+
+    expect(lines(panel), 'its saved copy replaces it, once').toEqual(['user: go', 'assistant: done!', 'user: go']);
+    // A saved row has no client message id, so that copy matched by text alone. A failure naming the reply
+    // says the row was another writer's: it stays, and the reply still goes back to the composer.
+    captured[0].callbacks.onError("Failed to relay the message to sub-agent 'a1'. Please retry.", 'relay_failed',
+      wsMocks.sendWebSocketMessage.mock.calls[0][2] as string);
+    expect(panel.refusedText.value, 'the failed reply is still found').toBe('go');
+    expect(lines(panel), 'the saved row stays').toEqual(['user: go', 'assistant: done!', 'user: go']);
+  });
+
+  // A saved row carries no client message id, so a read retires a reply by text. When another send with
+  // the same text is the one that was saved, a refusal of this reply must still find it.
+  const storeBehind = 'The conversation store is not saving; the message was not sent.';
+  const sentIdAt = (i: number) => wsMocks.sendWebSocketMessage.mock.calls[i][2] as string;
+  const savedReply = (id: string, text: string) => ({ ...row(id, 0, 'user', text), runId: 'run-child-2', generationId: `gen-${id}` });
+
+  it('removes the refused one of two same-text replies when a read saved the other', async () => {
+    const panel = await focusWithHistory([row('p-user', 0, 'user', 'go')]);
+    await panel.sendToFocusedChild('yes');
+    await panel.sendToFocusedChild('yes');
+
+    convMocks.loadConversationMessages.mockResolvedValueOnce([row('p-user', 0, 'user', 'go'), savedReply('p-yes', 'yes')]);
+    captured[0].callbacks.onMessage(settled);
+    await settle();
+    expect(lines(panel), 'the saved row stands for one reply').toEqual(['user: go', 'user: yes', 'user: yes']);
+
+    captured[0].callbacks.onError(storeBehind, 'transcript_store_unresponsive', sentIdAt(0));
+
+    expect(lines(panel), 'only the saved reply is left').toEqual(['user: go', 'user: yes']);
+    expect(panel.refusedText.value, 'the refused reply goes back to the composer').toBe('yes');
+  });
+
+  it("still takes back a refused reply whose text a read matched to another writer's row", async () => {
+    const panel = await focusWithHistory([row('p-user', 0, 'user', 'go')]);
+    await panel.sendToFocusedChild('yes');
+
+    convMocks.loadConversationMessages.mockResolvedValueOnce([row('p-user', 0, 'user', 'go'), savedReply('p-other', 'yes')]);
+    captured[0].callbacks.onMessage(settled);
+    await settle();
+    captured[0].callbacks.onError(storeBehind, 'transcript_store_unresponsive', sentIdAt(0));
+
+    expect(lines(panel), "the other writer's row stays").toEqual(['user: go', 'user: yes']);
+    expect(panel.refusedText.value, 'the refused reply goes back to the composer').toBe('yes');
+    expect(panel.error.value).toBe(storeBehind);
   });
 });

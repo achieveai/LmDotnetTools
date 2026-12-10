@@ -11,6 +11,7 @@ using AchieveAi.LmDotnetTools.LmMultiTurn.ClientTools;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Lifecycle;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Persistence;
 using FluentAssertions;
+using LmMultiTurn.Tests.Persistence;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
@@ -267,6 +268,135 @@ public class StoppedTurnTests
         await stop.WaitAsync(cts.Token);
         await running.WaitAsync(cts.Token);
 
+        ResultsFor(loop, "ask-1")
+            .Should()
+            .ContainSingle()
+            .Which.IsDeferred.Should()
+            .BeTrue("a placeholder whose write had started when the Stop came is kept, not answered again");
+        var request = await NextRequestAsync(loop, provider, cts.Token);
+        ShouldAnswerEachCallOnce(request, "ask-1");
+    }
+
+    [Fact]
+    public async Task Stop_WithdrawsAPlaceholderStillWaitingBehindAHeldRow_AndAnswersTheCallInOrder()
+    {
+        // A deferred placeholder is written only after every row issued before it. Behind a row the store
+        // holds, it held the Stop until disposal, because a Stop waits for a claimed answer with no limit.
+        const string Thread = "stop-queued-placeholder";
+        var store = new AppendGateStore(
+            new InMemoryConversationStore(),
+            holds: row => row.MessageJson.Contains("\"go\"", StringComparison.Ordinal)
+        );
+        var provider = new ScriptedProvider(call =>
+            call == 1 ? [Call("ask-1", AskUserQuestionToolProvider.ToolName)] : [Answer]
+        );
+        var clock = new SaveWaitTestClock();
+        var budget = TimeSpan.FromSeconds(1);
+        using var cts = new CancellationTokenSource(Generous);
+        await using var loop = new MultiTurnAgentLoop(provider, DeferredQuestion(), Thread, store: store)
+        {
+            SaveWaitClock = clock,
+            IssuedSavesWaitBudget = budget,
+        };
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        loop.PlaceholderWaitingItsTurnForTest = () => waiting.TrySetResult();
+        var running = loop.RunAsync(cts.Token);
+        await loop.WaitUntilReadyAsync(cts.Token);
+        _ = await loop.SendAsync([new TextMessage { Text = "go", Role = Role.User }], inputId: "input-1");
+
+        try
+        {
+            await waiting.Task.WaitAsync(cts.Token);
+            var stop = loop.StopAsync(Generous);
+
+            // The Stop waits for its own rows within the budget a completing run has, then goes.
+            await clock.NextTimerAsync(cts.Token).WaitAsync(TimeSpan.FromSeconds(5), cts.Token);
+            clock.Advance(budget);
+            await stop.WaitAsync(cts.Token);
+            await running.WaitAsync(cts.Token);
+
+            store.Arrivals.Should().ContainSingle("the store still holds the first row, so nothing passed it");
+            var answered = ResultsFor(loop, "ask-1").Should().ContainSingle().Subject;
+            answered.IsDeferred.Should().BeFalse("the Stop withdrew the placeholder");
+            answered.IsError.Should().BeTrue("the Stop answered the call itself");
+        }
+        finally
+        {
+            store.Release();
+        }
+
+        await loop.ExpiredSaveWaitForTest.WaitAsync(cts.Token);
+        var stored = MessagePersistenceConverter
+            .FromPersistedMessagesResilient(await store.LoadMessagesAsync(Thread, cts.Token))
+            .ToList();
+        var call = stored.FindIndex(m =>
+            m switch
+            {
+                ToolCallMessage single => single.ToolCallId == "ask-1",
+                ToolsCallMessage plural => plural.ToolCalls.Any(c => c.ToolCallId == "ask-1"),
+                _ => false,
+            }
+        );
+        var answers = stored
+            .Select((m, at) => (Message: m as ToolCallResultMessage, At: at))
+            .Where(r => r.Message?.ToolCallId == "ask-1")
+            .ToList();
+        answers.Should().ContainSingle("nothing of the withdrawn placeholder was written");
+        answers[0].Message!.IsError.Should().BeTrue();
+        answers[0].At.Should().Be(call + 1, "the answer is saved right after its call, behind the held row");
+
+        var request = await NextRequestAsync(loop, provider, cts.Token);
+        ShouldAnswerEachCallOnce(request, "ask-1");
+    }
+
+    [Fact]
+    public async Task Stop_DuringAPlaceholdersWrite_KeepsThePlaceholder()
+    {
+        // Only the wait for the rows ahead of a placeholder ends on a Stop. A write that has started is the
+        // claimed answer: cut short by the Stop's token, it would be lost and the call answered with an error.
+        var store = new AppendGateStore(
+            new InMemoryConversationStore(),
+            holds: row =>
+                MessagePersistenceConverter
+                    .FromPersistedMessages([row])
+                    .OfType<ToolCallResultMessage>()
+                    .Any(r => r.IsDeferred)
+        );
+        var provider = new ScriptedProvider(call =>
+            call == 1 ? [Call("ask-1", AskUserQuestionToolProvider.ToolName)] : [Answer]
+        );
+        using var cts = new CancellationTokenSource(Generous);
+        await using var loop = new MultiTurnAgentLoop(
+            provider,
+            DeferredQuestion(),
+            "stop-placeholder-write",
+            store: store
+        );
+        var running = loop.RunAsync(cts.Token);
+        await loop.WaitUntilReadyAsync(cts.Token);
+        _ = await loop.SendAsync([new TextMessage { Text = "go", Role = Role.User }], inputId: "input-1");
+
+        Task stop;
+        try
+        {
+            await store.FirstHeld.WaitAsync(cts.Token);
+            stop = loop.StopAsync(Generous);
+            // Released only once the run's token is cancelled, so a write on that token has already ended.
+            await provider.RunTokenCancelled.Task.WaitAsync(cts.Token);
+        }
+        finally
+        {
+            store.Release();
+        }
+
+        await stop.WaitAsync(cts.Token);
+        await running.WaitAsync(cts.Token);
+
+        ResultsFor(loop, "ask-1")
+            .Should()
+            .ContainSingle()
+            .Which.IsDeferred.Should()
+            .BeTrue("the placeholder's write had started when the Stop came");
         var request = await NextRequestAsync(loop, provider, cts.Token);
         ShouldAnswerEachCallOnce(request, "ask-1");
     }
@@ -335,6 +465,37 @@ public class StoppedTurnTests
         ResultsFor(loop, "hold-1").Should().ContainSingle().Which.IsError.Should().BeTrue();
         var request = await NextRequestAsync(loop, provider, cts.Token);
         ShouldAnswerEachCallOnce(request, "hold-1");
+    }
+
+    [Fact]
+    public async Task Stop_WhenItsOwnAnswerFailsToSaveOnce_SavesItOnTheSecondAttempt()
+    {
+        // A Stop wrote its answer with one retry before it put the answer in the row chain; in the chain it got a
+        // single attempt, so one transient failure left the call unanswered in the store (#1038).
+        var tool = new HoldingTool();
+        var attempts = 0;
+        var store = new HookedStore(id =>
+            id == "hold-1" && Interlocked.Increment(ref attempts) == 1
+                ? Task.FromException(new IOException("store busy"))
+                : Task.CompletedTask
+        );
+        var provider = new ScriptedProvider(call => call == 1 ? [HoldCall("hold-1")] : [Answer]);
+        using var cts = new CancellationTokenSource(Generous);
+        await using var loop = new MultiTurnAgentLoop(provider, tool.Registry, "stop-row-retried", store: store);
+        var running = loop.RunAsync(cts.Token);
+        await loop.WaitUntilReadyAsync(cts.Token);
+        _ = await loop.SendAsync([new TextMessage { Text = "go", Role = Role.User }], inputId: "input-1");
+        await tool.Entered.Task.WaitAsync(cts.Token);
+
+        await loop.StopAsync(Generous).WaitAsync(cts.Token);
+        await running.WaitAsync(cts.Token);
+
+        // The Stop waits for its own rows, so they are settled once it has returned. Reloaded from the store:
+        var stored = MessagePersistenceConverter
+            .FromPersistedMessages(await store.LoadMessagesAsync("stop-row-retried", cts.Token))
+            .OfType<ToolCallResultMessage>();
+        stored.Should().ContainSingle(r => r.ToolCallId == "hold-1").Which.IsError.Should().BeTrue();
+        attempts.Should().Be(2, "non-vacuity: the first attempt failed");
     }
 
     [Fact]

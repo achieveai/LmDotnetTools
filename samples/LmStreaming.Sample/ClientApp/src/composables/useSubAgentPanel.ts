@@ -27,6 +27,7 @@ import {
   isServerToolUseMessage,
   isServerToolResultMessage,
   isTextWithCitationsMessage,
+  isTranscriptSettledMessage,
 } from '@/types';
 import { loadConversationMessages, type PersistedMessage } from '@/api/conversationsApi';
 import { listSubAgents, type SubAgentSummary } from '@/api/subAgentsApi';
@@ -125,6 +126,8 @@ export function useSubAgentPanel(getParentThreadId: () => string | null) {
   let focusedOrder: string[] = [];
   // Keys of the optimistic copies of the user's own replies (BUG 7; see `recordOptimisticSend`).
   const optimisticSendKeys = new Set<string>();
+  // Replies a saved row with the same text retired, by key, with their text (see `mergeReloadedHistory`).
+  const textMatchedSends = new Map<string, string>();
   let optimisticSendSeq = 0;
   const toolResults = ref<Map<string, ToolCallResultMessage>>(new Map());
   // Same contract as useChat: a question the server settled early stays open until its answer has
@@ -294,6 +297,7 @@ export function useSubAgentPanel(getParentThreadId: () => string | null) {
     focusedIndex = new Map();
     focusedOrder = [];
     optimisticSendKeys.clear();
+    textMatchedSends.clear();
     toolResults.value = new Map();
     locallyAnsweredQuestionIds.value = new Set();
     childCurrentRunId = null;
@@ -487,24 +491,28 @@ export function useSubAgentPanel(getParentThreadId: () => string | null) {
     upsertFocusedMessage(mergeKey, merged, stamped, isComplete);
   }
 
-  /** Convert a persisted child message into the index, mirroring useChat.loadMessagesFromBackend. */
-  function rehydratePersisted(pm: PersistedMessage): void {
+  /**
+   * Convert a persisted child message into the index, mirroring useChat.loadMessagesFromBackend.
+   * Returns the merge key it was indexed under, or null for a row that gets no line of its own: one that
+   * does not parse, a run or usage marker, or a tool result (kept for the call it answers).
+   */
+  function rehydratePersisted(pm: PersistedMessage): string | null {
     let parsed: Message;
     try {
       parsed = JSON.parse(pm.messageJson) as Message;
     } catch (e) {
       log.warn('Failed to parse persisted child message', { messageId: pm.id, error: e });
-      return;
+      return null;
     }
 
     if (isRunAssignmentMessage(parsed) || isRunCompletedMessage(parsed) || isUsageMessage(parsed)) {
-      return;
+      return null;
     }
     if (isToolCallResultMessage(parsed)) {
       if (parsed.tool_call_id) {
         toolResults.value.set(parsed.tool_call_id, parsed);
       }
-      return;
+      return null;
     }
 
     // Provider-side frames persisted from history need the same normalization the live path applies,
@@ -516,7 +524,7 @@ export function useSubAgentPanel(getParentThreadId: () => string | null) {
       if (converted.tool_call_id) {
         toolResults.value.set(converted.tool_call_id, converted);
       }
-      return;
+      return null;
     }
     if (isServerToolUseMessage(parsed)) {
       parsed = serverToolUseToToolsCall(parsed);
@@ -545,6 +553,72 @@ export function useSubAgentPanel(getParentThreadId: () => string | null) {
     });
     if (isFirstInsert) {
       focusedOrder.push(mergeKey);
+    }
+    return mergeKey;
+  }
+
+  /**
+   * Merge a fresh read of the focused child's stored transcript into what one focus already shows: the
+   * overflow reconcile and the reload after a late save (#1033). Both run while the socket is live, so
+   * the user can send a reply and the child can stream a newer turn while the read is in flight.
+   *
+   * The read is authoritative for the rows it holds, so they come first, in saved order: a row saved
+   * late lands before the newer turns rather than below the live tail. Everything shown that the read
+   * does not hold yet follows, in the order it was shown.
+   *
+   * An optimistic reply (see {@link recordOptimisticSend}) leaves only once its saved copy is in: a
+   * user row with the same text that this read brings in, paired oldest first. One whose copy is not
+   * saved yet, such as a reply sent while the read was in flight, stays, so the reply stays visible
+   * and a later refusal of it can still take it back.
+   *
+   * The pairing is by text alone: a saved row carries no client message id (the server does not pass
+   * the id to the child), so it cannot tell this tab's reply from another writer's with the same text.
+   * A retired reply is therefore remembered, and a later refusal of it still finds it
+   * ({@link takeOptimisticSend}).
+   */
+  function mergeReloadedHistory(reloaded: PersistedMessage[]): void {
+    const shownBefore = new Set(focusedIndex.keys());
+    // A Set keeps the first insertion's place, so it holds the read's keys in saved order.
+    const saved = new Set<string>();
+    for (const pm of reloaded) {
+      const key = rehydratePersisted(pm);
+      if (key !== null) saved.add(key);
+    }
+
+    const userText = (key: string): string | null => {
+      const entry = focusedIndex.get(key);
+      return entry?.role === 'user' && isTextMessage(entry.content) ? entry.content.text : null;
+    };
+    const newlySavedUserRows = [...saved].filter((key) => !shownBefore.has(key) && userText(key) !== null);
+    for (const key of [...optimisticSendKeys]) {
+      const text = userText(key);
+      const copy = newlySavedUserRows.findIndex((savedKey) => userText(savedKey) === text);
+      if (copy < 0 || text === null) continue;
+      newlySavedUserRows.splice(copy, 1);
+      optimisticSendKeys.delete(key);
+      focusedIndex.delete(key);
+      textMatchedSends.set(key, text);
+    }
+
+    focusedOrder = [...saved, ...focusedOrder.filter((key) => !saved.has(key) && focusedIndex.has(key))];
+    attachPersistedToolResults();
+    rebuildFocusedDisplayItems();
+  }
+
+  /**
+   * Read the focused child's transcript again because a `transcript_settled` frame said a row save its
+   * run's completion stopped waiting for has finished (#1033). A focus opened in between loaded the
+   * transcript without that row, and no live frame carries it again, so without this the answer is
+   * missing until the next refocus. Merged like the overflow reconcile (see {@link mergeReloadedHistory}).
+   * A failed read leaves the view as it was and is only logged; it changes nothing the user did.
+   */
+  async function reloadAfterLateSave(token: number, agentId: string, childThreadId: string): Promise<void> {
+    try {
+      const reloaded = await loadConversationMessages(childThreadId);
+      if (focusSeq !== token) return;
+      mergeReloadedHistory(reloaded);
+    } catch (e) {
+      log.warn('Reloading the sub-agent transcript after a late save failed', { agentId, error: errorMessage(e) });
     }
   }
 
@@ -643,6 +717,13 @@ export function useSubAgentPanel(getParentThreadId: () => string | null) {
         onMessage: (m: Message) => {
           // Ignore late frames for a superseded focus.
           if (focusSeq !== token) return;
+          // Not content: a notice that the stored transcript gained a row after the run completed (#1033).
+          // Read it again whether or not history is still loading; the reload merges by key, so it is safe
+          // in either order with the initial load.
+          if (isTranscriptSettledMessage(m)) {
+            void reloadAfterLateSave(token, agentId, summary.threadId);
+            return;
+          }
           // Preserve the active run identity INDEPENDENTLY of the content buffer. Only
           // run_assignment carries a runId on the wire; if it were lost in an overflow buffer clear,
           // later runId-less content would key under 'default' and diverge from its persisted twin.
@@ -676,6 +757,20 @@ export function useSubAgentPanel(getParentThreadId: () => string | null) {
           isFocusedStreaming.value = false;
         },
         onError: (err: string, code?: string, clientMessageId?: string) => {
+          // The child's transcript store is behind, so it refuses new input for now (#1038). The socket
+          // stays open and the child's own run goes on, so this is not terminal: the refused reply leaves
+          // the transcript and goes back to the caller to send again later. Only the reply the refusal
+          // names is taken back; without a known id nothing is guessed. Handled before the settle below:
+          // the refusal is about one text reply, and a tool answer in flight on the open socket still
+          // gets its own ack.
+          if (code === 'transcript_store_unresponsive') {
+            if (focusSeq !== token) return;
+            log.warn('Sub-agent refused a message while its transcript store is behind', { agentId });
+            const refused = clientMessageId === undefined ? null : takeOptimisticSend(clientMessageId);
+            if (refused !== null) refusedText.value = refused;
+            setStickyError(err || 'The sub-agent is not saving its transcript right now; the message was not sent.');
+            return;
+          }
           // Settle any pending submitToFocusedChild promise unconditionally (even for a superseded
           // focus) so a resolver never leaks — see settlePendingSubmissions doc comment.
           settlePendingSubmissions({
@@ -900,15 +995,10 @@ export function useSubAgentPanel(getParentThreadId: () => string | null) {
           log.debug('focusChild: socket closed during reconcile reload; not adopting dead connection', { agentId });
           return;
         }
-        // This reload is a strictly newer snapshot of the child's own history, and it is the ONLY
-        // rehydrate that reuses the index instead of starting from a `resetFocusState`. A reply sent
-        // since the focus began may be in it, so drop the optimistic copy first or it renders twice.
-        dropOptimisticSends();
-        for (const pm of reloaded) {
-          rehydratePersisted(pm);
-        }
-        attachPersistedToolResults();
-        rebuildFocusedDisplayItems();
+        // This reload is a strictly newer snapshot of the child's own history, rehydrated into the index
+        // this focus already built. A reply sent since the focus began may be in it, so its optimistic
+        // copy leaves once its saved copy is in, or it renders twice.
+        mergeReloadedHistory(reloaded);
       }
       if (liveBufferOverflowed) {
         // Fallback: the fresh buffer kept overflowing past the reconcile budget. Do NOT silently drop
@@ -992,10 +1082,10 @@ export function useSubAgentPanel(getParentThreadId: () => string | null) {
    * {@link OPTIMISTIC_SEND_KEY_PREFIX} is outside everything it can mint whatever the message's
    * runId/generationId/tool_call_id happen to be — pinned by a test, because a merge-key collision
    * here would silently fuse this copy with an unrelated message. That also means the persisted twin
-   * never merges with this copy, so every path that brings history in must drop it first:
+   * never merges with this copy, so every path that brings history in must deal with it:
    * `resetFocusState` covers focus, refocus, auto-resume and unfocus (all of them run through
-   * `focusChild`/`unfocusChild`), and the overflow reconcile — the one rehydrate that reuses the
-   * index inside a single focus — drops it explicitly.
+   * `focusChild`/`unfocusChild`), and the two reloads inside a single focus, the overflow reconcile and
+   * the reload after a late save, retire it once its saved copy is in ({@link mergeReloadedHistory}).
    */
   function recordOptimisticSend(text: string, key: string): void {
     optimisticSendKeys.add(key);
@@ -1018,6 +1108,22 @@ export function useSubAgentPanel(getParentThreadId: () => string | null) {
 
   /** Remove the optimistic reply with this key from the transcript and return its text, or null with none. */
   function takeOptimisticSend(key: string): string | null {
+    const matchedText = textMatchedSends.get(key);
+    if (matchedText !== undefined) {
+      // A saved row with this reply's text retired it, but the server now says the reply was not taken,
+      // so that row was another send's. If another of this tab's replies with the text is still shown,
+      // the row was that one's: it leaves in this one's place. Otherwise another writer sent it, and it
+      // stays. Either way this reply's text goes back to the caller.
+      textMatchedSends.delete(key);
+      const owner = [...optimisticSendKeys].find(
+        (held) => (focusedIndex.get(held)?.content as TextMessage | undefined)?.text === matchedText,
+      );
+      if (owner !== undefined) {
+        takeOptimisticSend(owner);
+        textMatchedSends.set(owner, matchedText);
+      }
+      return matchedText;
+    }
     if (!optimisticSendKeys.has(key)) return null;
     const content = focusedIndex.get(key)?.content as TextMessage | undefined;
     optimisticSendKeys.delete(key);
@@ -1029,6 +1135,7 @@ export function useSubAgentPanel(getParentThreadId: () => string | null) {
 
   /** Drop the optimistic replies before authoritative history lands on top of them. */
   function dropOptimisticSends(): void {
+    textMatchedSends.clear();
     if (optimisticSendKeys.size === 0) return;
     for (const key of optimisticSendKeys) focusedIndex.delete(key);
     focusedOrder = focusedOrder.filter((key) => !optimisticSendKeys.has(key));

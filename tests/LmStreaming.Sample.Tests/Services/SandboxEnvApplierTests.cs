@@ -247,6 +247,70 @@ public class SandboxEnvApplierTests
         captured.LastPatchBody!.Value.GetProperty("A").GetString().Should().Be("new");
     }
 
+    /// <summary>
+    /// A workspace edit whose PATCH got no answer, then a second edit that removes a variable. The unanswered PATCH
+    /// must not hide the session from the second edit: the reapply still finds it under its last confirmed thread,
+    /// reads its env back and removes the variable. Before, the failure erased the session's activation stamp, the
+    /// second edit skipped the session, and the removed variable stayed in the live sandbox (#1043).
+    /// </summary>
+    [Fact]
+    public async Task ReapplyForWorkspaceAsync_AfterAnUnansweredPatch_StillRemovesAVariableFromTheLiveSession()
+    {
+        using var baseDir = new SandboxEnvTestSupport.TempWorkspaceBase();
+        await using var registry = SandboxEnvTestSupport.CreateRegistry(baseDir.Path, out var captured);
+        captured.StatefulEnv = true;
+
+        var workspaces = new InMemoryWorkspaceStoreFake();
+        var modes = new InMemoryChatModeStoreFake();
+        var conversations = new InMemoryConversationStore();
+        var applier = CreateApplier(registry, workspaces, modes, conversations);
+        modes.Seed(
+            new ChatMode
+            {
+                Id = "m",
+                Name = "Mode",
+                SystemPrompt = "prompt",
+            }
+        );
+        await SetModeAsync(conversations, "t1", "m");
+        void EditWorkspaceEnv(Dictionary<string, string> env) =>
+            workspaces.Seed(
+                new Workspace
+                {
+                    Id = "ws-1",
+                    Name = "WS",
+                    DirectoryRelPath = "ws1",
+                    Env = env,
+                }
+            );
+
+        var created = new Dictionary<string, string> { ["KEEP"] = "1", ["DROP"] = "1" };
+        EditWorkspaceEnv(created);
+        var session = await registry.GetOrCreateSessionAsync(new WorkspaceRef("ws-1", "ws1", Env: created));
+        foreach (var (key, value) in created)
+        {
+            captured.GatewayEnvFor(session.SessionId)[key] = value;
+        }
+
+        _ = await registry.EnsureSessionEnvAsync(session.SessionId, created, "t1");
+
+        EditWorkspaceEnv(new Dictionary<string, string> { ["KEEP"] = "2", ["DROP"] = "1" });
+        captured.ThrowTransportErrorOnPatchEnv = true;
+        _ = await applier.ReapplyForWorkspaceAsync("ws-1", CancellationToken.None);
+        captured.ThrowTransportErrorOnPatchEnv = false;
+
+        EditWorkspaceEnv(new Dictionary<string, string> { ["KEEP"] = "2" });
+        _ = await applier.ReapplyForWorkspaceAsync("ws-1", CancellationToken.None);
+
+        captured
+            .GatewayEnvFor(session.SessionId)
+            .Should()
+            .Equal(
+                new Dictionary<string, string> { ["KEEP"] = "2" },
+                "the removed variable is gone from the live session"
+            );
+    }
+
     [Fact]
     public async Task ReapplyForModeAsync_PatchesOnlyTheSessionWhoseLastActivatedThreadRunsUnderThatMode()
     {

@@ -1564,6 +1564,14 @@ public class ConversationsController(
     }
 
     /// <summary>
+    /// Test seam only (<see langword="null"/> in production, one null check per agent resolution): awaited by the
+    /// resolution <see cref="ResolveCurrentAgentAsync"/> starts, before its first step. A test holds it until the
+    /// request has returned, so a resolution that outlives its request runs after the request's cleanup every time
+    /// instead of when the scheduler happens to start it late.
+    /// </summary>
+    internal Func<Task>? AgentResolutionStartGate { get; set; }
+
+    /// <summary>
     /// Resolves the conversation's mode and returns its current pooled agent, creating it when it is not pooled and
     /// refreshing it when its sandbox session was replaced. Returns the response to send instead when it cannot.
     /// </summary>
@@ -1619,9 +1627,16 @@ public class ConversationsController(
         // rethrown below unchanged and reaches the catches there. Past the deadline a build already started
         // carries on and pools the agent for the retry; the resolution releases, builds and rebuilds nothing
         // more.
-        var resolution = Task.Run(() =>
-            ResolveAgentOffRequestAsync(threadId, mode, operation, callerCredential, callerUserId, token)
-        );
+        var startGate = AgentResolutionStartGate;
+        var resolution = Task.Run(async () =>
+        {
+            if (startGate is not null)
+            {
+                await startGate();
+            }
+
+            return await ResolveAgentOffRequestAsync(threadId, mode, operation, callerCredential, callerUserId, token);
+        });
         _ = resolution.ContinueWith(
             static (_, sources) =>
             {
@@ -2112,6 +2127,33 @@ public class ConversationsController(
                 }
             );
         }
+        catch (TranscriptStoreUnresponsiveException ex)
+        {
+            // The agent refuses new input while the conversation store is not saving its transcript (#1038).
+            // Nothing was queued, recorded or announced, and no saved row was lost. A 503 like the two above,
+            // under its own code: unlike them, retrying at once will not help, only once the store has caught
+            // up, and the agent accepts input again by itself when it has. The agent logs the episode itself.
+            logger.LogWarning(
+                "SendMessage for thread {ThreadId} refused: {UnsavedRows} transcript rows are waiting to be saved (limit {Limit})",
+                threadId,
+                ex.UnsavedRows,
+                ex.Limit
+            );
+            if (idempotent)
+            {
+                await ReleaseAdmissionAsync(acceptances!, admission);
+            }
+
+            return StatusCode(
+                StatusCodes.Status503ServiceUnavailable,
+                new
+                {
+                    error = TranscriptStoreUnresponsiveException.ErrorCode,
+                    code = TranscriptStoreUnresponsiveException.ErrorCode,
+                    threadId,
+                }
+            );
+        }
         catch
         {
             // The send threw, so nothing is queued. The agent's own rescind withdraws its accept from
@@ -2206,7 +2248,9 @@ public class ConversationsController(
     /// id is derived from the caller's key, the SAME answer comes back for every later retry, wedging that
     /// key for the whole of the caller's deadline. So a Pending record is resolved rather than reported:
     /// against the thread's live state first, then, only once the input is provably not live and the record
-    /// is too old to belong to a send still on its way to the queue, by re-taking it.
+    /// is too old to belong to a send still on its way to the queue, by re-taking it. Until one of those
+    /// settles it, a retry is answered 503 <see cref="AdmissionPendingCode"/>: the send still holding the
+    /// record may be refused and release it (#1038).
     /// </para>
     /// </summary>
     /// <returns>The reconciled response, or null when this caller may enqueue.</returns>
@@ -2238,7 +2282,13 @@ public class ConversationsController(
 
             // Live work beats an unsettled record every time: the admitting host got as far as queueing, it
             // just never got to write the outcome. Re-taking the id here would start the turn a second time.
-            if (await statusResolver.ResolveByInputIdAsync(admission.ThreadId, admission.InputId, ct) is not null)
+            // A run that names the input proves it was queued. An accepted-input marker alone does not while the
+            // admission is young: the agent writes it just before the enqueue and withdraws it when the queue
+            // refuses, so for that instant it reads NotStarted for input that never queues, and the grace answer
+            // below applies to it. Past the grace it is no longer that instant, and it counts as live.
+            var live = await statusResolver.ResolveByInputIdAsync(admission.ThreadId, admission.InputId, ct);
+            var withinGrace = timeProvider.GetUtcNow() - granted.AcceptedAt < UnsettledAdmissionGrace;
+            if (live is not null && (live.RunId is not null || !withinGrace))
             {
                 logger.LogInformation(
                     "SendMessage for thread {ThreadId} reconciled to in-flight input {InputId} whose "
@@ -2251,17 +2301,19 @@ public class ConversationsController(
             }
 
             // Every healthy send looks abandoned for the instant between taking its admission and queueing
-            // its input. Only a record that has outlived that handoff may be re-taken.
-            if (timeProvider.GetUtcNow() - granted.AcceptedAt < UnsettledAdmissionGrace)
+            // its input. Only a record that has outlived that handoff may be re-taken. Until then the first
+            // send can still be refused (#1038) and give the admission back, so this answer must not claim it
+            // was accepted.
+            if (withinGrace)
             {
                 logger.LogInformation(
-                    "SendMessage for thread {ThreadId} reconciled to just-admitted input {InputId} that has "
-                        + "not reached the queue yet; nothing was queued",
+                    "SendMessage for thread {ThreadId} found input {InputId} admitted but not queued yet; "
+                        + "nothing was queued and the caller is asked to retry",
                     admission.ThreadId,
                     admission.InputId
                 );
 
-                return AcceptedAdmission(granted, queued: false);
+                return AdmissionPending(admission.ThreadId);
             }
 
             // Retract it under the ABANDONED reservation's own token. That is a compare-and-set on the
@@ -2280,12 +2332,13 @@ public class ConversationsController(
             {
                 logger.LogInformation(
                     "SendMessage for thread {ThreadId} left the unsettled admission for input {InputId} to "
-                        + "the caller that is already recovering it; nothing was queued",
+                        + "the caller that is already recovering it; nothing was queued and the caller is "
+                        + "asked to retry",
                     admission.ThreadId,
                     admission.InputId
                 );
 
-                return AcceptedAdmission(granted, queued: false);
+                return AdmissionPending(admission.ThreadId);
             }
 
             logger.LogWarning(
@@ -2347,6 +2400,26 @@ public class ConversationsController(
     /// to recover leaves the key as it was, which is a delay rather than a duplicate.
     /// </summary>
     private const int UnsettledAdmissionRecoveryAttempts = 3;
+
+    /// <summary>
+    /// The answer to a repeat of a key whose admission is still <see cref="InputAcceptanceState.Pending"/> and
+    /// whose input is not live: no receipt says it was queued, and the send holding the admission may yet be
+    /// refused or fail and give it back. A retryable 503, like the other refusals of this endpoint, so the caller
+    /// repeats the key until the record holds an outcome instead of holding a 202 for an input that never ran.
+    /// </summary>
+    private ObjectResult AdmissionPending(string threadId) =>
+        StatusCode(
+            StatusCodes.Status503ServiceUnavailable,
+            new
+            {
+                error = AdmissionPendingCode,
+                code = AdmissionPendingCode,
+                threadId,
+            }
+        );
+
+    /// <summary>The error code of <see cref="AdmissionPending"/>.</summary>
+    internal const string AdmissionPendingCode = "admission_pending";
 
     /// <summary>
     /// The one place a <see cref="SendMessageResponse"/> is shaped, so a fresh send and a repeat of the same

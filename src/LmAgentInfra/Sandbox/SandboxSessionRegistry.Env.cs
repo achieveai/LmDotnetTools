@@ -57,11 +57,19 @@ public sealed partial class SandboxSessionRegistry
     /// logged at Warning once, on the transition, and at Debug on the per-turn retries that follow. Any
     /// entry written from a gateway answer starts again at <see langword="false"/>.
     /// </param>
+    /// <param name="PatchUnanswered">
+    /// Whether a PATCH since <paramref name="LastApplied"/> was read failed or was abandoned without an
+    /// answer, so the gateway may or may not have applied it. The entry is then also unconfirmed, and
+    /// <paramref name="LastApplied"/> cannot stand in for the session's env even when the confirming GET
+    /// fails: that GET's failure fails the reconcile instead of diffing against a map the session may no
+    /// longer carry. Any entry written from a gateway answer starts again at <see langword="false"/>.
+    /// </param>
     private sealed record SessionEnvState(
         IReadOnlyDictionary<string, string> LastApplied,
         string? LastActivatedThreadId,
         bool Confirmed,
-        bool ConfirmReadFailed = false
+        bool ConfirmReadFailed = false,
+        bool PatchUnanswered = false
     );
 
     /// <summary>
@@ -178,7 +186,8 @@ public sealed partial class SandboxSessionRegistry
     /// has no cache entry at all (never created here, already evicted, or the process restarted and
     /// <see cref="EnsureSessionEnvAsync"/> has not been called for it yet) — distinct from a
     /// <see langword="true"/> result with a <see langword="null"/> <paramref name="threadId"/>, which means
-    /// the session's env was seeded (at create) but no thread has activated it since.
+    /// the session's env was seeded (at create) but no thread has activated it since. A PATCH that failed or
+    /// was abandoned without an answer does not change the result: the stamp stays the last confirmed one.
     /// </summary>
     public bool TryGetLastActivatedThread(string sessionId, out string? threadId)
     {
@@ -258,7 +267,7 @@ public sealed partial class SandboxSessionRegistry
                     ForgetSessionEnvState(sessionId);
                     return SandboxEnvApplyResult.SessionGone;
                 }
-                catch (SandboxException ex) when (state is not null)
+                catch (SandboxException ex) when (state is { PatchUnanswered: false })
                 {
                     // The confirming read failed for a reason that is neither "no such route" nor "no such
                     // session" — a timeout, a 5xx, a malformed body. This read is a CORRECTION, not the
@@ -269,6 +278,9 @@ public sealed partial class SandboxSessionRegistry
                     // Warning on the FIRST failure only: the retry runs every turn, so logging each one at
                     // Warning is noise, but Debug alone left a gateway that persistently refuses GET /env
                     // invisible at the default level while SessionEnvSupported kept reporting true.
+                    // Not after an unanswered PATCH (the filter above): the map may then be one the session
+                    // no longer carries, and diffing against it is the stale skip that state exists to
+                    // prevent, so the failure propagates and the entry stays as it is for the next call.
                     _logger.Log(
                         state.ConfirmReadFailed ? LogLevel.Debug : LogLevel.Warning,
                         ex,
@@ -321,10 +333,23 @@ public sealed partial class SandboxSessionRegistry
                 ForgetSessionEnvState(sessionId);
                 return SandboxEnvApplyResult.SessionGone;
             }
+            catch
+            {
+                // Every other failure (InvalidEnv, transport, the caller's cancellation) propagates — the caller
+                // is expected to catch and decide (e.g. InvalidEnv means ITS desired map is malformed, which
+                // retrying here could never fix). But the gateway may have applied the PATCH before the reply
+                // was lost or the caller stopped waiting, so LastApplied no longer says what the session
+                // carries: a sibling whose desired map equals that stale entry would diff to nothing and leave
+                // the session holding this map. Marking the entry unconfirmed and unanswered makes the next
+                // call read the session's env back before it diffs (see SessionEnvState.PatchUnanswered).
+                // The entry itself stays, with the last confirmed activation stamp, so an edit-time reapply
+                // still finds this live session instead of skipping it. The mutex is never touched: a caller
+                // already queued on it and a later one taking a fresh mutex would then reconcile side by side
+                // (see _sessionEnvLocks). TryUpdate, so a session torn down meanwhile is not brought back.
+                _ = _sessionEnv.TryUpdate(sessionId, state with { Confirmed = false, PatchUnanswered = true }, state);
+                throw;
+            }
 
-            // Every other SandboxException (InvalidEnv, transport, ...)
-            // deliberately propagates uncaught — the caller is expected to catch and decide (e.g. InvalidEnv
-            // means ITS desired map is malformed, which retrying here could never fix).
             _sessionEnv[sessionId] = new SessionEnvState(
                 new Dictionary<string, string>(patched, StringComparer.Ordinal),
                 threadId,

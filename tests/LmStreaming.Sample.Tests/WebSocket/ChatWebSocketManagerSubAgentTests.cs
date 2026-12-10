@@ -79,6 +79,290 @@ public sealed class ChatWebSocketManagerSubAgentTests
     }
 
     [Fact]
+    public async Task HandleSubAgentConnectionAsync_OnceTheChildHasTheTabsSubscriber_TellsTheTabToReadItsTranscriptAgain()
+    {
+        // #1033: a transcript_settled notice is one-shot and reaches only a registered subscriber, but the focus
+        // tab's subscription registers lazily, after the socket opened - and the client reads the child's history
+        // when the socket opens. A row that landed in between was announced to nobody. So the tab is told to read
+        // again, once: and only after the child has the tab's subscriber, so a row saved later is announced live.
+        const string settledType = "\"$type\":\"transcript_settled\"";
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var provider = new ScriptedSubAgentProvider((messages, ct) => TwoMessagesThenBlock(gate.Task, ct));
+
+        await using var loop = CreateParentLoop(() => provider);
+        await using var pool = CreatePoolReturning(loop);
+        RegisterParent(pool);
+
+        var agentId = ParseAgentId(
+            await loop.SubAgentManager!.SpawnAsync(TemplateName, "do work", name: "alpha", runInBackground: true)
+        );
+        loop.SubAgentManager.TryGetAgent(agentId, out var child).Should().BeTrue();
+        var childLoop = child.Should().BeAssignableTo<AchieveAi.LmDotnetTools.LmMultiTurn.MultiTurnAgentBase>().Subject;
+        var subscribersBefore = childLoop.SubscriberCountForTests;
+
+        var subscribersWhenTold = new List<int>();
+        var socket = new FakeWebSocket();
+        socket.OnSend = frame =>
+        {
+            if (frame.Contains(settledType, StringComparison.Ordinal))
+            {
+                subscribersWhenTold.Add(childLoop.SubscriberCountForTests);
+            }
+        };
+        var manager = CreateManager(pool);
+        using var testCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        var handlerTask = manager.HandleSubAgentConnectionAsync(
+            socket,
+            ParentThreadId,
+            agentId,
+            mayReplayPersistedTranscript: true,
+            mayWrite: true,
+            testCts.Token
+        );
+        await socket.WaitUntilAsync(() => socket.SentContains(settledType), testCts.Token);
+
+        await testCts.CancelAsync();
+        await handlerTask;
+        gate.SetResult();
+
+        var settled = socket.SentFrames.Where(f => f.Contains(settledType, StringComparison.Ordinal)).ToList();
+        settled.Should().ContainSingle("the tab is told once per subscription");
+        using var doc = JsonDocument.Parse(settled[0]);
+        doc.RootElement.GetProperty("threadId")
+            .GetString()
+            .Should()
+            .Be(AchieveAi.LmDotnetTools.LmCore.Models.SubAgentThreadIds.For(ParentThreadId, agentId));
+        subscribersWhenTold
+            .Should()
+            .Equal(
+                [subscribersBefore + 1],
+                "the tab is told only once the child holds its subscriber, so no later notice can be missed"
+            );
+    }
+
+    [Fact]
+    public async Task HandleSubAgentConnectionAsync_OnAChildBetweenInstances_TellsTheTabToReadAgainOnceTheReplacementHasItsSubscriber()
+    {
+        // #1033: the notice above follows the tab's first registration. A tab opened on a child between instances
+        // (its loop released, or disposed by a restart) registers on no live loop, so that notice precedes every
+        // subscription it will have, and a row saved before the replacement holds the tab's subscriber is announced
+        // to nobody. The tab must be told again once the replacement holds it, on the same socket.
+        const string settledType = "\"$type\":\"transcript_settled\"";
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var childStore = new RecoveryHoldStore(new InMemoryConversationStore());
+        await using var loop = CreateParentLoop(
+            FirstRunAnswersThenBlocks(gate.Task),
+            childStoreFactory: _ => childStore
+        );
+        await using var pool = CreatePoolReturning(loop);
+        RegisterParent(pool);
+        using var testCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var sam = loop.SubAgentManager!;
+        StoreHold? recovery = null;
+
+        try
+        {
+            var agentId = await SpawnSettledAndReleaseAsync(sam, testCts.Token);
+
+            // The child's live instance, and how many subscribers it held, each time the tab was told.
+            var told = new List<(IMultiTurnAgent? Live, int Subscribers)>();
+            var socket = new FakeWebSocket();
+            socket.OnSend = frame =>
+            {
+                if (frame.Contains(settledType, StringComparison.Ordinal))
+                {
+                    _ = sam.TryGetAgent(agentId, out var live);
+                    lock (told)
+                    {
+                        told.Add((live, (live as MultiTurnAgentBase)?.SubscriberCountForTests ?? 0));
+                    }
+                }
+            };
+            var manager = CreateManager(pool);
+
+            var handlerTask = manager.HandleSubAgentConnectionAsync(
+                socket,
+                ParentThreadId,
+                agentId,
+                mayReplayPersistedTranscript: true,
+                mayWrite: true,
+                testCts.Token
+            );
+            await socket.WaitUntilAsync(() => socket.SentContains(settledType), testCts.Token);
+
+            // The follow-up rebuilds the child and swaps the replacement in, then reads the child's history before
+            // it starts the replacement's run and the monitor's subscription. Held there, the replacement can have
+            // no subscriber but the tab's.
+            recovery = childStore.HoldNextMetadataLoad(ChildThreadId(sam, agentId));
+            var followUp = sam.SendMessageAsync(agentId, "follow-up", runInBackground: true, testCts.Token);
+            await recovery.Entered.Task.WaitAsync(testCts.Token);
+            await socket.WaitUntilAsync(() => SettledFrames(socket) == 2, testCts.Token);
+            recovery.Release.SetResult();
+            _ = await followUp;
+            await socket.WaitUntilAsync(() => socket.SentContains("chunk-two"), testCts.Token);
+
+            sam.TryGetAgent(agentId, out var rebuilt).Should().BeTrue();
+            rebuilt.Should().BeOfType<MultiTurnAgentLoop>("the follow-up rebuilt the released child");
+            lock (told)
+            {
+                told.Should().HaveCount(2, "the tab is told once per subscription");
+                told[0].Live.Should().NotBeOfType<MultiTurnAgentLoop>("the tab opened while the child had no loop");
+                told[1].Live.Should().BeSameAs(rebuilt);
+                told[1]
+                    .Subscribers.Should()
+                    .Be(1, "the tab is told again only once the replacement holds its subscriber");
+            }
+
+            await testCts.CancelAsync();
+            await handlerTask;
+        }
+        finally
+        {
+            _ = recovery?.Release.TrySetResult();
+            _ = gate.TrySetResult();
+        }
+
+        static int SettledFrames(FakeWebSocket socket) =>
+            socket.SentFrames.Count(frame => frame.Contains(settledType, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task HandleSubAgentConnectionAsync_WhenTheReplacementsRunEndsBeforeTheTabFollowsIt_TellsTheTabToReadAgain()
+    {
+        // The follow-up swaps the replacement in before its run starts, but the tab reaches the replacement only
+        // after a thread-pool hop, and a quick run can end inside it. Nothing replays a run that has ended, so its
+        // reply never reaches the socket live. The tab is still told to read the transcript again once the
+        // replacement holds its subscriber, and that transcript already holds the reply.
+        const string settledType = "\"$type\":\"transcript_settled\"";
+        var childStore = new InMemoryConversationStore();
+        await using var loop = CreateParentLoop(
+            () => new ScriptedSubAgentProvider((messages, ct) => EchoLastUserText(messages)),
+            childStoreFactory: _ => childStore
+        );
+        await using var pool = CreatePoolReturning(loop);
+        RegisterParent(pool);
+        using var testCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var sam = loop.SubAgentManager!;
+        var agentId = await SpawnSettledAndReleaseAsync(sam, testCts.Token);
+        var childThreadId = ChildThreadId(sam, agentId);
+
+        var replacementSettled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        sam.AfterSettlingRunCompletionForTest = (state, completion) =>
+        {
+            if (state.AgentId == agentId)
+            {
+                _ = replacementSettled.TrySetResult();
+            }
+
+            return Task.CompletedTask;
+        };
+        // The tab gets the replacement only once the replacement's run has ended and settled.
+        sam.FollowingReplacementForTest = _ => replacementSettled.Task.WaitAsync(testCts.Token);
+
+        var socket = new FakeWebSocket();
+        var handlerTask = CreateManager(pool)
+            .HandleSubAgentConnectionAsync(
+                socket,
+                ParentThreadId,
+                agentId,
+                mayReplayPersistedTranscript: true,
+                mayWrite: true,
+                testCts.Token
+            );
+        await socket.WaitUntilAsync(() => socket.SentContains(settledType), testCts.Token);
+
+        _ = await sam.SendMessageAsync(agentId, "follow-up", runInBackground: true, testCts.Token);
+        await replacementSettled.Task.WaitAsync(testCts.Token);
+        await socket.WaitUntilAsync(() => SettledFrames(socket) == 2, testCts.Token);
+
+        socket
+            .SentContains("echo: follow-up")
+            .Should()
+            .BeFalse("the run ended before the tab followed the replacement, and an ended run is not replayed");
+        (await childStore.LoadMessagesAsync(childThreadId, testCts.Token))
+            .Should()
+            .Contain(
+                row => row.MessageJson.Contains("echo: follow-up", StringComparison.Ordinal),
+                "the transcript the tab is sent back to already holds the reply"
+            );
+
+        await testCts.CancelAsync();
+        await handlerTask;
+
+        static int SettledFrames(FakeWebSocket socket) =>
+            socket.SentFrames.Count(frame => frame.Contains(settledType, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task HandleSubAgentConnectionAsync_WhenTheSocketDiesAtTheReplacementsNotice_EndsLikeAnyClosedSocket()
+    {
+        // The replacement's notice goes out while that subscription's first pull is still waiting, and an async
+        // iterator refuses to be disposed in the middle of a pull. A socket that dies right at that notice stops the
+        // pump there, and the stream is disposed: that must end the connection as a closed socket does, not as a
+        // failed stream, and the replacement must not keep the tab's subscriber.
+        const string settledType = "\"$type\":\"transcript_settled\"";
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var childStore = new RecoveryHoldStore(new InMemoryConversationStore());
+        await using var loop = CreateParentLoop(
+            FirstRunAnswersThenBlocks(gate.Task),
+            childStoreFactory: _ => childStore
+        );
+        await using var pool = CreatePoolReturning(loop);
+        RegisterParent(pool);
+        using var testCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var sam = loop.SubAgentManager!;
+        StoreHold? recovery = null;
+
+        try
+        {
+            var agentId = await SpawnSettledAndReleaseAsync(sam, testCts.Token);
+            var capture = new CapturingLogger<ChatWebSocketManager>();
+            var manager = CreateManager(pool, capture);
+            var socket = new FakeWebSocket();
+
+            var handlerTask = manager.HandleSubAgentConnectionAsync(
+                socket,
+                ParentThreadId,
+                agentId,
+                mayReplayPersistedTranscript: true,
+                mayWrite: true,
+                testCts.Token
+            );
+            await socket.WaitUntilAsync(() => socket.SentContains(settledType), testCts.Token);
+            socket.Abort();
+
+            // Held where the replacement is in but its run and monitor have not started, so any subscriber it holds
+            // is the tab's.
+            recovery = childStore.HoldNextMetadataLoad(ChildThreadId(sam, agentId));
+            var followUp = sam.SendMessageAsync(agentId, "follow-up", runInBackground: true, testCts.Token);
+            await recovery.Entered.Task.WaitAsync(testCts.Token);
+
+            // The pump's first frame after the abort is the replacement's notice: it fails to send, the pump stops,
+            // and the connection ends by itself.
+            await handlerTask.WaitAsync(testCts.Token);
+
+            capture
+                .Entries.Should()
+                .NotContain(entry => entry.Contains("focus stream failed", StringComparison.Ordinal));
+            sam.TryGetAgent(agentId, out var rebuilt).Should().BeTrue();
+            rebuilt
+                .Should()
+                .BeOfType<MultiTurnAgentLoop>()
+                .Which.SubscriberCountForTests.Should()
+                .Be(0, "the stopped stream let go of the replacement");
+
+            recovery.Release.SetResult();
+            _ = await followUp;
+        }
+        finally
+        {
+            _ = recovery?.Release.TrySetResult();
+            _ = gate.TrySetResult();
+        }
+    }
+
+    [Fact]
     public async Task HandleSubAgentConnectionAsync_RelaysInboundTextFrame_ToSendMessageAsync_InBackgroundMode()
     {
         // The child's first (spawn) run blocks forever, so the child stays long-running. Two inbound
@@ -467,13 +751,14 @@ public sealed class ChatWebSocketManagerSubAgentTests
     {
         // The parent is back in the pool but its startup has not registered "alpha" yet. The tab waits for
         // that startup rather than falling to the read-only replay.
+        const string readOnly = "\"code\":\"read_only\"";
         GatedListingStore? gated = null;
         var (store, pool, agentId, mode) = await UnloadedParentWithAFinishedSubAgentAsync(inner =>
             gated = new GatedListingStore(inner)
         );
         await using var ownedPool = pool;
         using var testCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        _ = pool.GetOrCreateAgent(ParentThreadId, mode);
+        var parent = (MultiTurnAgentLoop)pool.GetOrCreateAgent(ParentThreadId, mode);
         await gated!.ListingEntered.Task.WaitAsync(testCts.Token);
 
         var modeStore = new LmStreaming.Sample.Tests.Services.InMemoryChatModeStoreFake();
@@ -507,15 +792,31 @@ public sealed class ChatWebSocketManagerSubAgentTests
         _ = Task.Delay(TimeSpan.FromMilliseconds(300), testCts.Token)
             .ContinueWith(_ => gated.Release(), TaskScheduler.Default);
 
+        // The follow-up rebuilds the finished child. Its reply reaches the tab live, or, when the rebuilt child's run
+        // ends before the tab follows it, through the transcript the replacement's settled notice sends the tab back
+        // to (see WhenTheReplacementsRunEndsBeforeTheTabFollowsIt).
         await socket.WaitUntilAsync(
-            () => socket.SentContains("echo: follow-up") || socket.SentContains("\"code\":\"read_only\""),
+            () => socket.SentContains("echo: follow-up") || SettledFrames(socket) >= 2 || socket.SentContains(readOnly),
             testCts.Token
         );
-        socket.SentContains("\"code\":\"read_only\"").Should().BeFalse("the tab reached the live sub-agent");
-        socket.SentContains("echo: follow-up").Should().BeTrue();
+        socket.SentContains(readOnly).Should().BeFalse("the tab reached the live sub-agent");
+        var childThreadId = ChildThreadId(parent.SubAgentManager!, agentId);
+        await Wait.UntilAsync(
+            async () =>
+                (await store.LoadMessagesAsync(childThreadId, testCts.Token)).Any(row =>
+                    row.MessageJson.Contains("echo: follow-up", StringComparison.Ordinal)
+                ),
+            "the follow-up's reply is in the child's transcript"
+        );
+        socket.SentContains(readOnly).Should().BeFalse("the tab never fell to the read-only replay");
 
         await testCts.CancelAsync();
         await handlerTask;
+
+        static int SettledFrames(FakeWebSocket socket) =>
+            socket.SentFrames.Count(frame =>
+                frame.Contains("\"$type\":\"transcript_settled\"", StringComparison.Ordinal)
+            );
     }
 
     /// <summary>
@@ -1126,6 +1427,128 @@ public sealed class ChatWebSocketManagerSubAgentTests
     }
 
     /// <summary>The error frames with this code that the socket sent, in order.</summary>
+    [Fact]
+    public async Task ReceivePump_AMessageTheChildRefusesWhileItsStoreIsBehind_GetsTheStoreErrorFrameWithItsId()
+    {
+        // The focused child refuses new input while its store is not saving its transcript (#1038). That
+        // refusal used to reach the relay's catch-all and came back as relay_failed, so the client never saw
+        // transcript_store_unresponsive. It gets the conversation socket's own frame, and the socket stays open.
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var childStore = new AppendHoldStore(new InMemoryConversationStore());
+        var provider = new ScriptedSubAgentProvider((messages, ct) => TwoMessagesThenBlock(gate.Task, ct));
+
+        await using var loop = CreateParentLoop(() => provider, childStoreFactory: _ => childStore);
+        await using var pool = CreatePoolReturning(loop);
+        RegisterParent(pool);
+
+        using var testCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        try
+        {
+            var agentId = ParseAgentId(
+                await loop.SubAgentManager!.SpawnAsync(TemplateName, "do work", name: "alpha", runInBackground: true)
+            );
+            await childStore.FirstHeld.WaitAsync(testCts.Token);
+            loop.SubAgentManager!.TryGetAgent(agentId, out var child).Should().BeTrue();
+            ((MultiTurnAgentBase)child!).MaxUnsavedRows = 1;
+
+            var manager = CreateManager(pool);
+            var socket = new FakeWebSocket();
+            socket.EnqueueTextFrame(JsonSerializer.Serialize(new ChatRequest("refused", "local-user-1")));
+
+            var handlerTask = manager.HandleSubAgentConnectionAsync(
+                socket,
+                ParentThreadId,
+                agentId,
+                mayReplayPersistedTranscript: true,
+                mayWrite: true,
+                testCts.Token
+            );
+
+            await socket.WaitUntilAsync(() => socket.SentContains("\"$type\":\"error\""), testCts.Token);
+            ErrorFrames(socket, "transcript_store_unresponsive")
+                .Select(EchoedClientMessageId)
+                .Should()
+                .Equal(["local-user-1"], "the refusal names the message it refused");
+            ErrorFrames(socket, "relay_failed").Should().BeEmpty();
+            handlerTask.IsCompleted.Should().BeFalse("a refused message does not end the connection");
+
+            await testCts.CancelAsync();
+            gate.SetResult();
+            await handlerTask;
+        }
+        finally
+        {
+            childStore.Release();
+            _ = gate.TrySetResult();
+        }
+    }
+
+    [Fact]
+    public async Task ReceivePump_ARefusalForAChildFocusedByAMultiLineName_LogsItsWarningOnOneLine()
+    {
+        // The focus names its child by the client's own query value, which can be the child's name, and a name can
+        // hold a line break. The refusal warning logged it verbatim, so the console showed a second line that looked
+        // like the host's own. The frame, its code and the open socket are unchanged.
+        const string multiLineName = "alpha\nwarn: Host forged this line";
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var childStore = new AppendHoldStore(new InMemoryConversationStore());
+        var provider = new ScriptedSubAgentProvider((messages, ct) => TwoMessagesThenBlock(gate.Task, ct));
+
+        await using var loop = CreateParentLoop(() => provider, childStoreFactory: _ => childStore);
+        await using var pool = CreatePoolReturning(loop);
+        RegisterParent(pool);
+
+        using var testCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        try
+        {
+            _ = await loop.SubAgentManager!.SpawnAsync(
+                TemplateName,
+                "do work",
+                name: multiLineName,
+                runInBackground: true
+            );
+            await childStore.FirstHeld.WaitAsync(testCts.Token);
+            loop.SubAgentManager!.TryGetAgent(multiLineName, out var child).Should().BeTrue();
+            ((MultiTurnAgentBase)child!).MaxUnsavedRows = 1;
+
+            var capture = new CapturingLogger<ChatWebSocketManager>();
+            var manager = CreateManager(pool, capture);
+            var socket = new FakeWebSocket();
+            socket.EnqueueTextFrame(JsonSerializer.Serialize(new ChatRequest("refused", "local-user-1")));
+
+            var handlerTask = manager.HandleSubAgentConnectionAsync(
+                socket,
+                ParentThreadId,
+                multiLineName,
+                mayReplayPersistedTranscript: true,
+                mayWrite: true,
+                testCts.Token
+            );
+
+            await socket.WaitUntilAsync(() => socket.SentContains("\"$type\":\"error\""), testCts.Token);
+            ErrorFrames(socket, "transcript_store_unresponsive")
+                .Select(EchoedClientMessageId)
+                .Should()
+                .Equal(["local-user-1"], "the refusal is answered as before");
+            capture
+                .Entries.Where(entry => entry.Contains("transcript rows are waiting", StringComparison.Ordinal))
+                .Should()
+                .ContainSingle()
+                .Which.Should()
+                .NotContainAny(["\n", "\r"], "a client-chosen name must not start a line of its own");
+            handlerTask.IsCompleted.Should().BeFalse("a refused message does not end the connection");
+
+            await testCts.CancelAsync();
+            gate.SetResult();
+            await handlerTask;
+        }
+        finally
+        {
+            childStore.Release();
+            _ = gate.TrySetResult();
+        }
+    }
+
     private static List<string> ErrorFrames(FakeWebSocket socket, string code) =>
         [.. socket.SentFrames.Where(f => f.Contains($"\"code\":\"{code}\"", StringComparison.Ordinal))];
 
@@ -1468,7 +1891,79 @@ public sealed class ChatWebSocketManagerSubAgentTests
         }
     }
 
-    private static MultiTurnAgentLoop CreateParentLoop(Func<IStreamingAgent> childFactory, int maxConcurrent = 5)
+    /// <summary>
+    /// A store that has stopped saving: every message append waits until <see cref="Release"/> (or its caller
+    /// gives up), so the rows an agent issues stay unsaved. Everything else goes straight to the inner store.
+    /// </summary>
+    private sealed class AppendHoldStore(IConversationStore inner) : IConversationStore
+    {
+        private readonly TaskCompletionSource _held = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Completes once the first append has arrived and is being held.</summary>
+        public Task FirstHeld => _held.Task;
+
+        /// <summary>Lets every held append through, and every later one without waiting.</summary>
+        public void Release() => _release.TrySetResult();
+
+        public async Task AppendMessagesAsync(
+            string threadId,
+            IReadOnlyList<PersistedMessage> messages,
+            CancellationToken ct = default
+        )
+        {
+            _ = _held.TrySetResult();
+            await _release.Task.WaitAsync(ct);
+            await inner.AppendMessagesAsync(threadId, messages, ct);
+        }
+
+        public Task<IReadOnlyList<PersistedMessage>> LoadMessagesAsync(
+            string threadId,
+            CancellationToken ct = default
+        ) => inner.LoadMessagesAsync(threadId, ct);
+
+        public Task ReplaceMessageAsync(
+            string threadId,
+            PersistedMessage replacement,
+            CancellationToken ct = default
+        ) => inner.ReplaceMessageAsync(threadId, replacement, ct);
+
+        public Task SaveMetadataAsync(string threadId, ThreadMetadata metadata, CancellationToken ct = default) =>
+            inner.SaveMetadataAsync(threadId, metadata, ct);
+
+        public Task<ThreadMetadata?> LoadMetadataAsync(string threadId, CancellationToken ct = default) =>
+            inner.LoadMetadataAsync(threadId, ct);
+
+        public Task UpdateMetadataAsync(
+            string threadId,
+            Func<ThreadMetadata?, ThreadMetadata> update,
+            CancellationToken ct = default
+        ) => inner.UpdateMetadataAsync(threadId, update, ct);
+
+        public Task DeleteThreadAsync(string threadId, CancellationToken ct = default) =>
+            inner.DeleteThreadAsync(threadId, ct);
+
+        public Task<IReadOnlyList<ThreadMetadata>> ListThreadsAsync(
+            int limit = 50,
+            int offset = 0,
+            ConversationListOptions? options = null,
+            CancellationToken ct = default
+        ) => inner.ListThreadsAsync(limit, offset, options, ct);
+
+        public Task<IReadOnlyList<ThreadMetadata>> ListThreadsAsync(
+            ConversationListScope scope,
+            int limit = 50,
+            int offset = 0,
+            ConversationListOptions? options = null,
+            CancellationToken ct = default
+        ) => inner.ListThreadsAsync(scope, limit, offset, options, ct);
+    }
+
+    private static MultiTurnAgentLoop CreateParentLoop(
+        Func<IStreamingAgent> childFactory,
+        int maxConcurrent = 5,
+        Func<string, IConversationStore>? childStoreFactory = null
+    )
     {
         var options = new SubAgentOptions
         {
@@ -1479,6 +1974,7 @@ public sealed class ChatWebSocketManagerSubAgentTests
                     Name = TemplateName,
                     SystemPrompt = "You are a worker.",
                     AgentFactory = childFactory,
+                    ConversationStoreFactory = childStoreFactory,
                 },
             },
             MaxConcurrentSubAgents = maxConcurrent,
@@ -1490,6 +1986,146 @@ public sealed class ChatWebSocketManagerSubAgentTests
             threadId: ParentThreadId,
             subAgentOptions: options
         );
+    }
+
+    /// <summary>
+    /// A child provider factory whose first provider answers at once, and whose every later one (a rebuilt child's)
+    /// streams <c>chunk-one</c> and <c>chunk-two</c>, then holds its run until <paramref name="gate"/> completes.
+    /// </summary>
+    private static Func<IStreamingAgent> FirstRunAnswersThenBlocks(Task gate)
+    {
+        var built = 0;
+        return () =>
+            Interlocked.Increment(ref built) == 1
+                ? new ScriptedSubAgentProvider((messages, ct) => OneMessageThenComplete())
+                : new ScriptedSubAgentProvider((messages, ct) => TwoMessagesThenBlock(gate, ct));
+    }
+
+    /// <summary>One wait in a store call: <c>Entered</c> completes when the call arrives, <c>Release</c> lets it go on.</summary>
+    private sealed class StoreHold
+    {
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    /// <summary>
+    /// A child store, shared by every instance of the child so a released child is rebuilt from what it saved, which
+    /// can hold the next read of one thread's metadata. A rebuilt child's history recovery starts with the read of its
+    /// own, after the restart has swapped the replacement in and before it starts the replacement's run and the
+    /// monitor's subscription. Everything else goes straight to the inner store.
+    /// </summary>
+    private sealed class RecoveryHoldStore(IConversationStore inner) : IConversationStore
+    {
+        private readonly Lock _lock = new();
+        private (string ThreadId, StoreHold Hold)? _hold;
+
+        public StoreHold HoldNextMetadataLoad(string threadId)
+        {
+            var hold = new StoreHold();
+            lock (_lock)
+            {
+                _hold = (threadId, hold);
+            }
+
+            return hold;
+        }
+
+        public async Task<ThreadMetadata?> LoadMetadataAsync(string threadId, CancellationToken ct = default)
+        {
+            StoreHold? hold = null;
+            lock (_lock)
+            {
+                if (_hold is { } armed && string.Equals(armed.ThreadId, threadId, StringComparison.Ordinal))
+                {
+                    hold = armed.Hold;
+                    _hold = null;
+                }
+            }
+
+            if (hold is not null)
+            {
+                _ = hold.Entered.TrySetResult();
+                await hold.Release.Task.WaitAsync(ct);
+            }
+
+            return await inner.LoadMetadataAsync(threadId, ct);
+        }
+
+        public Task AppendMessagesAsync(
+            string threadId,
+            IReadOnlyList<PersistedMessage> messages,
+            CancellationToken ct = default
+        ) => inner.AppendMessagesAsync(threadId, messages, ct);
+
+        public Task<IReadOnlyList<PersistedMessage>> LoadMessagesAsync(
+            string threadId,
+            CancellationToken ct = default
+        ) => inner.LoadMessagesAsync(threadId, ct);
+
+        public Task ReplaceMessageAsync(
+            string threadId,
+            PersistedMessage replacement,
+            CancellationToken ct = default
+        ) => inner.ReplaceMessageAsync(threadId, replacement, ct);
+
+        public Task SaveMetadataAsync(string threadId, ThreadMetadata metadata, CancellationToken ct = default) =>
+            inner.SaveMetadataAsync(threadId, metadata, ct);
+
+        public Task UpdateMetadataAsync(
+            string threadId,
+            Func<ThreadMetadata?, ThreadMetadata> update,
+            CancellationToken ct = default
+        ) => inner.UpdateMetadataAsync(threadId, update, ct);
+
+        public Task DeleteThreadAsync(string threadId, CancellationToken ct = default) =>
+            inner.DeleteThreadAsync(threadId, ct);
+
+        public Task<IReadOnlyList<ThreadMetadata>> ListThreadsAsync(
+            int limit = 50,
+            int offset = 0,
+            ConversationListOptions? options = null,
+            CancellationToken ct = default
+        ) => inner.ListThreadsAsync(limit, offset, options, ct);
+
+        public Task<IReadOnlyList<ThreadMetadata>> ListThreadsAsync(
+            ConversationListScope scope,
+            int limit = 50,
+            int offset = 0,
+            ConversationListOptions? options = null,
+            CancellationToken ct = default
+        ) => inner.ListThreadsAsync(scope, limit, offset, options, ct);
+    }
+
+    /// <summary>The thread of the child <paramref name="agentId"/>, which every instance of it shares.</summary>
+    private static string ChildThreadId(SubAgentManager manager, string agentId)
+    {
+        manager.TryGetAgent(agentId, out var child).Should().BeTrue();
+        return child!.ThreadId;
+    }
+
+    /// <summary>
+    /// Spawns <c>alpha</c>, lets its first run finish and settle, then releases its loop (#830): the child is left
+    /// between instances, a stand-in until a message rebuilds it. Returns the child's id.
+    /// </summary>
+    private static async Task<string> SpawnSettledAndReleaseAsync(SubAgentManager manager, CancellationToken ct)
+    {
+        SubAgentState? finished = null;
+        manager.AfterSettlingRunCompletionForTest = (state, _) =>
+        {
+            finished ??= state;
+            return Task.CompletedTask;
+        };
+        var agentId = ParseAgentId(
+            await manager.SpawnAsync(TemplateName, "do work", name: "alpha", runInBackground: true)
+        );
+        await Wait.UntilAsync(() => finished is { IsSettled: true }, "the child's first run has settled");
+        manager.AfterSettlingRunCompletionForTest = null;
+
+        (await manager.ReleaseFinishedAgentsAsync(DateTimeOffset.UtcNow, ct))
+            .Should()
+            .Be(1, "the finished child's loop is released");
+        return agentId;
     }
 
     private static MultiTurnAgentPool CreatePoolReturning(IMultiTurnAgent agent) =>

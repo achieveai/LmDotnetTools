@@ -738,7 +738,12 @@ public sealed class ChatWebSocketManager
             // The sub-agent wrapper reuses the shared frame pump (the {"$type":"done"} sentinel after
             // RunCompletedMessage) but adds failure-to-structured-error handling scoped to this path.
             // No recording on this tab.
-            var subscriptionTask = PumpSubAgentStreamAsync(connection, stream, agentId, connectionCts.Token);
+            var subscriptionTask = PumpSubAgentStreamAsync(
+                connection,
+                AnnounceSettledOnceSubscribedAsync(connection, stream, connectionCts.Token),
+                agentId,
+                connectionCts.Token
+            );
 
             // Follow-up messages relay only to an Agent-tool sub-agent and only for a caller who may write
             // the parent (#868). Every other frame - a reader's, or any on a workflow tab, which is
@@ -787,6 +792,47 @@ public sealed class ChatWebSocketManager
             parentThreadId,
             agentId
         );
+    }
+
+    /// <summary>
+    /// Passes <paramref name="source"/> through and, once its subscription is registered, sends the focus tab
+    /// one <see cref="TranscriptSettledMessage"/> for the child (#1033).
+    /// <para>
+    /// A settled notice is one-shot and reaches only a registered subscriber, but this subscription registers
+    /// lazily, on the pump's first pull: after the socket was accepted and, for a writer, after an unloaded
+    /// parent was rebuilt. The client reads the child's history when the socket opens, so it can read before a
+    /// late row lands while the notice for that row goes to nobody. This notice makes the client read again
+    /// after the subscription exists: a row saved before then is in that read, and one saved after it is
+    /// announced live. The cost is one more history read per focus.
+    /// </para>
+    /// <para>
+    /// The first <c>MoveNextAsync</c> registers the subscriber before it waits for a message: neither
+    /// <see cref="MultiTurnAgentBase.SubscribeAsync(SubscribeOptions, CancellationToken)"/> nor the restart-spanning
+    /// <see cref="SubAgentManager.SubscribeToAgentAcrossRestartsAsync"/> awaits before it registers. So the notice
+    /// goes out after that call returns and before its result is awaited. A child caught between instances by a
+    /// restart registers on the replacement later, and the restart-spanning subscription announces that one itself.
+    /// </para>
+    /// </summary>
+    private async IAsyncEnumerable<IMessage> AnnounceSettledOnceSubscribedAsync(
+        RegisteredWebSocketConnection connection,
+        IAsyncEnumerable<IMessage> source,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct
+    )
+    {
+        await using var messages = source.GetAsyncEnumerator(ct);
+        var next = messages.MoveNextAsync();
+
+        var settled = JsonSerializer.Serialize<IMessage>(
+            new TranscriptSettledMessage(connection.ThreadId),
+            _jsonOptions
+        );
+        _ = await connection.TrySendTextAsync(settled, ct);
+
+        while (await next)
+        {
+            yield return messages.Current;
+            next = messages.MoveNextAsync();
+        }
     }
 
     /// <summary>
@@ -1401,11 +1447,59 @@ public sealed class ChatWebSocketManager
             );
             await SendAgentReleasedAsync(connection, recordWriter: null, ct).ConfigureAwait(false);
         }
+        catch (TranscriptStoreUnresponsiveException ex)
+        {
+            // The agent refuses new input while the conversation store is not saving its transcript (#1038).
+            // Nothing was queued. Unlike the handoff above, this is not cured by reconnecting, so the socket
+            // stays open: the run already in progress still finishes and streams on it. The agent logs the
+            // episode itself. The thread id is the client's own query value, so it is logged one line long.
+            _logger.LogWarning(
+                "Message for thread {ThreadId} refused: {UnsavedRows} transcript rows are waiting to be saved (limit {Limit})",
+                OnOneLine(threadId),
+                ex.UnsavedRows,
+                ex.Limit
+            );
+            await SendTranscriptStoreUnresponsiveErrorAsync(connection, ReadClientMessageId(json), ct)
+                .ConfigureAwait(false);
+        }
         catch (JsonException ex)
         {
             _logger.LogWarning(ex, "Invalid JSON from thread {ThreadId}: {Json}", threadId, json);
         }
     }
+
+    /// <summary>
+    /// Tells the client its message was refused because the conversation store is not saving the transcript
+    /// (#1038), without closing the connection. The frame carries no message body (EUII), only the message's
+    /// client id when it had one.
+    /// </summary>
+    private async Task SendTranscriptStoreUnresponsiveErrorAsync(
+        RegisteredWebSocketConnection connection,
+        string? clientMessageId,
+        CancellationToken ct
+    )
+    {
+        var payload = new Dictionary<string, object?>
+        {
+            ["$type"] = "error",
+            ["code"] = TranscriptStoreUnresponsiveException.ErrorCode,
+            ["message"] =
+                "The conversation store is not saving this conversation right now, so the message was not sent. "
+                + "Nothing already saved was lost; try again once it has caught up.",
+        };
+        AddClientMessageId(payload, clientMessageId);
+
+        // Best-effort: a dying connection turns this into a quiet false.
+        _ = await connection.TrySendTextAsync(JsonSerializer.Serialize(payload, _jsonOptions), ct);
+    }
+
+    /// <summary>
+    /// <paramref name="value"/> with each control character replaced by <c>?</c>, for a client-chosen value
+    /// written to the plain-text console log, which renders it verbatim: a line break in it would otherwise
+    /// start a line that looks like the host's own.
+    /// </summary>
+    private static string OnOneLine(string value) =>
+        value.Any(char.IsControl) ? string.Concat(value.Select(c => char.IsControl(c) ? '?' : c)) : value;
 
     /// <summary>
     /// Receives frames from the sub-agent WebSocket client and relays their text to the focused child
@@ -1500,6 +1594,22 @@ public sealed class ChatWebSocketManager
                 "subagent_unavailable"
             );
             await SendSubAgentUnavailableErrorAsync(connection, agentId, request.ClientMessageId, ct);
+        }
+        catch (TranscriptStoreUnresponsiveException ex)
+        {
+            // The child refuses new input while its store is not saving its transcript (#1038). Answered with
+            // the frame the conversation's own socket sends, not relay_failed, so the client shows the same
+            // condition under its own code; the socket stays open for the run still streaming on it. The agent id
+            // is the client's own query value, and may be a child's name, so it is logged one line long.
+            _logger.LogWarning(
+                "Message ({ByteCount} bytes) for sub-agent {AgentId} refused: {UnsavedRows} transcript rows are waiting to be saved (limit {Limit})",
+                byteCount,
+                OnOneLine(agentId),
+                ex.UnsavedRows,
+                ex.Limit
+            );
+            await SendTranscriptStoreUnresponsiveErrorAsync(connection, request.ClientMessageId, ct)
+                .ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

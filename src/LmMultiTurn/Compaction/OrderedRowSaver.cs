@@ -12,18 +12,21 @@ namespace AchieveAi.LmDotnetTools.LmMultiTurn.Compaction;
 /// <remarks>
 ///     <para>
 ///         A failed row stays first in the queue and every later row waits behind it. Nothing retries on its own
-///         schedule: the row is tried again when the next row is issued, when compaction loads rows, and at
-///         disposal, where <see cref="FlushAsync" /> makes up to three attempts 200 ms apart within its budget.
-///         One attempt runs at a time, so a locked store cannot pile up writers.
+///         schedule: the row is tried again when the next row is issued, when compaction loads rows, when a
+///         run waits for the rows, every few seconds while the agent refuses input or owes readers a notice
+///         that the transcript has settled, when an idle sweep finds the row waiting, and at disposal, where
+///         <see cref="FlushAsync" /> makes up to three attempts 200 ms apart within its budget. One attempt runs
+///         at a time, so a locked store cannot pile up writers.
 ///     </para>
 ///     <para>
-///         There is no cap, because dropping a row is the defect this class exists to prevent. While saves keep
-///         failing, the queue grows by one row for every row the loop accepts into its history. Compaction skips
-///         while a row is unsaved, so a store that stays locked ends the run in a context-window refusal. That
-///         stops the run, not the queue: the refusal discards no row, and later inputs still add rows. A row
-///         leaves the queue only when the store takes it, or when the caller of <see cref="SaveNowAsync" />
-///         withdraws a deferred placeholder that failed or was cancelled. Rows still queued when the process
-///         ends are lost.
+///         There is no cap here, because dropping a row is the defect this class exists to prevent. While saves
+///         keep failing, the queue grows by one row for every row the loop accepts into its history. Compaction
+///         skips while a row is unsaved, so a store that stays locked ends the run in a context-window refusal.
+///         What bounds the queue is the agent: once <see cref="MultiTurnAgentBase.MaxUnsavedRows" /> rows wait,
+///         it refuses new input until every one is saved (#1038), asking for them again meanwhile, since no new
+///         row is coming to do it. A row leaves the queue only when the store takes it, or when the caller of
+///         <see cref="SaveNowAsync" /> withdraws a deferred placeholder that failed or was cancelled. Rows still
+///         queued when the process ends are lost.
 ///     </para>
 /// </remarks>
 internal sealed class OrderedRowSaver(
@@ -50,6 +53,9 @@ internal sealed class OrderedRowSaver(
     private readonly List<Entry> _queue = [];
     private Exception? _lastFailure;
     private Task? _pump;
+
+    // The drain still running, shared by every caller of DrainAsync until it ends. Guarded by _gate.
+    private Task? _drain;
 
     /// <summary>Rows not yet durable.</summary>
     public int Waiting
@@ -99,7 +105,30 @@ internal sealed class OrderedRowSaver(
     ///     it is waited for and does not count as the retry. Completes when the queue is empty or a row still cannot
     ///     be written; it never faults, so the caller reads <see cref="Waiting" /> to tell which.
     /// </summary>
-    public async Task DrainAsync()
+    /// <remarks>
+    ///     A caller that arrives while a drain runs shares it. Each drain waits on the pump, so with a store that
+    ///     never answers a drain per caller left one more waiter on that pump for every stop and restart (#1039).
+    ///     A shared drain still covers rows queued after it began: it ends only once it finds the queue empty or
+    ///     not moving, and it stops being shared in the same lock.
+    /// </remarks>
+    public Task DrainAsync()
+    {
+        lock (_gate)
+        {
+            if (_drain is { IsCompleted: false } running)
+            {
+                return running;
+            }
+
+            var drain = DrainCoreAsync();
+            // One that finished before it returned has already let go of the field; keeping it would share a
+            // finished drain with a caller that has rows to wait for.
+            _drain = drain.IsCompleted ? null : drain;
+            return drain;
+        }
+    }
+
+    private async Task DrainCoreAsync()
     {
         Task? running;
         lock (_gate)
@@ -122,6 +151,7 @@ internal sealed class OrderedRowSaver(
                 before = _queue.Count;
                 if (before == 0)
                 {
+                    _drain = null;
                     return;
                 }
 
@@ -134,6 +164,7 @@ internal sealed class OrderedRowSaver(
             {
                 if (_queue.Count >= before)
                 {
+                    _drain = null;
                     return;
                 }
             }
