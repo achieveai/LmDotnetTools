@@ -6,6 +6,33 @@ namespace AchieveAi.LmDotnetTools.Sandbox;
 
 public sealed partial class SandboxClient
 {
+    /// <summary>Install a bounded private USTAR package in the authenticated app's read-only package store.</summary>
+    public async Task InstallAppPackageAsync(string digest, byte[] archive, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(archive);
+        if (
+            archive.Length is 0 or > 3 * 1024 * 1024
+            || !string.Equals(
+                Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(archive)),
+                digest,
+                StringComparison.OrdinalIgnoreCase
+            )
+            || !digest.All(char.IsAsciiHexDigitLower)
+        )
+        {
+            throw new ArgumentException("Expected an archive and its lowercase SHA-256 digest.", nameof(digest));
+        }
+
+        using var body = new ByteArrayContent(archive);
+        body.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/x-tar");
+        using var response = await SendRestAsync(HttpMethod.Put, $"api/v1/apps/self/packages/{digest}", body, null, ct)
+            .ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            throw await MapErrorResponseAsync(response, "app package installation", ct).ConfigureAwait(false);
+        }
+    }
+
     /// <summary>
     /// Creates a sandbox. <see cref="SandboxCreateRequest.Workspace"/> is forwarded to the gateway
     /// verbatim as a LOGICAL identifier — this method never resolves or creates a host filesystem
