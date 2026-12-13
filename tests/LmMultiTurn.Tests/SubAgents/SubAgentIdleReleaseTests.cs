@@ -118,7 +118,11 @@ public class SubAgentIdleReleaseTests : IAsyncLifetime
         // leave it waiting for the rebuilt loop, not end it as if the child were gone. The viewer is on
         // the original loop before the release starts, and the release is held after its dispose until
         // the viewer has decided: no stand-in, no rebuilt loop, only the release's restart signal.
-        var manager = CreateManager(AnsweringProvider());
+        var mayAnswer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var builds = 0;
+        var manager = CreateManager(() =>
+            Interlocked.Increment(ref builds) == 1 ? AnsweringProvider() : AnswersAfter(mayAnswer.Task)
+        );
         _ = await SpawnSettledAsync(manager, "task", "watched");
         var decided = new TaskCompletionSource<ObservationContinuation>(
             TaskCreationOptions.RunContinuationsAsynchronously
@@ -134,7 +138,13 @@ public class SubAgentIdleReleaseTests : IAsyncLifetime
             {
                 await foreach (var message in manager.SubscribeToAgentAcrossRestartsAsync("watched", viewing.Token))
                 {
-                    if (message is TextMessage { Text: "answer 2" })
+                    // The replacement sends this notice after registering this viewer. A live
+                    // answer before registration can only be recovered by reloading the transcript.
+                    if (message is TranscriptSettledMessage && decided.Task.IsCompleted)
+                    {
+                        mayAnswer.TrySetResult();
+                    }
+                    if (message is TextMessage { Text: "late answer" })
                     {
                         sawFollowUpAnswer.TrySetResult();
                         return;
@@ -152,8 +162,15 @@ public class SubAgentIdleReleaseTests : IAsyncLifetime
         (await decided.Task).Should().Be(ObservationContinuation.AwaitReplacement);
         _ = await manager.SendMessageAsync("watched", "follow-up", runInBackground: true);
 
-        await sawFollowUpAnswer.Task.WaitAsync(TimeSpan.FromSeconds(10));
-        await viewer.WaitAsync(TimeSpan.FromSeconds(10));
+        try
+        {
+            await sawFollowUpAnswer.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await viewer.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally
+        {
+            mayAnswer.TrySetResult();
+        }
     }
 
     [Fact]
