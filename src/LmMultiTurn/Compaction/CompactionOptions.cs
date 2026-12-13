@@ -151,6 +151,15 @@ public sealed record CompactionOptions
     /// <summary>Configured kill switch; the environment variable is the other half (spec §8.4).</summary>
     public bool KillSwitch { get; init; }
 
+    /// <summary>
+    ///     When true, <see cref="CompactionMode.Compact"/> refuses a request whose setup (the tool definitions and the
+    ///     system prompt) is so large that the request right after a compaction would already be due for the next one,
+    ///     with <see cref="CompactionReasons.SetupExceedsWindow"/> and no summary call. Off by default: the setup is
+    ///     then only logged, as a warning when it is over that line, and the request goes on as before. Some hosts carry
+    ///     such setups today (a gateway that lists every skill), so turning it on fails them at once.
+    /// </summary>
+    public bool RefuseOversizedSetup { get; init; }
+
     /// <summary>Model the summary pass runs on; null means the loop's own model (spec Q2).</summary>
     public string? SummaryModelId { get; init; }
 

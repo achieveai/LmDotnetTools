@@ -672,6 +672,13 @@ public sealed class MultiTurnAgentLoop
                     ToolSchemaTokens = () => ToolSchemaTokens,
                     RefreshToolSchemaTokens = () =>
                         ToolSchemaTokens = CompactionTokenEstimate.EstimateToolSchemas(_toolContracts()),
+                    ToolSchemaSizes = () =>
+                        [
+                            .. _toolContracts()
+                                .Select(c =>
+                                    KeyValuePair.Create(c.Name, CompactionTokenEstimate.EstimateToolSchema(c))
+                                ),
+                        ],
                     Lifecycle = Lifecycle,
                     // Bounded like run completion's wait: a held row must not stall the next turn's compaction.
                     WaitForIssuedSaves = ct => WaitForIssuedSavesWithinBudgetAsync(runId: null, ct),
@@ -2756,6 +2763,11 @@ public sealed class MultiTurnAgentLoop
             {
                 messagesToSend = [.. view];
             }
+        }
+        else
+        {
+            // Compaction off still logs the setup's size, so an oversized setup is visible before the provider refuses it.
+            _ = _compaction?.CheckSetup(mayRefuse: false);
         }
 
         // Continuing an interrupted turn that already produced completed output: tell the provider to

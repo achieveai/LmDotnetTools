@@ -4598,6 +4598,149 @@ public class CompactionLoopTests
             ToolResultViewCapMinChars = 6_000,
         };
 
+    // Setup guard. The harness normally adds the tool definitions on top of the window; these tests take them back out,
+    // so setup sits inside a real 196k window as it did in the AWB chats whose setup alone filled it.
+    private const long SetupGuardWindow = 196_000;
+
+    private static Harness SetupGuardHarness(
+        int skillChars,
+        CompactionMode mode,
+        bool refuseOversizedSetup,
+        CapturingLogger<MultiTurnAgentLoop> logger,
+        string? killSwitch = null,
+        bool windowKnown = true
+    )
+    {
+        Harness h = null!;
+        Func<string?, long?>? window = windowKnown ? _ => SetupGuardWindow - (h?.Loop?.ToolSchemaTokens ?? 0) : null;
+        h = new Harness(
+            EchoThenDone(0),
+            Options(mode) with
+            {
+                RefuseOversizedSetup = refuseOversizedSetup,
+            },
+            window,
+            killSwitch: killSwitch,
+            logger: logger,
+            extraProvider: new MutableToolProvider("Skill") { Description = new string('s', skillChars) }
+        );
+        return h;
+    }
+
+    private static LogEntry SingleSetupLine(CapturingLogger<MultiTurnAgentLoop> logger) =>
+        logger
+            .Entries.Should()
+            .ContainSingle(
+                e => e.Message.StartsWith("Setup for", StringComparison.Ordinal),
+                "the setup's size is logged when it changes, not on every request"
+            )
+            .Subject;
+
+    [Fact]
+    public async Task CompactMode_WithRefusalOn_ASetupOverTheLimit_IsRefusedBeforeAnySummaryCall_AndNamesTheLargestTool()
+    {
+        // A 156k-token Skill description in a 196k window. Right after any compaction the request would already be due for
+        // the next one, so the harness refuses up front, on every run, instead of compacting in a loop; and it says why.
+        var logger = new CapturingLogger<MultiTurnAgentLoop>();
+        await using var h = SetupGuardHarness(
+            skillChars: 626_000,
+            CompactionMode.Compact,
+            refuseOversizedSetup: true,
+            logger
+        );
+
+        RunCompletedMessage[] runs = [await h.RunAsync("hi"), await h.RunAsync("Build the Meta Pre-PG report")];
+
+        foreach (var completed in runs)
+        {
+            completed.IsError.Should().BeTrue(Describe(h, completed));
+            completed.ErrorCode.Should().Be(CompactionReasons.SetupExceedsWindow);
+            completed
+                .ErrorMessage.Should()
+                .StartWith(CompactionReasons.SetupExceedsWindow)
+                .And.Contain("largest tools: Skill");
+        }
+
+        h.Agent.Requests.Should().BeEmpty("a request no compaction can help is never sent");
+        h.Summarizer.Requests.Should().BeEmpty("no summary call is spent on it");
+        h.Publisher.Payloads<CompactionPayload>(LifecycleEventTypes.CompactionFailed)
+            .Should()
+            .HaveCount(2)
+            .And.OnlyContain(p => p.Reason == CompactionReasons.SetupExceedsWindow);
+        SingleSetupLine(logger).Level.Should().Be(LogLevel.Warning);
+    }
+
+    [Fact]
+    public async Task CompactMode_ByDefault_ASetupOverTheLimit_IsOnlyLogged_AndTheRequestIsSent()
+    {
+        // The refusal is opt-in: hosts that list every skill carry such setups today, and refusing would fail them at once.
+        var logger = new CapturingLogger<MultiTurnAgentLoop>();
+        await using var h = SetupGuardHarness(
+            skillChars: 626_000,
+            CompactionMode.Compact,
+            refuseOversizedSetup: false,
+            logger
+        );
+
+        var completed = await h.RunAsync("hi");
+
+        completed.ErrorCode.Should().NotBe(CompactionReasons.SetupExceedsWindow, Describe(h, completed));
+        h.Agent.Requests.Should().ContainSingle("the request still goes out");
+        h.Publisher.Payloads<CompactionPayload>(LifecycleEventTypes.CompactionFailed)
+            .Should()
+            .NotContain(p => p.Reason == CompactionReasons.SetupExceedsWindow);
+        SingleSetupLine(logger).Level.Should().Be(LogLevel.Warning);
+    }
+
+    [Theory]
+    [InlineData(400, LogLevel.Information)] // ~0.6k tokens
+    [InlineData(240_000, LogLevel.Warning)] // ~60k, 30% of the window: over a quarter
+    [InlineData(400_000, LogLevel.Warning)] // ~100k, 51%: past the cut target, yet compaction still has room to work
+    public async Task CompactMode_WithRefusalOn_ASetupUnderTheLimit_Runs_AndLogsItsSize(
+        int skillChars,
+        LogLevel expected
+    )
+    {
+        var logger = new CapturingLogger<MultiTurnAgentLoop>();
+        await using var h = SetupGuardHarness(skillChars, CompactionMode.Compact, refuseOversizedSetup: true, logger);
+
+        (await h.RunAsync("hi")).IsError.Should().BeFalse();
+        (await h.RunAsync("Build the Meta Pre-PG report")).IsError.Should().BeFalse();
+
+        h.Agent.Requests.Should().HaveCount(2);
+        SingleSetupLine(logger).Level.Should().Be(expected);
+    }
+
+    [Theory]
+    [InlineData(CompactionMode.Off, null, true, LogLevel.Warning)]
+    [InlineData(CompactionMode.Warn, null, true, LogLevel.Warning)]
+    [InlineData(CompactionMode.Compact, "1", true, LogLevel.Warning)] // kill switch: the request is not shaped
+    [InlineData(CompactionMode.Compact, null, false, LogLevel.Information)] // no known window: no limit, no share
+    public async Task WhereCompactionDoesNotShapeTheRequest_AnOversizedSetupIsLogged_ButNeverRefused_EvenWithRefusalOn(
+        CompactionMode mode,
+        string? killSwitch,
+        bool windowKnown,
+        LogLevel expected
+    )
+    {
+        // ~200k tokens: over even the usable window, which is the only limit these modes have.
+        var logger = new CapturingLogger<MultiTurnAgentLoop>();
+        await using var h = SetupGuardHarness(
+            800_000,
+            mode,
+            refuseOversizedSetup: true,
+            logger,
+            killSwitch,
+            windowKnown
+        );
+
+        var completed = await h.RunAsync("hi");
+
+        completed.IsError.Should().BeFalse(Describe(h, completed));
+        h.Agent.Requests.Should().ContainSingle();
+        SingleSetupLine(logger).Level.Should().Be(expected);
+    }
+
     private static string Describe(Harness h, RunCompletedMessage completed) =>
         $"{completed.ErrorMessage}; decisions {string.Join(", ", h.Decisions.Select(d => $"{d.Decision}/{d.Reason}/{d.Tokens}"))}; {h.Summarizer.Requests.Count} summary calls, {h.Agent.Requests.Count} requests";
 

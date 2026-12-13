@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **LmMultiTurn: the agent loop logs the size of its setup, and can refuse a setup that leaves compaction no room
+  (#1054).** Setup is what every request carries whatever the history: the tool definitions plus the system prompt.
+  Before a request, whenever the setup's size or the window changes, the loop logs it with its share of the window,
+  the setup limit and the 3 largest tools; at Warning above 25% of the window or over the limit, at Information
+  otherwise. Compaction off logs it too. The limit is where compaction stops helping: right after a cut the request is
+  setup, the checkpoint and the minimum tail, so a setup over `CompactRatio × usable − checkpoint cap − minimum tail`
+  (about 69% of a 196k window with an 8k reserve) would compact on every request. New
+  `CompactionOptions.RefuseOversizedSetup` (default false) makes `Compact` mode refuse such a request with
+  `ContextOverflowException` reason `setup_exceeds_window`, before any summary call; the message names the token split
+  and the largest tools. Off, Warn, the kill switch, an unknown window and a provider that owns its session only log.
+  It is off by default because some hosts carry such setups today: a gateway that lists every skill gave one
+  code-review agent a 162k setup (82% of its window).
+
 - **LmMultiTurn: an agent whose store stopped saving its transcript refuses new input instead of queuing rows without
   limit (#1038).** New `MultiTurnAgentBase.MaxUnsavedRows` (default 200, at least 1) is how many transcript rows may
   wait for a store that has stopped answering before new input is refused; a turn already taken can go past it. At

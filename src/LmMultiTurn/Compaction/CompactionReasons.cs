@@ -32,6 +32,13 @@ public static class CompactionReasons
     /// </summary>
     public const string ViewExceedsWindow = "view_exceeds_window";
 
+    /// <summary>
+    ///     Setup alone (the tool definitions and the system prompt every request carries) is so large that the request
+    ///     right after a compaction would already be due for the next one, so the harness refuses the request before any
+    ///     summary call. Raised only when <see cref="CompactionOptions.RefuseOversizedSetup"/> is on.
+    /// </summary>
+    public const string SetupExceedsWindow = "setup_exceeds_window";
+
     /// <summary>The pass was cancelled (the run was stopped or the loop disposed) before the compaction finished.</summary>
     public const string Cancelled = "cancelled";
 
