@@ -219,7 +219,7 @@ public sealed partial class SandboxClient
         using var request = new HttpRequestMessage(method, ResolveRequestUri(relativeUri));
         if (body is not null)
         {
-            request.Content = JsonContent.Create(body, options: SandboxJson.RestOptions);
+            request.Content = body as HttpContent ?? JsonContent.Create(body, options: SandboxJson.RestOptions);
         }
 
         StampAuthHeaders(request);

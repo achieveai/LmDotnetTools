@@ -4,6 +4,8 @@ namespace AchieveAi.LmDotnetTools.Sandbox;
 /// A read-only plugin directory mounted at sandbox creation. A global mount resolves <see cref="Path"/>
 /// under the gateway's PLUGINS_BASE_PATH; an app mount resolves under APP_BASE_PATH. This is mount data,
 /// separate from <see cref="SandboxCreateRequest.PluginSelection"/>.
+/// For an installed private package use origin <c>package</c>, name <c>approved</c>
+/// and the lowercase SHA-256 digest of the uploaded archive as the path.
 /// </summary>
 public sealed class SandboxPluginMount
 {
@@ -43,9 +45,13 @@ public sealed class SandboxPluginMount
         {
             throw new ArgumentException("Plugin mount name must be one safe path segment.", nameof(name));
         }
-        if (origin is not ("global" or "app"))
+        if (origin == "package" && (path.Length != 64 || !path.All(char.IsAsciiHexDigitLower)))
         {
-            throw new ArgumentException("Plugin mount origin must be 'global' or 'app'.", nameof(origin));
+            throw new ArgumentException("Package mounts require a lowercase SHA-256 digest.", nameof(path));
+        }
+        if (origin is not ("global" or "app" or "package"))
+        {
+            throw new ArgumentException("Plugin mount origin must be 'global', 'app' or 'package'.", nameof(origin));
         }
 
         Path = path;
