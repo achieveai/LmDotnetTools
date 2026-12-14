@@ -1,6 +1,6 @@
 {
   "execute": true,
-  "provider": "gpt-6.1-sol",
+  "provider": "gpt-6.2-sol",
   "effort": "xhigh",
   "maxUsd": 15,
   "maxUsdPerDay": 90,
