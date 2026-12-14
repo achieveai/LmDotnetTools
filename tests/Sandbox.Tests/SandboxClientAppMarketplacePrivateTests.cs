@@ -12,6 +12,31 @@ namespace AchieveAi.LmDotnetTools.Sandbox.Tests;
 /// </summary>
 public sealed class SandboxClientAppMarketplacePrivateTests
 {
+    [Fact]
+    public async Task PrivatePackageUploadUsesAppCredentialsAndRejectsAMismatchedDigestLocally()
+    {
+        var (client, handler) = TestSupport.CreateBorrowedClient();
+        var bytes = Encoding.ASCII.GetBytes("private package");
+        var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)).ToLowerInvariant();
+        handler.On(
+            req =>
+                req.Method == HttpMethod.Put && req.RequestUri!.AbsolutePath == $"/api/v1/apps/self/packages/{digest}",
+            req =>
+            {
+                req.Content!.Headers.ContentType!.MediaType.Should().Be("application/x-tar");
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+        );
+        await client.InstallAppPackageAsync(digest, bytes);
+        await Assert.ThrowsAsync<ArgumentException>(() => client.InstallAppPackageAsync(new string('0', 64), bytes));
+        var sent = handler.Requests.Single();
+        sent.SbxAppId.Should().Be("app-1");
+        sent.SbxAppKey.Should().Be(TestSupport.ValidSecret);
+        sent.SessionId.Should().BeNull();
+        sent.Body.Should().Be("private package");
+        Assert.Throws<ArgumentException>(() => new SandboxPluginMount("unknown", "approved", "package"));
+    }
+
     private const string Path = "/api/v1/apps/self/marketplaces";
     private const string AdoUrl = "https://dev.azure.com/acme/plugins/_git/team-plugins.git";
 
