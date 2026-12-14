@@ -1,7 +1,7 @@
 {
   "session": "<gateway-session-guid>",
   "workspace": "<gateway-workspace-guid>",
-  "provider": "claude-haiku-5.5",
+  "provider": "mai-code-2",
   "mode": "code-review-daemon",
   "reasoningEffort": "xhigh",
   "maxAgeHours": 168,
