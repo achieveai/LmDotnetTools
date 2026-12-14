@@ -118,7 +118,11 @@ public class SubAgentIdleReleaseTests : IAsyncLifetime
         // leave it waiting for the rebuilt loop, not end it as if the child were gone. The viewer is on
         // the original loop before the release starts, and the release is held after its dispose until
         // the viewer has decided: no stand-in, no rebuilt loop, only the release's restart signal.
-        var manager = CreateManager(AnsweringProvider());
+        // The rebuilt loop answers only once the viewer is on it: the viewer reaches a replacement after a
+        // thread-pool hop, and a run that ends inside that hop is not replayed live (the viewer is only told
+        // to reload the transcript), so an instant answer would race the hop.
+        var viewerOnRebuiltLoop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var manager = CreateManager(AnsweringProvider(laterAnswersWaitFor: viewerOnRebuiltLoop.Task));
         _ = await SpawnSettledAsync(manager, "task", "watched");
         var decided = new TaskCompletionSource<ObservationContinuation>(
             TaskCreationOptions.RunContinuationsAsynchronously
@@ -134,6 +138,12 @@ public class SubAgentIdleReleaseTests : IAsyncLifetime
             {
                 await foreach (var message in manager.SubscribeToAgentAcrossRestartsAsync("watched", viewing.Token))
                 {
+                    // A replacement's subscription opens with this notice, once it is registered.
+                    if (message is TranscriptSettledMessage)
+                    {
+                        viewerOnRebuiltLoop.TrySetResult();
+                    }
+
                     if (message is TextMessage { Text: "answer 2" })
                     {
                         sawFollowUpAnswer.TrySetResult();
@@ -939,7 +949,13 @@ public class SubAgentIdleReleaseTests : IAsyncLifetime
     }
 
     /// <summary>Answers each request with "answer N", recording what it was sent.</summary>
-    private IStreamingAgent AnsweringProvider()
+    private IStreamingAgent AnsweringProvider() => AnsweringProvider(laterAnswersWaitFor: null);
+
+    /// <summary>
+    /// <see cref="AnsweringProvider()"/>, except that with <paramref name="laterAnswersWaitFor"/> every answer after
+    /// the first waits for it.
+    /// </summary>
+    private IStreamingAgent AnsweringProvider(Task? laterAnswersWaitFor)
     {
         var provider = new Mock<IStreamingAgent>();
         _ = provider
@@ -951,7 +967,7 @@ public class SubAgentIdleReleaseTests : IAsyncLifetime
                 )
             )
             .Returns<IEnumerable<IMessage>, GenerateReplyOptions, CancellationToken>(
-                (messages, _, _) =>
+                (messages, _, ct) =>
                 {
                     int count;
                     lock (_requests)
@@ -960,8 +976,11 @@ public class SubAgentIdleReleaseTests : IAsyncLifetime
                         count = _requests.Count;
                     }
 
+                    var answer = new TextMessage { Text = $"answer {count}", Role = Role.Assistant };
                     return Task.FromResult(
-                        ToAsyncEnumerable(new TextMessage { Text = $"answer {count}", Role = Role.Assistant })
+                        count > 1 && laterAnswersWaitFor is { } gate
+                            ? AnswerAfterAsync(gate, answer, ct)
+                            : ToAsyncEnumerable(answer)
                     );
                 }
             );
@@ -987,13 +1006,17 @@ public class SubAgentIdleReleaseTests : IAsyncLifetime
         return provider.Object;
     }
 
+    private static IAsyncEnumerable<IMessage> AnswerAfterAsync(Task mayAnswer, CancellationToken ct) =>
+        AnswerAfterAsync(mayAnswer, new TextMessage { Text = "late answer", Role = Role.Assistant }, ct);
+
     private static async IAsyncEnumerable<IMessage> AnswerAfterAsync(
         Task mayAnswer,
+        IMessage answer,
         [EnumeratorCancellation] CancellationToken ct
     )
     {
         await mayAnswer.WaitAsync(ct);
-        yield return new TextMessage { Text = "late answer", Role = Role.Assistant };
+        yield return answer;
     }
 
     /// <summary>

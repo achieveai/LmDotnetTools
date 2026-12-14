@@ -672,9 +672,11 @@ public sealed class MultiTurnAgentLoop
                     ToolSchemaTokens = () => ToolSchemaTokens,
                     RefreshToolSchemaTokens = () =>
                         ToolSchemaTokens = CompactionTokenEstimate.EstimateToolSchemas(_toolContracts()),
+                    // What ToolCallInjectionMiddleware sends: the registry's tools, then the request options' own.
                     ToolSchemaSizes = () =>
                         [
                             .. _toolContracts()
+                                .Concat(DefaultOptions.Functions ?? [])
                                 .Select(c =>
                                     KeyValuePair.Create(c.Name, CompactionTokenEstimate.EstimateToolSchema(c))
                                 ),
@@ -2155,6 +2157,12 @@ public sealed class MultiTurnAgentLoop
             IAsyncEnumerable<IMessage> stream;
             try
             {
+                // No policy here, but the setup gate still holds: setup can have grown since the last turn was let through.
+                if (_compaction?.CheckSetup(_compaction.MayRefuseSetup) is { } setupRefusal)
+                {
+                    throw setupRefusal;
+                }
+
                 stream = await GenerateObservingRetriesAsync(messagesToSend, options, runId, wrapUpGenerationId, ct);
             }
             catch (Exception ex) when (!IsRunCancellation(ex, ct))
