@@ -33,6 +33,9 @@ internal sealed class RecordingLifecyclePublisher : ILifecyclePublisher
     /// <summary>The event types in publication order — usually the whole assertion.</summary>
     public IReadOnlyList<string> EventTypes => [.. Events.Select(e => e.EventType)];
 
+    /// <summary>Called with each event once it is kept, on the publisher's own thread: a test's hook into a moment.</summary>
+    public Action<LifecycleEventEnvelope>? OnPublished { get; set; }
+
     public ValueTask PublishAsync(LifecycleEventEnvelope envelope, CancellationToken ct = default)
     {
         lock (_gate)
@@ -40,6 +43,7 @@ internal sealed class RecordingLifecyclePublisher : ILifecyclePublisher
             _events.Add(envelope);
         }
 
+        OnPublished?.Invoke(envelope);
         return ValueTask.CompletedTask;
     }
 

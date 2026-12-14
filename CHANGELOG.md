@@ -10,7 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **LmMultiTurn: the agent loop logs the size of its setup, and can refuse a setup that leaves compaction no room
   (#1054).** Setup is what every request carries whatever the history: the tool definitions (the registry's and the
   request options' own) plus the system prompt. It is measured afresh before every request, so a sub-agent template
-  registered mid-session or a tool a checkpoint hook changed counts at once. Whenever the setup's size, the window or
+  registered mid-session or a tool a checkpoint hook changed counts at once, and the request carries exactly the tools
+  measured: a template registered after the check goes out with the next request, after that request's check. Whenever the setup's size, the window or
   the limit changes, the loop logs it with its share of the window, the setup limit and the 3 largest tools; at Warning
   above 25% of the window or over the limit, at Information otherwise. A loop with a `CompactionSetup` in mode `Off`
   logs it too. The limit is where compaction stops helping: right after a cut the request is setup, the checkpoint and
@@ -18,8 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reserve` or `CompactRatio × usable`, whichever is lower) would compact on every request; that is about 69% of a 196k
   window with an 8k reserve. New `CompactionOptions.RefuseOversizedSetup` (default false) makes `Compact` mode refuse
   such a request with `ContextOverflowException` reason `setup_exceeds_window`, before any summary call; the message
-  names the token split and the largest tools. The check runs before the policy, again after a compaction (a checkpoint
-  hook can grow a tool), and before the turn-cap wrap-up, whose refusal closes the run on its fallback message. Off,
+  names the token split and the largest tools. The check runs before the policy, again after each compaction, the fit
+  check's re-cut included (a checkpoint hook can grow a tool), and before the turn-cap wrap-up, whose refusal closes the run on its fallback message. Off,
   Warn, Shadow, the kill switch, an unknown window and a provider that owns its session only log. It is off by default
   because some hosts carry such setups today: a gateway that lists every skill gave one code-review agent a 162k setup
   (82% of its window). Before turning it on for a host, check that the host shows `setup_exceeds_window` to its user

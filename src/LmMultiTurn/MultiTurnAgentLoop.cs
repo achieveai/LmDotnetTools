@@ -287,6 +287,11 @@ public sealed class MultiTurnAgentLoop
     // checkpoint hook that changed a tool can have ToolSchemaTokens re-estimated. Replaced with the stack.
     private Func<IEnumerable<FunctionContract>> _toolContracts = () => [];
 
+    // The registry tools the last setup check measured, which the next request carries instead of the live catalog: a
+    // template registered between the check and the send would otherwise go out unmeasured. Cleared once that request
+    // is sent and at a reconfiguration; null means the request reads the live catalog, as it does with no compaction.
+    private IReadOnlyList<FunctionContract>? _checkedTools;
+
     // Drained input held across Stop/Run until it reaches history: MultiTurnAgentBase.RetainInputs.
     private int PendingWorkInputCount => PendingInputCount + RetainedInputCount;
 
@@ -672,15 +677,21 @@ public sealed class MultiTurnAgentLoop
                     ToolSchemaTokens = () => ToolSchemaTokens,
                     RefreshToolSchemaTokens = () =>
                         ToolSchemaTokens = CompactionTokenEstimate.EstimateToolSchemas(_toolContracts()),
-                    // What ToolCallInjectionMiddleware sends: the registry's tools, then the request options' own.
-                    ToolSchemaSizes = () =>
+                    // What ToolCallInjectionMiddleware sends: the registry's tools, then the request options' own. The
+                    // registry's are pinned as measured, and the middleware sends the pinned list (_checkedTools).
+                    PinSentTools = () =>
+                    {
+                        IReadOnlyList<FunctionContract> registryTools = [.. _toolContracts()];
+                        Volatile.Write(ref _checkedTools, registryTools);
+                        return
                         [
-                            .. _toolContracts()
+                            .. registryTools
                                 .Concat(DefaultOptions.Functions ?? [])
                                 .Select(c =>
                                     KeyValuePair.Create(c.Name, CompactionTokenEstimate.EstimateToolSchema(c))
                                 ),
-                        ],
+                        ];
+                    },
                     Lifecycle = Lifecycle,
                     // Bounded like run completion's wait: a held row must not stall the next turn's compaction.
                     WaitForIssuedSaves = ct => WaitForIssuedSavesWithinBudgetAsync(runId: null, ct),
@@ -836,15 +847,18 @@ public sealed class MultiTurnAgentLoop
         ILoggerFactory? loggerFactory
     )
     {
-        // Build tool call components from registry
-        var (toolCallMiddleware, finalHandlers) = functionRegistry.BuildToolCallComponents(name: "MultiTurnAgentTools");
+        // Build tool call components from registry: what FunctionRegistry.BuildToolCallComponents builds, except that a
+        // request whose tools a setup check measured carries the measured list (_checkedTools).
+        var (registeredContracts, finalHandlers) = functionRegistry.Build();
+        var toolCallMiddleware = new ToolCallInjectionMiddleware(
+            () => Volatile.Read(ref _checkedTools) ?? functionRegistry.BuildContracts(),
+            name: "MultiTurnAgentTools"
+        );
 
         // Snapshot which tools declare a required parameter so the dispatch guard in
         // ExecuteToolCallAsync can reject an empty/truncated argument payload for a tool that needs
         // args (e.g. Write/Bash) while still letting a genuinely parameterless tool run with empty
-        // args. Sourced from the same registry the handlers came from, so names line up with
-        // _toolHandlers (Build() applies the same collision-renaming BuildToolCallComponents does).
-        var (registeredContracts, _) = functionRegistry.Build();
+        // args. Sourced from the same Build() the handlers came from, so names line up with _toolHandlers.
         var functionsRequiringArgs = new HashSet<string>(
             registeredContracts.Where(c => c.Parameters?.Any(p => p.IsRequired) == true).Select(c => c.Name),
             StringComparer.Ordinal
@@ -1096,6 +1110,7 @@ public sealed class MultiTurnAgentLoop
         _functionsRequiringArgs = stack.FunctionsRequiringArgs;
         ToolSchemaTokens = stack.ToolSchemaTokens;
         _toolContracts = stack.ToolContracts;
+        Volatile.Write(ref _checkedTools, null);
         _deferredTools = stack.DeferredTools;
         SubAgentTools = subAgentTools;
 
@@ -3184,9 +3199,17 @@ public sealed class MultiTurnAgentLoop
         void OnRetry(HttpRetryNotice notice) => PublishProviderRetryFrame(notice, runId, generationId);
 
         IAsyncEnumerable<IMessage> stream;
-        using (HttpRetryScope.Begin(OnRetry))
+        try
         {
-            stream = await _agent.GenerateReplyStreamingAsync(messagesToSend, options, ct);
+            using (HttpRetryScope.Begin(OnRetry))
+            {
+                stream = await _agent.GenerateReplyStreamingAsync(messagesToSend, options, ct);
+            }
+        }
+        finally
+        {
+            // The tool middleware has read the pinned list by now; the next request pins its own at its check.
+            Volatile.Write(ref _checkedTools, null);
         }
 
         return HttpRetryScope.Observe(stream, OnRetry, ct);

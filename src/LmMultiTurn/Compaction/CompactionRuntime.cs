@@ -64,9 +64,11 @@ internal sealed record CompactionRuntimeHost
     /// <summary>
     ///     Every tool the next request carries, by name, with its estimated tokens: the registry's and the request
     ///     options' own. Estimated afresh at each setup check, so a tool that grew since <see cref="ToolSchemaTokens" />
-    ///     was last estimated (a sub-agent registered, a hook that changed a tool) still counts.
+    ///     was last estimated (a sub-agent registered, a hook that changed a tool) still counts. The host pins the list
+    ///     it measured here and the next request carries exactly that list: a tool registered after the check waits for
+    ///     the following request and its check.
     /// </summary>
-    public Func<IReadOnlyList<KeyValuePair<string, long>>> ToolSchemaSizes { get; init; } = () => [];
+    public Func<IReadOnlyList<KeyValuePair<string, long>>> PinSentTools { get; init; } = () => [];
 
     /// <summary>Records the summary pass's usage under the compaction execution kind.</summary>
     public Action<UsageMessage, string, string?>? RecordSummaryUsage { get; init; }
@@ -967,11 +969,17 @@ internal sealed class CompactionRuntime
             }
 
             // The smallest request each trigger fires at, by the policy's own comparisons (CompactionPolicy rows 4 and 6).
+            // The economic row divides where this multiplies, so the product's rounding is settled by the row's predicate.
             var hard = (long)Math.Ceiling(window * Options.HardRatio) - ReserveTokens;
             var economic = (long)Math.Ceiling(Options.CompactRatio * usable);
-            if ((double)(economic - 1) / usable >= Options.CompactRatio)
+            while ((double)(economic - 1) / usable >= Options.CompactRatio)
             {
                 economic--;
+            }
+
+            while ((double)economic / usable < Options.CompactRatio)
+            {
+                economic++;
             }
 
             return Math.Min(hard, economic)
@@ -991,6 +999,9 @@ internal sealed class CompactionRuntime
 
     private (long Setup, long? Window, long? Limit)? _loggedSetup;
 
+    // The tool definitions the last setup check counted: the registry's and the request options' own, estimated afresh.
+    private long _checkedToolTokens;
+
     /// <summary>
     ///     Logs the setup's size whenever it or the window changes, as a warning above <see cref="SetupWarnShare" /> of the window or
     ///     over <see cref="SetupLimitTokens" />. Returns a <see cref="CompactionReasons.SetupExceedsWindow" /> refusal
@@ -998,8 +1009,9 @@ internal sealed class CompactionRuntime
     /// </summary>
     internal ContextOverflowException? CheckSetup(bool mayRefuse)
     {
-        var sizes = _host.ToolSchemaSizes();
+        var sizes = _host.PinSentTools();
         var tools = sizes.Sum(t => t.Value);
+        _checkedToolTokens = tools;
         var system = SystemPromptTokens;
         var setup = tools + system;
         var window = WindowTokens;
@@ -1605,6 +1617,23 @@ internal sealed class CompactionRuntime
                         .ConfigureAwait(false);
                 }
             }
+
+            // A re-cut activates a checkpoint as well, and its hook may grow a tool just as the policy's may. Checked once the
+            // ladder is done: no step after it spends anything.
+            if (CheckSetup(MayRefuseSetup) is { } recutSetup)
+            {
+                return await RefuseSetupAsync(
+                        runId,
+                        generationId,
+                        ordinal,
+                        sentTokens,
+                        (replacement ?? view).Count,
+                        replacement,
+                        recutSetup,
+                        ct
+                    )
+                    .ConfigureAwait(false);
+            }
         }
 
         if (
@@ -1683,6 +1712,9 @@ internal sealed class CompactionRuntime
         CancellationToken ct
     )
     {
+        // The request estimate counts the tool definitions as last cached, without the request options' own. The check
+        // counted all of them afresh, so its count stands in for the cached one: setup is counted once, as checked.
+        tokens += _checkedToolTokens - _host.ToolSchemaTokens();
         var refused = new CompactionDecision
         {
             Decision = CompactionDecisionKinds.Failed,
