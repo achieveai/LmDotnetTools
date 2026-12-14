@@ -6993,6 +6993,7 @@ public sealed class ReviewdRunnerTests
             .Contain("post the same text yourself with the route above")
             .And.Contain("Never end the run to ask which publisher to use")
             .And.Contain("Record every comment/reply this run posts, and only those")
+            .And.Contain("Use exactly these key names and one flat comments entry per posted comment")
             .And.Contain("(publication_receipts-<that head>-recovered.json), never in publication_receipts.json");
 
     [Fact]

@@ -555,6 +555,201 @@ public sealed class ReviewdSummaryReplyTests : IDisposable
         revision.Should().AllBeEquivalentTo(true, "verify reads every receipt with the prepared revision");
     }
 
+    // The rules verify reads a GitHub receipt with, in publication_comments' order: stamp, shape, then read back.
+    private static readonly string[] ReceiptRules =
+    [
+        "GITHUB_COMMENTS",
+        "github_belongs",
+        "github_reply_wrapper",
+        "same_text",
+        "github_verify",
+        "read_receipt",
+        "stamp_receipt",
+        "RECEIPT_ALIASES",
+        "receipt_schema",
+        "receipt_entry",
+        "receipt_comments",
+    ];
+
+    private static JsonObject ReceiptFile(params JsonObject[] comments) =>
+        new()
+        {
+            ["publication_receipts.json"] = new JsonObject
+            {
+                ["prId"] = "17",
+                ["headSha"] = new string('h', 40),
+                ["mergeSha"] = new string('m', 40),
+                ["comments"] = new JsonArray([.. comments]),
+            }.ToJsonString(),
+        };
+
+    [SkippableFact]
+    public async Task Verify_reads_a_github_receipt_written_with_type_id_and_body()
+    {
+        // LmDotnetTools #1055 rounds 2 and 3: the publisher recorded each comment as GitHub names its fields (type,
+        // id, body), verify read commentType, commentId and content, and refused the posted review on every requeue.
+        var python = await FindPythonAsync();
+        Skip.If(python is null, "no Python interpreter on PATH, so the sandbox's verify rule cannot be run");
+        static JsonObject Aliased(string type, int id, string kind, string body) =>
+            new()
+            {
+                ["type"] = type,
+                ["id"] = id,
+                ["kind"] = kind,
+                ["body"] = body,
+            };
+        var live = new JsonObject
+        {
+            ["issues/comments/1"] = new JsonObject
+            {
+                ["id"] = 1,
+                ["body"] = "summary",
+                ["issue_url"] = "https://api.github.com/repos/o/r/issues/17",
+            },
+            ["pulls/comments/600"] = new JsonObject
+            {
+                ["id"] = 600,
+                ["body"] = "finding",
+                ["pull_request_url"] = "https://api.github.com/repos/o/r/pulls/17",
+                ["pull_request_review_id"] = 500,
+            },
+        };
+        // ids are the comments verify must return, or null when it must refuse the receipt.
+        JsonObject Case(JsonObject files, int[]? ids, params int[] baseline) =>
+            new()
+            {
+                ["files"] = files,
+                ["live"] = live.DeepClone(),
+                ["baseline"] = new JsonArray([.. baseline.Select(id => (JsonNode)new JsonArray("issue_comment", id))]),
+                ["ids"] = ids is null ? null : new JsonArray([.. ids.Select(id => (JsonNode)id)]),
+            };
+        var cases = new JsonArray(
+            // The #1055 receipt: a summary, and an inline finding with the empty review that wraps it.
+            Case(
+                ReceiptFile(
+                    Aliased("issue_comment", 1, "summary", "summary"),
+                    Aliased("review", 500, "inline", ""),
+                    Aliased("review_comment", 600, "inline", "finding")
+                ),
+                [1, 600]
+            ),
+            // The recorded body is still what verify compares with GitHub's read-back.
+            Case(ReceiptFile(Aliased("issue_comment", 1, "summary", "a summary GitHub does not hold")), null),
+            // And an aliased comment that was on the PR before this round is still refused.
+            Case(ReceiptFile(Aliased("issue_comment", 1, "summary", "summary")), null, 1),
+            // An alias never overrides the key it stands for: commentId 1 is read, not id 99.
+            Case(
+                ReceiptFile(
+                    new JsonObject
+                    {
+                        ["commentType"] = "issue_comment",
+                        ["commentId"] = 1,
+                        ["id"] = 99,
+                        ["kind"] = "summary",
+                        ["body"] = "summary",
+                    }
+                ),
+                [1]
+            )
+        );
+        var head = new string('h', 40);
+        var merge = new string('m', 40);
+        var verify =
+            $"github_verify(receipt_comments(stamp_receipt(c['files'].__getitem__, 17, '{head}', '{merge}'), True), "
+            + "c['live'].get, c['baseline'])";
+
+        var results = await RunAsync(
+            python!,
+            ReceiptRules,
+            $"passes(lambda: {verify}) and (c['ids'] is None or [v['commentId'] for v in {verify}] == c['ids'])",
+            cases.ToJsonString()
+        );
+
+        results
+            .Should()
+            .Equal([true, false, false, true], "aliases are read as the keys they stand for, and only that");
+    }
+
+    [SkippableFact]
+    public async Task Verify_names_the_receipt_schema_when_a_receipt_has_another_shape()
+    {
+        // SandboxedOstoolsMcpServer #436 nested its receipt (review, summary, summary_reply, inline_comments) with no
+        // comments list, and verify said only that it had no posted summary. A refusal now says what to write.
+        var python = await FindPythonAsync();
+        Skip.If(python is null, "no Python interpreter on PATH, so the sandbox's verify rule cannot be run");
+        static JsonObject Case(JsonObject receipt, bool github, params string[] says) =>
+            new()
+            {
+                ["receipt"] = receipt,
+                ["github"] = github,
+                ["says"] = new JsonArray([.. says.Select(text => (JsonNode)text)]),
+            };
+        var nested = new JsonObject
+        {
+            ["prId"] = "17",
+            ["headSha"] = new string('h', 40),
+            ["mergeSha"] = new string('m', 40),
+            ["review"] = new JsonObject { ["id"] = 500, ["body"] = "" },
+            ["summary"] = new JsonObject { ["id"] = 1, ["body"] = "summary" },
+            ["summary_reply"] = new JsonObject { ["id"] = 2, ["body"] = "reply" },
+            ["inline_comments"] = new JsonArray(new JsonObject { ["id"] = 600, ["body"] = "finding" }),
+        };
+        static JsonObject Flat(params JsonObject[] comments) => new() { ["comments"] = new JsonArray([.. comments]) };
+        var cases = new JsonArray(
+            // The #436 receipt names the keys it has and the schema to write instead.
+            Case(
+                nested.DeepClone().AsObject(),
+                true,
+                "publication_receipts.json has no comments list",
+                "headSha, inline_comments, mergeSha, prId, review, summary, summary_reply",
+                "\"comments\": [{\"commentType\": \"issue_comment|review|review_comment\", \"commentId\": <int>"
+            ),
+            // On Azure DevOps the schema names threadId.
+            Case(nested.DeepClone().AsObject(), false, "has no comments list", "\"comments\": [{\"threadId\": <int>"),
+            // A flat entry without a key verify reads is named, by its place and the key, instead of as invalid IDs.
+            Case(
+                Flat(
+                    new JsonObject
+                    {
+                        ["commentType"] = "issue_comment",
+                        ["commentId"] = 1,
+                        ["kind"] = "summary",
+                        ["content"] = "summary",
+                    },
+                    new JsonObject { ["id"] = 600, ["body"] = "finding" }
+                ),
+                true,
+                "publication_receipts.json comment 2 has no commentType.",
+                "\"commentType\": \"issue_comment|review|review_comment\""
+            ),
+            // GitHub's names are not read on Azure DevOps, where id could be a thread's or a comment's.
+            Case(
+                Flat(
+                    new JsonObject
+                    {
+                        ["threadId"] = 3,
+                        ["id"] = 1,
+                        ["body"] = "summary",
+                    }
+                ),
+                false,
+                "comment 1 has no commentId, content."
+            ),
+            // An empty list still means nothing was posted.
+            Case(Flat(), true, "Publication receipt must include a posted summary.")
+        );
+
+        var results = await RunAsync(
+            python!,
+            ReceiptRules,
+            "says(lambda: receipt_comments(stamp_receipt(lambda name: json.dumps(c['receipt']), 17, 'h', 'm'), "
+                + "c['github']), c['says'])",
+            cases.ToJsonString()
+        );
+
+        results.Should().AllBeEquivalentTo(true, "each refusal says what to fix");
+    }
+
     public void Dispose()
     {
         ReviewdSqlitePools.Clear(_database);
@@ -596,7 +791,8 @@ public sealed class ReviewdSummaryReplyTests : IDisposable
     /// <summary>
     ///     Lifts the named top-level functions and assignments out of the embedded sandbox script and evaluates
     ///     <paramref name="expression" /> for each case as <c>c</c>. <c>passes(f)</c> is true unless <c>f()</c> raises
-    ///     ReviewError; the script's <c>pr</c> is 17.
+    ///     ReviewError; <c>says(f, parts)</c> is true when it raises one whose message holds every part. The script's
+    ///     <c>pr</c> is 17.
     /// </summary>
     internal static async Task<bool[]> RunAsync(string python, string[] names, string expression, string cases)
     {
@@ -635,8 +831,14 @@ public sealed class ReviewdSummaryReplyTests : IDisposable
                         return True
                     except ReviewError:
                         return False
+                def says(call, parts):
+                    try:
+                        call()
+                    except ReviewError as error:
+                        return all(part in str(error) for part in parts)
+                    return False
                 scope = {'pr': 17, 'datetime': datetime, 'hashlib': hashlib, 'json': json, 're': re,
-                         'ReviewError': ReviewError, 'passes': passes, 'refuses': refuses}
+                         'ReviewError': ReviewError, 'passes': passes, 'refuses': refuses, 'says': says}
                 exec(compile(ast.Module(lifted, []), 'rules', 'exec'), scope)
                 call = eval('lambda c: ' + expression, scope)
                 cases = json.loads(sys.stdin.read())

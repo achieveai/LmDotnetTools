@@ -1841,6 +1841,7 @@ internal static class ReviewRunner
                 ]}; newer pushes get their own review." Never bypass tool, auth, publication or network denials.
                 Save {directory}/publication_receipts.json with this schema:
                 {publicationSchema}
+                Use exactly these key names and one flat comments entry per posted comment, whichever agent writes the file; verify refuses any other nesting.
                 Record every comment/reply this run posts, and only those: verify rejects any comment that was on the PR before this run, an earlier round's included. Keep an earlier round's unrecorded receipts in a separate file in the same folder (publication_receipts-<that head>-recovered.json), never in publication_receipts.json. Record this round's summary as kind summary, even when posted as a reply in an existing summary thread. Do not edit source, commit, push, merge, or complete the PR. Coordinator retains artifacts afterward.
                 """;
             if (shadow)
