@@ -1,0 +1,12 @@
+{
+  "execute": true,
+  "provider": "gpt-6.1-sol",
+  "effort": "xhigh",
+  "maxUsd": 15,
+  "maxUsdPerDay": 90,
+  "avgUsdTarget": 8,
+  "maxAgeDays": 7,
+  "close": true,
+  "store": "<path of the AchieveAiReviews store, e.g. B:/sandbox-workspaces/workspaces/<workspace>/achieveai-reviews>",
+  "closeLimit": 30
+}

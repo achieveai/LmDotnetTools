@@ -66,13 +66,20 @@ internal static class JudgeBatch
         /// </summary>
         public string? WouldPostPromptSha256 { get; init; }
 
-        /// <summary>Whether <paramref name="identity"/> names this batch's prompt: the template and any would-post section.</summary>
+        /// <summary>The GitHub prompt section a GitHub PR's judgment adds to the template, matched the same way.</summary>
+        public string? GithubPromptSha256 { get; init; }
+
+        /// <summary>
+        ///     Whether <paramref name="identity"/> names this batch's prompt: the template and any would-post or GitHub
+        ///     section.
+        /// </summary>
         public bool SamePrompt(JsonNode? identity) =>
             identity?["promptTemplateSha256"]?.GetValue<string>() == PromptSha256
             && (
                 identity["wouldPostPromptSha256"]?.GetValue<string>() is not { } wouldPost
                 || wouldPost == WouldPostPromptSha256
-            );
+            )
+            && (identity["githubPromptSha256"]?.GetValue<string>() is not { } github || github == GithubPromptSha256);
     }
 
     /// <summary>
@@ -231,6 +238,7 @@ internal static class JudgeBatch
         {
             ReadOnlySession = session => ReadOnlySessions.IsMarked(tokenStore.Value, session),
             WouldPostPromptSha256 = await JudgeRunner.EmbeddedWouldPostPromptSha256Async(ct),
+            GithubPromptSha256 = await JudgeRunner.EmbeddedGithubPromptSha256Async(ct),
         };
         var limit = options.GetCount("limit") ?? int.MaxValue;
         var stopFile = options.Get("stop-file");
@@ -294,8 +302,8 @@ internal static class JudgeBatch
                 case Outcome.AdoChanged:
                     (exit, status, cause) = (
                         JudgeRunner.AdoChangedExitCode,
-                        $"paused: {pick.Pr.Label} changed on ADO while it was judged; check it by hand",
-                        "a PR changed on ADO while it was judged"
+                        $"paused: {pick.Pr.Label} changed on {HostOf(pick.Pr.Repository)} while it was judged; check it by hand",
+                        $"a PR changed on {HostOf(pick.Pr.Repository)} while it was judged"
                     );
                     break;
                 case Outcome.InFlight:
@@ -828,7 +836,8 @@ internal static class JudgeBatch
                                     + "sub-agents settle, then judge run --rejudge to judge it again",
                             "failed" => $"last judgment failed {NotRetried}",
                             "failed-no-output" => $"last judgment failed with no output {NotRetried}",
-                            _ => "last judgment stopped because the PR changed on ADO while it was judged",
+                            _ =>
+                                $"last judgment stopped because the PR changed on {HostOf(latest["repository"]?.GetValue<string>())} while it was judged",
                         }
                     )
                 );
@@ -918,11 +927,6 @@ internal static class JudgeBatch
                 continue;
             }
             var repo = PrCommands.ParseRepo(repository);
-            if (repo.Provider == "github")
-            {
-                Count(scan, "unsupported");
-                continue;
-            }
             // The judge refuses a review with no verified artifact commit; picking it would only fail every run.
             if (artifactCommit is not { Length: 40 })
             {
@@ -1429,6 +1433,10 @@ internal static class JudgeBatch
             _ => wait,
         };
 
+    // Where a PR lives, for words about a change to it: GitHub for owner/repo, else ADO.
+    private static string HostOf(string? repository) =>
+        repository is not null && PrCommands.ParseRepo(repository).Provider == "github" ? "GitHub" : "ADO";
+
     // Receipt stages in plain words for the markdown; the JSON keeps the stage codes.
     internal static string StageWords(string? stage) =>
         stage switch
@@ -1439,7 +1447,7 @@ internal static class JudgeBatch
             "failed" => "failed",
             "failed-no-output" => "failed with no output",
             "failed-precondition" => "could not start",
-            "ado-changed" => "stopped because the PR changed on ADO",
+            "ado-changed" => "stopped because the PR changed while it was judged",
             "inputs-written" => "the inputs step",
             "thread-created" => "the judge setup step",
             "send-pending" => "the sending step",
@@ -1464,7 +1472,7 @@ internal static class JudgeBatch
             nameof(Outcome.Done) => "done",
             nameof(Outcome.Failed) => $"failed {Details}",
             nameof(Outcome.InFlight) => "still running; it resumes next run",
-            nameof(Outcome.AdoChanged) => "stopped because the PR changed on ADO",
+            nameof(Outcome.AdoChanged) => "stopped because the PR changed while it was judged",
             nameof(Outcome.NotCompleted) => "skipped because the PR is not completed",
             nameof(Outcome.Refused) => "not resumed (see Needs you)",
             _ => outcome ?? "?",
@@ -1487,7 +1495,6 @@ internal static class JudgeBatch
         ("shadow", "shadow review (its target's session is not read-only)"),
         ("review-not-verified", "review not verified"),
         ("other-workspace", "in another workspace"),
-        ("unsupported", "on GitHub (not supported)"),
         ("no-artifact-commit", "review has no verified artifact commit"),
     ];
 
