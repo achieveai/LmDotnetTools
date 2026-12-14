@@ -2170,7 +2170,17 @@ try
 
                             sandboxToolContracts.Add(contract);
                             return false;
-                        }
+                        },
+                        // A gateway that lists no tools is not ready (e.g. 503 session_sources_warming while a
+                        // reloaded session restores its skills). The tool list is frozen at build and sub-agents
+                        // inherit it, so refuse the build with a retryable 503 rather than pool a tool-less agent.
+                        emptyListing: () =>
+                            new SandboxSessionUnavailableException(
+                                sandboxSession!.WorkspaceId,
+                                StatusCodes.Status503ServiceUnavailable,
+                                $"Sandbox session '{sandboxSession.SessionId}' listed no tools; its tools are not "
+                                    + "ready yet. Retry shortly."
+                            )
                     );
 
                     if (sandboxClients.Count > 0)
@@ -6600,6 +6610,11 @@ public partial class Program
     ///     Offered each selected tool with its final (decorated) handler before registration; a tool it takes
     ///     (returns true) is not added to <paramref name="registry"/>. Null registers every selected tool.
     /// </param>
+    /// <param name="emptyListing">
+    ///     When set, a server that lists no tools at all (before any filtering) throws this exception instead of
+    ///     registering none. A failed <c>tools/list</c> reads the same: <c>McpClientFunctionProvider</c>
+    ///     logs the failure and lists nothing. Null keeps the empty registration.
+    /// </param>
     private static List<McpClient> ConnectFilteredHttpMcpClient(
         FunctionRegistry registry,
         string name,
@@ -6613,11 +6628,13 @@ public partial class Program
         McpClient? existingClient = null,
         Func<FunctionContract, ToolHandler, ToolHandler>? namedHandlerDecorator = null,
         Func<string?>? agentIdResolver = null,
-        Func<FunctionContract, ToolHandler, bool>? contractSink = null
+        Func<FunctionContract, ToolHandler, bool>? contractSink = null,
+        Func<Exception>? emptyListing = null
     )
     {
         var createdClients = new List<McpClient>();
         var logger = loggerFactory.CreateLogger<Program>();
+        Exception? emptyListingFailure = null;
         try
         {
             // See ConnectHttpMcpClient: an existing client is registered from, not reconnected.
@@ -6628,10 +6645,22 @@ public partial class Program
             var mcpClients = new Dictionary<string, McpClient> { [name] = client };
             var scratch = new FunctionRegistry();
             _ = scratch
-                .AddMcpClientsAsync(mcpClients, name, omitServerPrefix: omitServerPrefix)
+                .AddMcpClientsAsync(
+                    mcpClients,
+                    name,
+                    loggerFactory.CreateLogger<AchieveAi.LmDotnetTools.McpMiddleware.McpClientFunctionProvider>(),
+                    omitServerPrefix: omitServerPrefix
+                )
                 .GetAwaiter()
                 .GetResult();
             var (contracts, handlers) = scratch.Build();
+            if (emptyListing is not null && !contracts.Any())
+            {
+                emptyListingFailure = emptyListing();
+                throw emptyListingFailure;
+            }
+
+            var selectedCount = 0;
             foreach (var contract in contracts)
             {
                 if (
@@ -6641,6 +6670,7 @@ public partial class Program
                 )
                 {
                     var wrapped = handlerDecorator(namedHandlerDecorator?.Invoke(contract, handler) ?? handler);
+                    selectedCount++;
                     // A sink that takes a tool serves it itself; everything else registers as always.
                     if (contractSink?.Invoke(contract, wrapped) != true)
                     {
@@ -6650,19 +6680,23 @@ public partial class Program
             }
 
             logger.LogInformation(
-                "{Verb} MCP server '{Name}' at {Endpoint}, filtered to {ToolNames}",
+                "{Verb} MCP server '{Name}' at {Endpoint}: {ListedCount} tools listed, {SelectedCount} selected by "
+                    + "{ToolNames}",
                 existingClient is null ? "Connected to" : "Reused the connection to",
                 name,
                 endpoint,
+                contracts.Count(),
+                selectedCount,
                 toolNames is null ? "all workspace tools except Browser" : string.Join(", ", toolNames)
             );
         }
         catch (Exception ex)
         {
-            if (namedHandlerDecorator is not null)
+            if (namedHandlerDecorator is not null || ReferenceEquals(ex, emptyListingFailure))
             {
                 // Explicit cwd is a contract, not an optional tool connection. Never build a model
-                // agent with missing/partially decorated sandbox tools after a registration failure.
+                // agent with missing/partially decorated sandbox tools after a registration failure,
+                // nor with none at all when the caller asked for a refusal on an empty listing.
                 if (existingClient is null)
                 {
                     foreach (var client in createdClients)
