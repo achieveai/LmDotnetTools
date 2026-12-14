@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using AchieveAi.LmDotnetTools.LmCore.Agents;
 using AchieveAi.LmDotnetTools.LmCore.Core;
@@ -59,6 +60,15 @@ internal sealed record CompactionRuntimeHost
 
     /// <summary>Re-estimates <see cref="ToolSchemaTokens" /> from the tools the next request will carry.</summary>
     public Action RefreshToolSchemaTokens { get; init; } = () => { };
+
+    /// <summary>
+    ///     Every tool the next request carries, by name, with its estimated tokens: the registry's and the request
+    ///     options' own. Estimated afresh at each setup check, so a tool that grew since <see cref="ToolSchemaTokens" />
+    ///     was last estimated (a sub-agent registered, a hook that changed a tool) still counts. The host pins the list
+    ///     it measured here and the next request carries exactly that list: a tool registered after the check waits for
+    ///     the following request and its check.
+    /// </summary>
+    public Func<IReadOnlyList<KeyValuePair<string, long>>> PinSentTools { get; init; } = () => [];
 
     /// <summary>Records the summary pass's usage under the compaction execution kind.</summary>
     public Action<UsageMessage, string, string?>? RecordSummaryUsage { get; init; }
@@ -921,6 +931,139 @@ internal sealed class CompactionRuntime
     /// <summary><c>window − reserve</c>, or null when the window is unknown or smaller than the reserve.</summary>
     public long? UsableTokens => WindowTokens is { } w && w - ReserveTokens > 0 ? w - ReserveTokens : null;
 
+    /// <summary>A setup larger than this share of the window is logged as a warning.</summary>
+    internal const double SetupWarnShare = 0.25;
+
+    /// <summary>
+    ///     Tokens every request carries whatever compaction does: the tool definitions plus the system prompt. No cut
+    ///     shrinks them, so a cut's tail gets only what is left of the target.
+    /// </summary>
+    internal long SetupTokens => _host.ToolSchemaTokens() + SystemPromptTokens;
+
+    private long SystemPromptTokens =>
+        _host.SystemPrompt is { } system ? CompactionTokenEstimate.PerMessageOverhead + _text(system) : 0;
+
+    /// <summary>
+    ///     The largest setup compaction can work with, or null when the window is unknown. Right after a cut the request
+    ///     is setup, the checkpoint envelope and at least the minimum tail; when that is already due for a compaction,
+    ///     every request compacts again and none gets room to work. Due means either policy trigger, whichever comes
+    ///     first: <see cref="CompactionOptions.HardRatio" /> of the window counting the reserve, or
+    ///     <see cref="CompactionOptions.CompactRatio" /> of the usable window; both include their boundary. Between the
+    ///     target and this line compaction still works, only more often. A mode that never changes the request only needs
+    ///     setup to fit the usable window.
+    /// </summary>
+    internal long? SetupLimitTokens
+    {
+        get
+        {
+            if (WindowTokens is not { } window || window - ReserveTokens <= 0)
+            {
+                return null;
+            }
+
+            var usable = window - ReserveTokens;
+
+            if (!ShapesView)
+            {
+                return usable;
+            }
+
+            // The smallest request each trigger fires at, by the policy's own comparisons (CompactionPolicy rows 4 and 6).
+            // The economic row divides where this multiplies, so the product's rounding is settled by the row's predicate.
+            var hard = (long)Math.Ceiling(window * Options.HardRatio) - ReserveTokens;
+            var economic = (long)Math.Ceiling(Options.CompactRatio * usable);
+            while ((double)(economic - 1) / usable >= Options.CompactRatio)
+            {
+                economic--;
+            }
+
+            while ((double)economic / usable < Options.CompactRatio)
+            {
+                economic++;
+            }
+
+            return Math.Min(hard, economic)
+                - 1
+                - Options.EffectiveCheckpointTokenCap(usable)
+                - Options.EffectiveMinTailTokens(usable);
+        }
+    }
+
+    /// <summary>
+    ///     True when an oversized setup is refused rather than only logged: the host opted in, this loop shapes the
+    ///     request, and the provider does not hold the conversation itself (as of the last policy pass).
+    /// </summary>
+    internal bool MayRefuseSetup => Options.RefuseOversizedSetup && ShapesView && !_providerOwnedSession;
+
+    private bool _providerOwnedSession;
+
+    private (long Setup, long? Window, long? Limit)? _loggedSetup;
+
+    // The tool definitions the last setup check counted: the registry's and the request options' own, estimated afresh.
+    private long _checkedToolTokens;
+
+    /// <summary>
+    ///     Logs the setup's size whenever it or the window changes, as a warning above <see cref="SetupWarnShare" /> of the window or
+    ///     over <see cref="SetupLimitTokens" />. Returns a <see cref="CompactionReasons.SetupExceedsWindow" /> refusal
+    ///     when setup is over the limit and <paramref name="mayRefuse" />; null otherwise.
+    /// </summary>
+    internal ContextOverflowException? CheckSetup(bool mayRefuse)
+    {
+        var sizes = _host.PinSentTools();
+        var tools = sizes.Sum(t => t.Value);
+        _checkedToolTokens = tools;
+        var system = SystemPromptTokens;
+        var setup = tools + system;
+        var window = WindowTokens;
+        var limit = SetupLimitTokens;
+        var over = limit is { } l && setup > l;
+        string? largest = null;
+        if (_loggedSetup != (setup, window, limit))
+        {
+            _loggedSetup = (setup, window, limit);
+            largest = LargestTools(sizes);
+            var warn = over || (window is > 0 && setup > SetupWarnShare * window.Value);
+            _host.Logger.Log(
+                warn ? LogLevel.Warning : LogLevel.Information,
+                "Setup for thread {ThreadId} agent {AgentId} is ~{SetupTokens} tokens (tools {ToolTokens}, system prompt {SystemPromptTokens}), {SetupShare} of a {WindowTokens}-token window; setup limit {SetupLimitTokens}. Largest tools: {LargestTools}",
+                _host.ThreadId,
+                _host.AgentId,
+                setup,
+                tools,
+                system,
+                window is > 0
+                    ? string.Create(CultureInfo.InvariantCulture, $"{setup * 100 / window.Value}%")
+                    : "unknown",
+                window,
+                limit,
+                largest
+            );
+        }
+
+        if (!over || !mayRefuse)
+        {
+            return null;
+        }
+
+        return new ContextOverflowException(
+            CompactionReasons.SetupExceedsWindow,
+            $"setup alone is ~{setup} tokens (tool definitions {tools}, system prompt {system}; largest tools: {largest ?? LargestTools(sizes)}). "
+                + $"Compaction needs it under {limit} of a {UsableTokens}-token usable window to leave the conversation room between compactions, so the request was not sent. "
+                + "Give this agent fewer tools, skills or sub-agents, or use a model with a larger window."
+        );
+    }
+
+    private static string LargestTools(IReadOnlyList<KeyValuePair<string, long>> sizes)
+    {
+        var top = sizes
+            .OrderByDescending(t => t.Value)
+            .ThenBy(t => t.Key, StringComparer.Ordinal)
+            .Take(3)
+            .Select(t => $"{t.Key} {t.Value}")
+            .ToList();
+        return top.Count == 0 ? "unknown" : string.Join(", ", top);
+    }
+
     /// <summary>
     ///     The per-result character cap the view applies, or null when the view is not shaped: only
     ///     <see cref="CompactionMode.Compact"/> changes what the provider sees (Warn and Shadow never do).
@@ -1168,6 +1311,7 @@ internal sealed class CompactionRuntime
         }
 
         var metadata = store is null ? null : await store.LoadMetadataAsync(_host.ThreadId, ct).ConfigureAwait(false);
+        _providerOwnedSession = metadata?.SessionMappings is { Count: > 0 };
         var state = CompactionStateProjection.FromMetadata(metadata);
         _failureBackoffUntilOrdinal = state?.FailureBackoffUntilGenerationOrdinal;
         _sizeRefusedRunIds = new HashSet<string>(state?.SizeRefusedRunIds ?? [], StringComparer.Ordinal);
@@ -1212,6 +1356,26 @@ internal sealed class CompactionRuntime
         var view = replacement ?? request;
         var tokens = EstimateRequestTokens(view, ephemeral, _tightened, out var characterTokens);
         var window = WindowTokens;
+
+        // Setup alone is so large that the request right after a compaction would already be due for the next one: refuse
+        // before the policy runs, so no summary call is spent and the reason names setup rather than the request. Only
+        // Compact changes what is sent, a provider that owns its session holds the context itself, and the refusal is
+        // opt-in (CompactionOptions.RefuseOversizedSetup).
+        if (CheckSetup(MayRefuseSetup) is { } setupRefusal)
+        {
+            return await RefuseSetupAsync(
+                    runId,
+                    generationId,
+                    ordinal,
+                    tokens,
+                    view.Count,
+                    replacement,
+                    setupRefusal,
+                    ct
+                )
+                .ConfigureAwait(false);
+        }
+
         var cachingEnabled = _host.DefaultOptions.PromptCaching != PromptCachingMode.Off;
         var now = _clock.GetUtcNow();
         var input = new CompactionPolicyInput
@@ -1360,6 +1524,24 @@ internal sealed class CompactionRuntime
         var recutRefused = false;
         var usable = window is { } w ? w - ReserveTokens : (long?)null;
         var sentTokens = replacement is null ? tokens : EstimateRequestTokens(replacement, ephemeral);
+
+        // A checkpoint hook may have grown a tool since the check above. The checkpoint stays, but the request does not
+        // go, and nothing more is spent on it here.
+        if (CheckSetup(MayRefuseSetup) is { } grownSetup)
+        {
+            return await RefuseSetupAsync(
+                    runId,
+                    generationId,
+                    ordinal,
+                    sentTokens,
+                    (replacement ?? view).Count,
+                    replacement,
+                    grownSetup,
+                    ct
+                )
+                .ConfigureAwait(false);
+        }
+
         if (
             Mode == CompactionMode.Compact
             && usable is { } unsafeLimit
@@ -1435,6 +1617,23 @@ internal sealed class CompactionRuntime
                         .ConfigureAwait(false);
                 }
             }
+
+            // A re-cut activates a checkpoint as well, and its hook may grow a tool just as the policy's may. Checked once the
+            // ladder is done: no step after it spends anything.
+            if (CheckSetup(MayRefuseSetup) is { } recutSetup)
+            {
+                return await RefuseSetupAsync(
+                        runId,
+                        generationId,
+                        ordinal,
+                        sentTokens,
+                        (replacement ?? view).Count,
+                        replacement,
+                        recutSetup,
+                        ct
+                    )
+                    .ConfigureAwait(false);
+            }
         }
 
         if (
@@ -1499,6 +1698,41 @@ internal sealed class CompactionRuntime
         }
 
         return new CompactionPass(decision, replacement, refusal);
+    }
+
+    /// <summary>Records and publishes a <see cref="CompactionReasons.SetupExceedsWindow" /> refusal for this generation.</summary>
+    private async Task<CompactionPass> RefuseSetupAsync(
+        string runId,
+        string generationId,
+        long ordinal,
+        long tokens,
+        int messageCount,
+        IReadOnlyList<IMessage>? replacement,
+        ContextOverflowException setupRefusal,
+        CancellationToken ct
+    )
+    {
+        // The request estimate counts the tool definitions as last cached, without the request options' own. The check
+        // counted all of them afresh, so its count stands in for the cached one: setup is counted once, as checked.
+        tokens += _checkedToolTokens - _host.ToolSchemaTokens();
+        var refused = new CompactionDecision
+        {
+            Decision = CompactionDecisionKinds.Failed,
+            Reason = setupRefusal.Reason,
+            Summary = new CompactionDecisionSummary
+            {
+                Decision = CompactionDecisionKinds.Failed,
+                Reason = setupRefusal.Reason,
+                Tokens = tokens,
+                Window = WindowTokens,
+                Reserve = ReserveTokens,
+            },
+        };
+        await RecordObservationAsync(runId, generationId, ordinal, tokens, messageCount, refused, ct)
+            .ConfigureAwait(false);
+        await PublishAsync(LifecycleEventTypes.CompactionFailed, runId, generationId, refused, null, ct)
+            .ConfigureAwait(false);
+        return new CompactionPass(refused, replacement, setupRefusal);
     }
 
     /// <summary>
@@ -2430,9 +2664,7 @@ internal sealed class CompactionRuntime
         var estimator = ViewEstimator(rows);
         // The target is for the whole request; the tool definitions and the system prompt ride along whatever
         // the cut, so only the rest is the tail's to spend.
-        var fixedTokens =
-            _host.ToolSchemaTokens()
-            + (_host.SystemPrompt is { } system ? CompactionTokenEstimate.PerMessageOverhead + _text(system) : 0);
+        var fixedTokens = SetupTokens;
         var cut = await SelectCutAsync(
                 rows,
                 Math.Max(0, targetTokens - fixedTokens),

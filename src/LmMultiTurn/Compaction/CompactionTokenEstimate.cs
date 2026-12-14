@@ -64,23 +64,27 @@ internal static class CompactionTokenEstimate
     public static long EstimateToolSchemas(IEnumerable<FunctionContract> contracts)
     {
         ArgumentNullException.ThrowIfNull(contracts);
-        return contracts.Sum(contract =>
-        {
-            string schema;
-            try
-            {
-                schema = JsonSerializer.Serialize(contract.GetJsonSchema());
-            }
-            catch (Exception ex) when (ex is NotSupportedException or JsonException or InvalidOperationException)
-            {
-                schema = string.Join(' ', (contract.Parameters ?? []).Select(p => p.Name + " " + p.Description));
-            }
+        return contracts.Sum(EstimateToolSchema);
+    }
 
-            return PerMessageOverhead
-                + EstimateText(contract.Name)
-                + EstimateText(contract.Description)
-                + EstimateText(schema);
-        });
+    /// <summary>Estimated tokens of one tool definition, as <see cref="EstimateToolSchemas" /> counts it.</summary>
+    public static long EstimateToolSchema(FunctionContract contract)
+    {
+        ArgumentNullException.ThrowIfNull(contract);
+        string schema;
+        try
+        {
+            schema = JsonSerializer.Serialize(contract.GetJsonSchema());
+        }
+        catch (Exception ex) when (ex is NotSupportedException or JsonException or InvalidOperationException)
+        {
+            schema = string.Join(' ', (contract.Parameters ?? []).Select(p => p.Name + " " + p.Description));
+        }
+
+        return PerMessageOverhead
+            + EstimateText(contract.Name)
+            + EstimateText(contract.Description)
+            + EstimateText(schema);
     }
 
     /// <summary>Estimated tokens of a message list.</summary>
