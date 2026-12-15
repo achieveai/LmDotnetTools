@@ -5305,6 +5305,156 @@ public sealed class ReviewdRunnerTests
         }
     }
 
+    /// <summary>
+    /// A re-review thaws its prior conversation, which loads its agent; a host whose sandbox tools are not ready
+    /// refuses that with 503 sandbox_unavailable. The thaw is retried on the send's bound, then the review is sent; a
+    /// host that never recovers fails the run with the 503 after the last attempt and nothing is sent.
+    /// </summary>
+    [Theory]
+    [InlineData(2)]
+    [InlineData(int.MaxValue)]
+    public async Task Runner_retries_a_503_thaw_of_the_prior_conversation_on_the_send_bound(int refusedThaws)
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"reviewd-thaw-503-{Guid.NewGuid():N}.db");
+        var repo = PrCommands.ParseRepo("org/project/Nova");
+        var thaws = 0;
+        var handler = new FakeHttpMessageHandler()
+            .OnJson(
+                HttpMethod.Get,
+                "/capabilities",
+                """{"messageIdempotency":true,"spawnSuppression":true,"rootReasoningEffort":true,"conversationWorkingDirectory":true,"dedicatedSandbox":true}"""
+            )
+            .OnAsync(IsSandboxRelease, EchoSandboxReleaseAsync)
+            .OnJson(
+                HttpMethod.Get,
+                "/api/conversations?",
+                """[{"threadId":"prior","title":"Nova-17-99999999","workspace":"workspace","mode":"workspace-agent","provider":"test","lastUpdated":1,"clientToolsDisabled":true}]"""
+            )
+            .OnJson(HttpMethod.Put, "/metadata", "{}")
+            .On(
+                request => request.RequestUri!.AbsolutePath.EndsWith("/unfreeze", StringComparison.Ordinal),
+                _ =>
+                    ++thaws <= refusedThaws
+                        ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+                        {
+                            Content = new StringContent("""{"error":"sandbox_unavailable"}"""),
+                        }
+                        : new HttpResponseMessage(HttpStatusCode.Accepted)
+                        {
+                            Content = new StringContent("""{"threadId":"prior","frozen":false}"""),
+                        }
+            )
+            .OnJson(HttpMethod.Get, "/prior/messages", Transcript(("User", ReviewPrompt('a')), ("Assistant", "Done.")))
+            .OnJson(HttpMethod.Post, "/messages", """{"inputId":"original","idempotencyKeyHonored":true}""")
+            .OnJson(HttpMethod.Get, "/status?", """{"status":"Errored","runId":"run","response":null}""")
+            .OnJson(HttpMethod.Get, "/run-state", """{"isInProgress":false,"currentRunId":null}""")
+            .OnJson(HttpMethod.Get, "/subagents?", """{"schemaVersion":1,"nodes":[]}""");
+        using var http = new HttpClient(handler) { BaseAddress = new Uri("http://localhost/") };
+        var client = new LmStreamingS2SClient(http, null, null, null);
+        using var config = new ReviewdConfig(new ConfigurationBuilder().Build());
+        static Task<JsonObject> Sandbox(string phase, JsonObject args, string operation, CancellationToken token) =>
+            Task.FromResult(
+                phase switch
+                {
+                    "eligibility" => new JsonObject
+                    {
+                        ["prId"] = "17",
+                        ["status"] = "active",
+                        ["isDraft"] = false,
+                        ["headSha"] = new string('a', 40),
+                    },
+                    "prepare" => new JsonObject
+                    {
+                        ["mergeSha"] = new string('b', 40),
+                        ["contextPath"] = "context",
+                        ["reviewDirectory"] = "reviews",
+                        ["baselineComments"] = new JsonArray(),
+                    },
+                    _ => [],
+                }
+            );
+        try
+        {
+            using var connection = PrThreadBindings.Connection(database);
+            await new SqliteKvStore(connection).SetAsync(
+                $"reviewd/pr-snapshot/{repo.NormalizedKey}",
+                new JsonObject
+                {
+                    ["17"] = new JsonObject
+                    {
+                        ["Lifecycle"] = "Open",
+                        ["IsDraft"] = false,
+                        ["HeadSha"] = new string('a', 40),
+                    },
+                }
+            );
+            var options = CliOptions.Parse([
+                "review",
+                "run",
+                "--repo",
+                repo.DisplayName,
+                "--pr",
+                "17",
+                "--slot",
+                "2",
+                "--db",
+                database,
+                "--session",
+                "session",
+                "--workspace",
+                "workspace",
+                "--provider",
+                "test",
+                "--execute",
+            ]);
+            var delays = 0;
+            var run = () =>
+                ReviewRunner.RunAsync(
+                    options,
+                    config,
+                    client,
+                    Sandbox,
+                    CancellationToken.None,
+                    _ =>
+                    {
+                        delays++;
+                        return Task.CompletedTask;
+                    },
+                    () => DateTimeOffset.UtcNow
+                );
+
+            var sends = () =>
+                handler.Requests.Count(r =>
+                    r.Method == HttpMethod.Post && r.Uri.AbsolutePath.EndsWith("/messages", StringComparison.Ordinal)
+                );
+            if (refusedThaws == int.MaxValue)
+            {
+                // The last attempt is not retried: its 503 escapes unchanged, before anything is sent.
+                (await run.Should().ThrowAsync<HttpRequestException>())
+                    .Which.StatusCode.Should()
+                    .Be(HttpStatusCode.ServiceUnavailable);
+                thaws.Should().Be(ReviewRunner.SendAttempts, "no retry follows the last allowed attempt");
+                sends().Should().Be(0, "a review must not be sent into a conversation that never thawed");
+                delays.Should().BeGreaterThanOrEqualTo((ReviewRunner.SendAttempts - 1) * ReviewRunner.SendRetryPolls);
+            }
+            else
+            {
+                // Past the thaw the run goes on as any admitted review does (the fake's status then fails it).
+                (await run.Should().ThrowAsync<InvalidOperationException>())
+                    .Which.Message.Should()
+                    .NotBe("PR is not eligible for review.");
+                thaws.Should().Be(refusedThaws + 1, "each refused thaw is retried until one is accepted");
+                sends().Should().Be(1, "the thawed conversation gets its review");
+                delays.Should().BeGreaterThanOrEqualTo(refusedThaws * ReviewRunner.SendRetryPolls);
+            }
+        }
+        finally
+        {
+            ReviewdSqlitePools.Clear(database);
+            File.Delete(database);
+        }
+    }
+
     [Theory]
     [InlineData(false, "99999999")]
     [InlineData(true, "99999999")]

@@ -1063,6 +1063,12 @@ try
             }
         }
 
+        // What one build registered outside its pool entry and must take back if it fails, keyed by the build's own
+        // creation context. Today only a routing membership the build created: a refused build (say its sandbox tools
+        // were not ready) pools no agent, and a session thread with no agent makes an ownerless task completion
+        // ambiguous, so it is dropped.
+        var failedBuildUndo = new ConditionalWeakTable<MultiTurnAgentPool.AgentCreationContext, Action>();
+
         // Start mirroring every conversation's messages into its workspace (#251).
         //
         // THIS WRAPPER IS THE ATTACH POINT, and it is a wrapper rather than a call inside the factory
@@ -1078,12 +1084,29 @@ try
         // so no turn boundary can be missed. A mode switch builds a replacement agent for the same
         // threadId and re-attaches through this same path; the mirror swaps the subscription and keeps
         // the writer.
+        //
+        // It is also the one place a failed build passes, so it undoes what the factory registered outside the pool
+        // entry before it could fail (see failedBuildUndo).
         Func<MultiTurnAgentPool.AgentCreationContext, MultiTurnAgentPool.AgentCreationResult> AttachingToMirror(
             Func<MultiTurnAgentPool.AgentCreationContext, MultiTurnAgentPool.AgentCreationResult> build
         ) =>
             context =>
             {
-                var result = build(context);
+                MultiTurnAgentPool.AgentCreationResult result;
+                try
+                {
+                    result = build(context);
+                }
+                catch
+                {
+                    if (failedBuildUndo.TryGetValue(context, out var undo))
+                    {
+                        undo();
+                    }
+
+                    throw;
+                }
+
                 // Set here, the one place every built agent passes, for the reason the attach below is.
                 if (maxUnsavedRows is { } unsavedRowLimit && result.Agent is MultiTurnAgentBase rowLimitedAgent)
                 {
@@ -1100,6 +1123,11 @@ try
                     // returned, this wrapper is the only thing standing between a failed attach and a
                     // leaked MCP client, so it takes over that duty.
                     DisposeOwnedResources(result.OwnedResources);
+                    if (failedBuildUndo.TryGetValue(context, out var undo))
+                    {
+                        undo();
+                    }
+
                     throw;
                 }
 
@@ -1413,7 +1441,18 @@ try
                     // "idle", so a plugin-selection migration would tear down a session mid-turn.
                     // RegisterThread is idempotent, and mode-switch recreations preserve threadId by design
                     // (and don't fire the pool's ThreadRemoved event), so this registration survives them.
-                    sandboxRegistry.RegisterThread(sandboxSession.SessionId, threadId);
+                    // A membership this build creates is its own: it is taken back if the build fails. One that
+                    // was already there belongs to the live agent a refused switch leaves in place, and stays.
+                    var routedSessionId = sandboxSession.SessionId;
+                    if (!sandboxRegistry.GetThreads(routedSessionId).Contains(threadId, StringComparer.Ordinal))
+                    {
+                        failedBuildUndo.AddOrUpdate(
+                            context,
+                            () => sandboxRegistry.UnregisterThread(routedSessionId, threadId)
+                        );
+                    }
+
+                    sandboxRegistry.RegisterThread(routedSessionId, threadId);
                     envApplier
                         .ApplyForThreadAsync(
                             threadId,

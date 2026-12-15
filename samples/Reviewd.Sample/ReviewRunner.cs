@@ -1458,11 +1458,31 @@ internal static class ReviewRunner
             if (!resume && !cleanupOnly)
             {
                 await RefuseIfTitleMatchClearedAsync();
-                if (
-                    (await client.SetFrozenAsync(thread, frozen: false, ct)).Refusal
-                    is { } refusal
-                        and not "not_freezable"
-                )
+                // The thaw loads the conversation's agent, which a host refuses with 503 while it cannot build one
+                // (sandbox_unavailable: the gateway is still restoring the session's tools). Retried like a refused
+                // send, on the same bound; no slot is claimed yet, so there is no claim to renew.
+                S2SFreezeResult thawed;
+                for (var thawAttempt = 1; ; thawAttempt++)
+                {
+                    try
+                    {
+                        thawed = await client.SetFrozenAsync(thread, frozen: false, ct);
+                        break;
+                    }
+                    catch (HttpRequestException failure)
+                        when (failure.StatusCode == HttpStatusCode.ServiceUnavailable && thawAttempt < SendAttempts)
+                    {
+                        Console.Error.WriteLine(
+                            $"Unfreeze of {thread} got 503 (attempt {thawAttempt}/{SendAttempts}); retrying."
+                        );
+                        for (var poll = 0; poll < SendRetryPolls; poll++)
+                        {
+                            await delay(ct);
+                        }
+                    }
+                }
+
+                if (thawed.Refusal is { } refusal and not "not_freezable")
                 {
                     throw new InvalidOperationException($"Host refused to unfreeze {thread}: {refusal}.");
                 }
