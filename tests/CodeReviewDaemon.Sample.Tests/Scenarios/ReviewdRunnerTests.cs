@@ -5305,6 +5305,217 @@ public sealed class ReviewdRunnerTests
         }
     }
 
+    /// <summary>
+    /// A re-review's writes to its prior conversation before the claim, its model switch and then its thaw, load its
+    /// agent; a host whose sandbox tools are not ready refuses either with 503 sandbox_unavailable. Each is retried on
+    /// the send's bound, then the review is sent; a host that never recovers fails the run with the 503 after the last
+    /// attempt and nothing is sent. A binding cleared during a backoff stops the next attempt before it reaches the host.
+    /// </summary>
+    [Theory]
+    [InlineData("unfreeze", 2, false)]
+    [InlineData("unfreeze", int.MaxValue, false)]
+    [InlineData("unfreeze", 1, true)]
+    [InlineData("provider", 2, false)]
+    [InlineData("provider", int.MaxValue, false)]
+    [InlineData("provider", 1, true)]
+    public async Task Runner_retries_a_503_switch_or_thaw_of_the_prior_conversation_until_its_binding_is_cleared(
+        string refused,
+        int refusals,
+        bool unbindInBackoff
+    )
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"reviewd-thaw-503-{Guid.NewGuid():N}.db");
+        var repo = PrCommands.ParseRepo("org/project/Nova");
+        var thaws = 0;
+        var switches = 0;
+        // A "provider" case starts on another model, so the re-review switches it before the thaw.
+        var switched = refused != "provider";
+        static HttpResponseMessage Unavailable() =>
+            new(HttpStatusCode.ServiceUnavailable)
+            {
+                Content = new StringContent("""{"error":"sandbox_unavailable","code":"sandbox_unavailable"}"""),
+            };
+        var handler = new FakeHttpMessageHandler()
+            .OnJson(
+                HttpMethod.Get,
+                "/capabilities",
+                """{"messageIdempotency":true,"spawnSuppression":true,"rootReasoningEffort":true,"conversationWorkingDirectory":true,"dedicatedSandbox":true}"""
+            )
+            .OnAsync(IsSandboxRelease, EchoSandboxReleaseAsync)
+            .On(
+                request =>
+                    request.Method == HttpMethod.Get
+                    && request.RequestUri!.ToString().Contains("/api/conversations?", StringComparison.Ordinal),
+                _ =>
+                    Json(
+                        $$"""[{"threadId":"prior","title":"Nova-17-99999999","workspace":"workspace","mode":"workspace-agent","provider":"{{(
+                            switched ? "test" : "old"
+                        )}}","lastUpdated":1,"clientToolsDisabled":true}]"""
+                    )
+            )
+            .OnJson(HttpMethod.Put, "/metadata", "{}")
+            .On(
+                request =>
+                    request.Method == HttpMethod.Post
+                    && request.RequestUri!.AbsolutePath.EndsWith("/prior/provider", StringComparison.Ordinal),
+                _ =>
+                {
+                    if (++switches <= (refused == "provider" ? refusals : 0))
+                    {
+                        return Unavailable();
+                    }
+                    switched = true;
+                    return Json("{}");
+                }
+            )
+            .On(
+                request => request.RequestUri!.AbsolutePath.EndsWith("/unfreeze", StringComparison.Ordinal),
+                _ =>
+                    ++thaws <= (refused == "unfreeze" ? refusals : 0)
+                        ? Unavailable()
+                        : new HttpResponseMessage(HttpStatusCode.Accepted)
+                        {
+                            Content = new StringContent("""{"threadId":"prior","frozen":false}"""),
+                        }
+            )
+            .OnJson(HttpMethod.Get, "/prior/messages", Transcript(("User", ReviewPrompt('a')), ("Assistant", "Done.")))
+            .OnJson(HttpMethod.Post, "/messages", """{"inputId":"original","idempotencyKeyHonored":true}""")
+            .OnJson(HttpMethod.Get, "/status?", """{"status":"Errored","runId":"run","response":null}""")
+            .OnJson(HttpMethod.Get, "/run-state", """{"isInProgress":false,"currentRunId":null}""")
+            .OnJson(HttpMethod.Get, "/subagents?", """{"schemaVersion":1,"nodes":[]}""");
+        using var http = new HttpClient(handler) { BaseAddress = new Uri("http://localhost/") };
+        var client = new LmStreamingS2SClient(http, null, null, null);
+        using var config = new ReviewdConfig(new ConfigurationBuilder().Build());
+        static Task<JsonObject> Sandbox(string phase, JsonObject args, string operation, CancellationToken token) =>
+            Task.FromResult(
+                phase switch
+                {
+                    "eligibility" => new JsonObject
+                    {
+                        ["prId"] = "17",
+                        ["status"] = "active",
+                        ["isDraft"] = false,
+                        ["headSha"] = new string('a', 40),
+                    },
+                    "prepare" => new JsonObject
+                    {
+                        ["mergeSha"] = new string('b', 40),
+                        ["contextPath"] = "context",
+                        ["reviewDirectory"] = "reviews",
+                        ["baselineComments"] = new JsonArray(),
+                    },
+                    _ => [],
+                }
+            );
+        try
+        {
+            using var connection = PrThreadBindings.Connection(database);
+            await new SqliteKvStore(connection).SetAsync(
+                $"reviewd/pr-snapshot/{repo.NormalizedKey}",
+                new JsonObject
+                {
+                    ["17"] = new JsonObject
+                    {
+                        ["Lifecycle"] = "Open",
+                        ["IsDraft"] = false,
+                        ["HeadSha"] = new string('a', 40),
+                    },
+                }
+            );
+            var options = CliOptions.Parse([
+                "review",
+                "run",
+                "--repo",
+                repo.DisplayName,
+                "--pr",
+                "17",
+                "--slot",
+                "2",
+                "--db",
+                database,
+                "--session",
+                "session",
+                "--workspace",
+                "workspace",
+                "--provider",
+                "test",
+                "--execute",
+            ]);
+            var delays = 0;
+            var cleared = false;
+            var run = () =>
+                ReviewRunner.RunAsync(
+                    options,
+                    config,
+                    client,
+                    Sandbox,
+                    CancellationToken.None,
+                    async _ =>
+                    {
+                        delays++;
+                        // An operator unbinds the PR while the run waits out the first 503.
+                        if (unbindInBackoff && !cleared && (refused == "provider" ? switches : thaws) > 0)
+                        {
+                            cleared = await PrThreadBindings.ClearAsync(
+                                database,
+                                repo,
+                                "17",
+                                "prior",
+                                CancellationToken.None
+                            );
+                            cleared.Should().BeTrue("the title match bound the PR to the prior conversation");
+                        }
+                    },
+                    () => DateTimeOffset.UtcNow
+                );
+
+            var sends = () =>
+                handler.Requests.Count(r =>
+                    r.Method == HttpMethod.Post && r.Uri.AbsolutePath.EndsWith("/messages", StringComparison.Ordinal)
+                );
+            var refusedWrites = () => refused == "provider" ? switches : thaws;
+            if (unbindInBackoff)
+            {
+                // The clear is read before the next attempt, so the refused write is not repeated and, after a refused
+                // switch, the conversation is never thawed.
+                (await run.Should().ThrowExactlyAsync<ReviewRunner.ReviewNotAdmittedException>())
+                    .Which.Message.Should()
+                    .Contain("binding was cleared");
+                refusedWrites().Should().Be(1, "no write follows a clear made during its backoff");
+                thaws.Should().Be(refused == "provider" ? 0 : 1);
+                sends().Should().Be(0);
+            }
+            else if (refusals == int.MaxValue)
+            {
+                // The last attempt is not retried: its 503 escapes unchanged, before anything is sent.
+                (await run.Should().ThrowAsync<HttpRequestException>())
+                    .Which.StatusCode.Should()
+                    .Be(HttpStatusCode.ServiceUnavailable);
+                refusedWrites().Should().Be(ReviewRunner.SendAttempts, "no retry follows the last allowed attempt");
+                thaws.Should().Be(refused == "provider" ? 0 : ReviewRunner.SendAttempts);
+                sends().Should().Be(0, "a review must not be sent into a conversation that never thawed");
+                delays.Should().BeGreaterThanOrEqualTo((ReviewRunner.SendAttempts - 1) * ReviewRunner.SendRetryPolls);
+            }
+            else
+            {
+                // Past the thaw the run goes on as any admitted review does (the fake's status then fails it).
+                (await run.Should().ThrowAsync<InvalidOperationException>())
+                    .Which.Message.Should()
+                    .NotBe("PR is not eligible for review.");
+                refusedWrites().Should().Be(refusals + 1, "each refused write is retried until one is accepted");
+                switched.Should().BeTrue();
+                thaws.Should().Be(refused == "provider" ? 1 : refusals + 1);
+                sends().Should().Be(1, "the thawed conversation gets its review");
+                delays.Should().BeGreaterThanOrEqualTo(refusals * ReviewRunner.SendRetryPolls);
+            }
+        }
+        finally
+        {
+            ReviewdSqlitePools.Clear(database);
+            File.Delete(database);
+        }
+    }
+
     [Theory]
     [InlineData(false, "99999999")]
     [InlineData(true, "99999999")]
