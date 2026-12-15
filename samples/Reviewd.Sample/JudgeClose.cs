@@ -210,15 +210,21 @@ internal static class JudgeClose
         var dir = Text(receipt, "judgmentDir");
         if (!Regex.IsMatch(dir, @"^PRs/[A-Za-z0-9][A-Za-z0-9._-]*/judgment-\d+$"))
             return Refuse($"judgment {n} has no valid judgmentDir.");
-        foreach (var output in receipt["outputs"]?.AsArray() ?? [])
+        foreach (var output in Outputs(receipt))
         {
-            var path = Path.Combine(store, dir, Text(output!, "path"));
+            var path = Path.Combine(store, dir, Text(output, "path"));
+            // A link (to a credential, say) would file its target's bytes into the review store.
+            if (
+                new FileInfo(path) is { Exists: true } file
+                && (file.LinkTarget is not null || file.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            )
+                return Refuse($"{dir}/{Text(output, "path")} is a link, not a regular file.");
             if (
                 !File.Exists(path)
                 || Convert.ToHexStringLower(SHA256.HashData(await File.ReadAllBytesAsync(path, ct)))
-                    != Text(output!, "sha256")
+                    != Text(output, "sha256")
             )
-                return Refuse($"{dir}/{Text(output!, "path")} is missing or differs from the judge receipt.");
+                return Refuse($"{dir}/{Text(output, "path")} is missing or differs from the judge receipt.");
         }
         var judgment = JsonNode
             .Parse(await File.ReadAllTextAsync(Path.Combine(store, dir, "judgment.json"), ct))!
@@ -383,14 +389,15 @@ internal static class JudgeClose
                         (JsonNode)new JsonObject { ["path"] = p, ["source"] = $"{scratch}/tree/{p}" }
                     ),
                     new JsonObject { ["path"] = $"{reviewDir}/CLOSING.md", ["source"] = $"{scratch}/CLOSING.md" },
-                    .. (receipt["outputs"]?.AsArray() ?? []).Select(o =>
-                        (JsonNode)
-                            new JsonObject
-                            {
-                                ["path"] = $"{dir}/{Text(o!, "path")}",
-                                ["source"] = $"{dir}/{Text(o!, "path")}",
-                            }
-                    ),
+                    .. Outputs(receipt)
+                        .Select(o =>
+                            (JsonNode)
+                                new JsonObject
+                                {
+                                    ["path"] = $"{dir}/{Text(o, "path")}",
+                                    ["source"] = $"{dir}/{Text(o, "path")}",
+                                }
+                        ),
                 ]);
 
                 // ---- commit (and with --execute, push); close-commit always removes the private refs and scratch
@@ -1052,6 +1059,16 @@ internal static class JudgeClose
         var line = Regex.Replace(text, @"[\r\n]+", " ").Replace('|', '/').Trim();
         return line.Length <= cap ? line : line[..(cap - 1)] + "…";
     }
+
+    /// <summary>
+    ///     The judge outputs close checks and files: only judgment.json and judgment.md (JudgeSandbox.py JUDGE_OUTPUTS).
+    ///     A receipt written before judge-outputs listed only those may name other files the judge left in its dir;
+    ///     they are not filed.
+    /// </summary>
+    internal static IEnumerable<JsonNode> Outputs(JsonObject receipt) =>
+        (receipt["outputs"]?.AsArray() ?? [])
+            .OfType<JsonNode>()
+            .Where(o => Text(o, "path") is "judgment.json" or "judgment.md");
 
     private static bool IsFinal(JsonObject receipt) =>
         Text(receipt, "stage") == "completed" && Text(receipt, "outputStage") == "final";

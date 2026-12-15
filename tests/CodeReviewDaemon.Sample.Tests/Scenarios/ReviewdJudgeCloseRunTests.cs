@@ -119,6 +119,52 @@ public sealed class ReviewdJudgeCloseRunTests : IDisposable
         phases.Calls.Should().BeEmpty();
     }
 
+    // A receipt written before judge-outputs listed only the judgment's two files can name a note the judge left in
+    // its dir: close checks and files judgment.json and judgment.md, never the note.
+    [Fact]
+    public async Task Close_files_only_the_judgments_own_two_files()
+    {
+        var receipt = Judged(Store, ReviewDir, 4);
+        File.WriteAllText(Path.Combine(Store, ReviewDir, "judgment-4", "notes.md"), "scratch");
+        receipt["outputs"]!.AsArray().Add(new JsonObject { ["path"] = "notes.md", ["sha256"] = Sha("scratch") });
+        Save((4, receipt));
+        var phases = new Phases(Store);
+
+        var (exit, _, _) = await Close(phases);
+
+        exit.Should().Be(0);
+        phases.CommitPaths.Should().Contain($"{ReviewDir}/judgment-4/judgment.json");
+        phases.CommitPaths.Should().Contain($"{ReviewDir}/judgment-4/judgment.md");
+        phases.CommitPaths.Should().NotContain($"{ReviewDir}/judgment-4/notes.md");
+    }
+
+    // A judgment.md that is a link would file its target (any workspace file) into the review store, even with the
+    // receipt's hash, since the hash was read through the link: close refuses it before anything runs.
+    [SkippableFact]
+    public async Task Close_refuses_a_judge_output_that_is_a_link()
+    {
+        var receipt = Judged(Store, ReviewDir, 4);
+        var md = Path.Combine(Store, ReviewDir, "judgment-4", "judgment.md");
+        var target = Path.Combine(Store, "elsewhere.md");
+        File.Move(md, target);
+        try
+        {
+            File.CreateSymbolicLink(md, target);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Skip.If(true, $"this account cannot create a symbolic link: {e.Message}");
+        }
+        Save((4, receipt));
+        var phases = new Phases(Store);
+
+        var (exit, _, err) = await Close(phases);
+
+        exit.Should().Be(1);
+        err.Should().Contain($"refused: {ReviewDir}/judgment-4/judgment.md is a link, not a regular file.");
+        phases.Calls.Should().BeEmpty();
+    }
+
     [Fact]
     public async Task The_files_prepare_kept_off_main_are_listed_by_round_in_the_CLOSING_md_close_commits()
     {
@@ -813,6 +859,9 @@ public sealed class ReviewdJudgeCloseRunTests : IDisposable
         /// <summary>The CLOSING.md close handed to the last close-commit.</summary>
         public string? Closing { get; private set; }
 
+        /// <summary>The paths close handed to the last close-commit to file.</summary>
+        public List<string>? CommitPaths { get; private set; }
+
         /// <summary>The user's Ctrl+C: "ready-then-cancelled" and the cancel commits fire it.</summary>
         public CancellationTokenSource? Cancel { get; init; }
 
@@ -822,6 +871,8 @@ public sealed class ReviewdJudgeCloseRunTests : IDisposable
             var main = new string('m', 40);
             if (name == "close-commit" && args["fromStore"] is JsonArray fromStore)
                 CommitFromStore = [.. fromStore.Select(b => b!.GetValue<string>())];
+            if (name == "close-commit" && args["files"] is JsonArray listed)
+                CommitPaths = [.. listed.Select(f => f!["path"]!.GetValue<string>())];
             if (name == "close-commit" && args["files"] is JsonArray files)
                 Closing = File.ReadAllText(
                     Path.Combine(

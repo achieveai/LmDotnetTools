@@ -1099,6 +1099,59 @@ public sealed class ReviewdJudgeBatchTests : IDisposable
             .NotContain(entry => entry.Pick.Pr.Pr == "5");
     }
 
+    // A GitHub review was counted "unsupported" and never judged. A merged GitHub PR with a verified review now starts,
+    // read from its own owner/repo snapshot key, and a judgment resumes only under the GitHub prompt section it began
+    // with; an ADO judgment names no such section.
+    [Fact]
+    public async Task A_merged_GitHub_PR_with_a_verified_review_starts_and_resumes_only_under_its_GitHub_prompt()
+    {
+        const string github = "achieveai/LmDotnetTools";
+        var key = PrCommands.ParseRepo(github).NormalizedKey;
+        var alpha = Db(
+            "alpha",
+            (
+                $"reviewd/review-run/{key}/1037",
+                new JsonObject
+                {
+                    ["repository"] = github,
+                    ["prId"] = "1037",
+                    ["stage"] = "completed-verified",
+                    ["workspaceId"] = Workspace,
+                    ["artifactCommit"] = new JsonObject { ["commit"] = ArtifactCommit },
+                }.ToJsonString()
+            ),
+            (
+                $"reviewd/pr-snapshot/{key}",
+                new JsonObject
+                {
+                    ["1037"] = new JsonObject { ["Lifecycle"] = "Merged", ["LastChangedAt"] = Now.AddDays(-1) },
+                }.ToJsonString()
+            )
+        );
+
+        var (scan, plan) = await PlanAsync(new FakeHttpMessageHandler(), [], Target("alpha", alpha));
+
+        plan.Select(entry => (entry.Pick.Pr.Label, entry.Pick.Kind))
+            .Should()
+            .Equal(("LmDotnetTools !1037", JudgeBatch.Kind.Start));
+        scan.Counts.Keys.Should().Equal("Start");
+        var settings = S_settings with { GithubPromptSha256 = "github-sha" };
+        settings
+            .SamePrompt(
+                new JsonObject { ["promptTemplateSha256"] = "prompt-sha", ["githubPromptSha256"] = "github-sha" }
+            )
+            .Should()
+            .BeTrue();
+        settings
+            .SamePrompt(new JsonObject { ["promptTemplateSha256"] = "prompt-sha", ["githubPromptSha256"] = "older" })
+            .Should()
+            .BeFalse("a judgment begun under another GitHub section is another prompt");
+        settings
+            .SamePrompt(new JsonObject { ["promptTemplateSha256"] = "prompt-sha" })
+            .Should()
+            .BeTrue("an ADO judgment names no GitHub section");
+    }
+
     // Two lanes share one install as shards 0/2 and 1/2. The even lane's judge on 7002 is in flight and has spent
     // $4: the odd lane neither waits for it nor charges its cost (it reads nothing of it on the host), and plans only
     // the odd PRs, newest merge first. The even lane still waits for its own judge before 7004.

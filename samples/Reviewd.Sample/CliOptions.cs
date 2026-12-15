@@ -569,7 +569,7 @@ internal sealed class CliOptions
           0    completed, completed-draft, skip, or preview done
           1    failed, failed-precondition, failed-no-output, capped, refused, or still running (rerun to resume)
           2    usage error
-          3    ADO threads changed while the judge ran (inspect the PR by hand)
+          3    the PR's threads or comments changed while the judge ran (inspect the PR by hand)
           4    PR is not completed yet (nothing to judge; no judgment written)
           130  Ctrl+C (remote work may continue)
 

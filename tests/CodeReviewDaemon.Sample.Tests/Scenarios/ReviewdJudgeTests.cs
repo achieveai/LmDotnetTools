@@ -1408,6 +1408,13 @@ public sealed class ReviewdJudgeTests
         (await Refusal("gpt-6-luna")).Should().StartWith("--provider gpt-6-luna is unavailable");
         (await Refusal("gpt-6.2-sol", mode: "no-such-mode")).Should().StartWith("--mode no-such-mode is not a mode");
         (await Refusal("gpt-6.2-sol", template: " \n")).Should().StartWith("The judge prompt template is empty");
+        // A blank --prompt-file is refused before a GitHub (or would-post) section makes the composed text non-blank.
+        FluentActions
+            .Invoking(() => JudgeRunner.JudgeTemplate(" \n", null, "## 13. GitHub PRs"))
+            .Should()
+            .Throw<InvalidOperationException>()
+            .WithMessage("The judge prompt template is empty*");
+        JudgeRunner.JudgeTemplate("Judge it.\n", null, "## 13").Should().Be("Judge it.\n\n## 13");
         (await Refusal("gpt-6.2-sol", template: new string('x', 100 * 1024)))
             .Should()
             .StartWith("The judge prompt is ")
@@ -1700,10 +1707,11 @@ public sealed class ReviewdJudgeTests
 
         json.Should().Contain("\U0001F600");
         Encoding.UTF8.GetByteCount(json).Should().BeGreaterThan(2 * JudgeRunner.ArgvLimitBytes);
-        argv.Take(5).Should().Equal("python3", "-B", "-c", "pass", "judge-inputs");
-        argv[5].Should().Be($"--args-parts={argv.Count - 7}");
+        argv.Take(5).Should().Equal("python3", "-I", "-B", "-c", JudgeRunner.ScriptLoader);
+        argv[6].Should().Be("judge-inputs");
+        argv[7].Should().Be($"--args-parts={argv.Count - 9}");
         argv.Should().OnlyContain(a => Encoding.UTF8.GetByteCount(a) <= JudgeRunner.ArgvLimitBytes);
-        var read = await ReadArgvAsync(python!, argv.Skip(4));
+        var read = await ReadArgvAsync(python!, argv.Skip(6));
         read["phase"]!.GetValue<string>().Should().Be("judge-inputs");
         read["template"]!.GetValue<string>().Should().Be("the template");
         JsonNode.DeepEquals(read["args"], JsonNode.Parse(json)).Should().BeTrue("the pieces join back exactly");
@@ -1711,14 +1719,54 @@ public sealed class ReviewdJudgeTests
         // each half of a surrogate pair as 3 bytes would split it here).
         var straddle = $"{{\"s\":\"{new string('x', JudgeRunner.ArgvLimitBytes - 9)}\U0001F600\"}}";
         var cut = JudgeRunner.ScriptArgv("pass", "judge-inputs", straddle, null);
-        cut.Should().HaveCount(8);
-        Encoding.UTF8.GetByteCount(cut[6]).Should().Be(JudgeRunner.ArgvLimitBytes - 3);
-        cut[7].Should().Be("\U0001F600\"}");
-        (await ReadArgvAsync(python!, cut.Skip(4)))["args"]!["s"]!.GetValue<string>().Should().EndWith("x\U0001F600");
+        cut.Should().HaveCount(10);
+        Encoding.UTF8.GetByteCount(cut[8]).Should().Be(JudgeRunner.ArgvLimitBytes - 3);
+        cut[9].Should().Be("\U0001F600\"}");
+        (await ReadArgvAsync(python!, cut.Skip(6)))["args"]!["s"]!.GetValue<string>().Should().EndWith("x\U0001F600");
         JudgeRunner
             .ScriptArgv("pass", "judge-snapshot", "{}", null)
+            .Skip(6)
             .Should()
-            .Equal(["python3", "-B", "-c", "pass", "judge-snapshot", "{}"], "small arguments stay one argument");
+            .Equal(["judge-snapshot", "{}"], "small arguments stay one argument");
+    }
+
+    // The script goes packed after a one-line loader (as text it outgrew the 120 KiB one-argument limit), with -I so
+    // the judge-writable working directory is never on sys.path. The loader runs it as __main__ and leaves the
+    // script's own arguments where read_argv looks for them. The production script packs well under the limit.
+    [SkippableFact]
+    public async Task The_judge_script_travels_packed_and_runs_as_main_with_its_own_arguments()
+    {
+        var python = await ReviewdSummaryReplyTests.FindPythonAsync();
+        Skip.If(python is null, "no python3 on PATH");
+        var argv = JudgeRunner.ScriptArgv(
+            "import sys\nprint(__name__, sys.argv[1:], '' not in sys.path)",
+            "judge-snapshot",
+            "{}",
+            "the template"
+        );
+        var start = new System.Diagnostics.ProcessStartInfo(python!)
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        foreach (var argument in argv.Skip(1))
+            start.ArgumentList.Add(argument);
+        using var process = System.Diagnostics.Process.Start(start)!;
+        var output = await process.StandardOutput.ReadToEndAsync();
+        var error = await process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+
+        argv.Take(4).Should().Equal("python3", "-I", "-B", "-c");
+        process.ExitCode.Should().Be(0, error);
+        output.Trim().Should().Be("__main__ ['judge-snapshot', '{}', 'the template'] True");
+        await using var script = typeof(JudgeRunner).Assembly.GetManifestResourceStream(JudgeRunner.ScriptResource)!;
+        var packed = JudgeRunner.ScriptArgv(
+            await new StreamReader(script).ReadToEndAsync(),
+            "judge-outputs",
+            "{}",
+            null
+        );
+        Encoding.UTF8.GetByteCount(packed[5]).Should().BeLessThan(JudgeRunner.ArgvLimitBytes / 2);
     }
 
     [Fact]
