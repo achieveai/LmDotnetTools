@@ -8,6 +8,9 @@
 # REVIEWD_JUDGE_LOCK names another), not per install, so
 # this tick and the ADO install's take turns: a tick that finds the other judging reports busy and starts nothing.
 $ErrorActionPreference = 'Stop'
+# The batch's exit 3 must reach the STOPPED latch and a close's exit 6 the retry branch: with native-command errors
+# on (a profile or a later PowerShell default), Stop would turn either into the trap's exit 1 first.
+$PSNativeCommandUseErrorActionPreference = $false
 $root = $PSScriptRoot; $state = Join-Path $root 'state'; $jh = Join-Path $state 'judge'
 $stop = Join-Path $jh 'STOPPED'; $log = Join-Path $jh 'judge-tick.log'; $pendingFailed = $false
 function Log([string] $m) { Add-Content -LiteralPath $log -Value "$([DateTime]::UtcNow.ToString('o')) $m" -Encoding utf8 }

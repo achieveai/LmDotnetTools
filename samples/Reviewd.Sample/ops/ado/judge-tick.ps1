@@ -5,6 +5,9 @@
 # Stop gracefully: create state\judge\STOPPED (running judges finish, none start, nothing closes). Resume: delete it.
 # Any batch failure latches STOPPED with the reason, like the Linux tick.
 $ErrorActionPreference = 'Stop'
+# The batch's exit 3 must reach the STOPPED latch and a close's exit 6 the retry branch: with native-command errors
+# on (a profile or a later PowerShell default), Stop would turn either into the trap's exit 1 first.
+$PSNativeCommandUseErrorActionPreference = $false
 $root = $PSScriptRoot; $state = Join-Path $root 'state'; $jh = Join-Path $state 'judge'
 $stop = Join-Path $jh 'STOPPED'; $log = Join-Path $jh 'judge-tick.log'; $pendingFailed = $false
 function Log([string] $m) { Add-Content -LiteralPath $log -Value "$([DateTime]::UtcNow.ToString('o')) $m" -Encoding utf8 }

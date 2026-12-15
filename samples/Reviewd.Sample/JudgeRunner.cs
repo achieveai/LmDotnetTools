@@ -41,6 +41,14 @@ internal static class JudgeRunner
     private const string GithubResource = "Reviewd.Sample.Prompts.merged-judge-github.md";
     internal const string ScriptResource = "Reviewd.Sample.JudgeSandbox.py";
 
+    /// <summary>
+    ///     The <c>-c</c> program that runs a packed JudgeSandbox.py as <c>__main__</c>: it takes the packed script
+    ///     out of <c>sys.argv</c>, so the script reads its own arguments from <c>sys.argv[1:]</c> as before.
+    /// </summary>
+    internal const string ScriptLoader =
+        "import base64,sys,zlib;exec(compile(zlib.decompress(base64.b64decode(sys.argv.pop(1))),"
+        + "'JudgeSandbox.py','exec'),{'__name__':'__main__'})";
+
     // Linux limits each argv string to 128 KiB; the gateway passes argv through unchanged.
     internal const int ArgvLimitBytes = 120 * 1024;
 
@@ -260,14 +268,7 @@ internal static class JudgeRunner
         // A GitHub PR's section overrides the ADO-only parts of the template. Like the would-post section it is
         // identified on its own, so the base template, and every ADO judgment's identity, stays the same.
         var githubPrompt = github ? await ReadResourceAsync(GithubResource, ct) : null;
-        var judgeTemplate = template;
-        foreach (var section in new[] { wouldPostPrompt, githubPrompt })
-        {
-            if (section is not null)
-            {
-                judgeTemplate = judgeTemplate.TrimEnd() + "\n\n" + section;
-            }
-        }
+        var judgeTemplate = JudgeTemplate(template, wouldPostPrompt, githubPrompt);
         if (
             review["repository"]?.GetValue<string>()?.Equals(repo.DisplayName, StringComparison.OrdinalIgnoreCase)
                 != true
@@ -1271,6 +1272,25 @@ internal static class JudgeRunner
     }
 
     /// <summary>
+    ///     The base template with each section (would-post, GitHub) that applies appended. A blank base is refused
+    ///     first: once a section is appended the composed text is not blank, so preflight alone would start a paid
+    ///     judge with no base instructions.
+    /// </summary>
+    internal static string JudgeTemplate(string template, params string?[] sections)
+    {
+        if (string.IsNullOrWhiteSpace(template))
+            throw new InvalidOperationException("The judge prompt template is empty; nothing was started.");
+        foreach (var section in sections)
+        {
+            if (section is not null)
+            {
+                template = template.TrimEnd() + "\n\n" + section;
+            }
+        }
+        return template;
+    }
+
+    /// <summary>
     ///     Refuse before any marker, receipt or dir when the host lacks the provider (or it is unavailable), the
     ///     mode, or the host contract, the template is blank, or the longest possible prompt is over the argv limit.
     /// </summary>
@@ -1395,9 +1415,22 @@ internal static class JudgeRunner
     ///     retried many times carries a long attempt history) goes as <c>--args-parts=&lt;k&gt;</c> and k pieces, each
     ///     within the limit, which the script joins. Throws, before anything runs, when the argv is still too long.
     /// </summary>
+    private static string Pack(string script)
+    {
+        using var packed = new MemoryStream();
+        using (
+            var zlib = new System.IO.Compression.ZLibStream(packed, System.IO.Compression.CompressionLevel.SmallestSize)
+        )
+            zlib.Write(Encoding.UTF8.GetBytes(script));
+        return Convert.ToBase64String(packed.ToArray());
+    }
+
     internal static List<string> ScriptArgv(string script, string phase, string json, string? promptTemplate)
     {
-        List<string> argv = ["python3", "-B", "-c", script, phase];
+        // -I: the store root is the working directory and the judge can write there, so neither it (sys.path[0] for
+        // -c) nor the user's site-packages, nor a PYTHON* variable, may supply a module a phase imports. The script
+        // goes packed (zlib, base64) after ScriptLoader: as text it outgrew the one-argument limit.
+        List<string> argv = ["python3", "-I", "-B", "-c", ScriptLoader, Pack(script), phase];
         if (Encoding.UTF8.GetByteCount(json) <= ArgvLimitBytes)
             argv.Add(json);
         else

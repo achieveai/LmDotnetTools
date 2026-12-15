@@ -2994,7 +2994,8 @@ public sealed class ReviewdShadowTests(ITestOutputHelper output) : LoggingTestBa
             }
             exit.Should().Be(0);
             gateway.SubmitSessions.Should().Equal("judge-session");
-            // The submit's args are ["-B", "-c", <script>, "judge-inputs", <args JSON>, <prompt template>].
+            // The submit's args are ["-I", "-B", "-c", <loader>, <packed script>, "judge-inputs", <args JSON>,
+            // <prompt template>].
             var argv = JsonNode.Parse(gateway.LastSubmitBody!)!["args"]!
                 .AsArray()
                 .Select(a => a!.GetValue<string>())
@@ -3127,7 +3128,7 @@ public sealed class ReviewdShadowTests(ITestOutputHelper output) : LoggingTestBa
             WorkspaceRelativePath = "workspace",
             Execute = (_, args) =>
                 Task.FromResult(
-                    args[3] switch
+                    args[5] switch
                     {
                         "judge-snapshot" => (0, """{"status":"ok","compare":"unchanged"}""", ""),
                         "judge-outputs" => (
@@ -3137,7 +3138,7 @@ public sealed class ReviewdShadowTests(ITestOutputHelper output) : LoggingTestBa
                                 : """{"status":"ok","stage":"final"}""",
                             ""
                         ),
-                        _ => throw new InvalidOperationException($"Unexpected judge phase {args[3]}"),
+                        _ => throw new InvalidOperationException($"Unexpected judge phase {args[5]}"),
                     }
                 ),
         };

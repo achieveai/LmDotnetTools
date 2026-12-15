@@ -10,7 +10,8 @@ argv: <phase> <argsJson> [<prompt template>]. Prints one JSON object; a nonzero 
   close-commit    build the close commit in a temporary index; with push, push it (never forced) and verify it
   close-prune     delete each round's review branch on the remote once main holds it (a lease on its tip)
 ADO access is GET only, through the installed kit's Gateway transport. GitHub access (argsJson provider "github") is
-GET, plus one read-only GraphQL query for review threads, through the installed kit's GitHubClient. Git commands are
+GET, plus one read-only GraphQL query for review threads, through this script's own GitHubReader (curl through the
+sandbox proxy): it imports nothing from the judge-writable workspace. Git commands are
 read-only, except that the close
 phases write objects, refs/reviewd/close/<nonce>/* and .scratch/reviewd-close/<nonce> (both removed at the end, or by a
 later close-sweep), close-commit pushes main and close-prune deletes merged review branches. Host facts (review receipts, conversation usage) arrive in argsJson; this script never opens a
@@ -31,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 from urllib.parse import quote, unquote
 
@@ -38,7 +40,8 @@ COMPLETENESS = {0: "InProgress", 1: "Partial", 2: "Complete"}
 # Material that must never land in the inputs (they sit in a git working tree) or in a close commit. Both scans read
 # JSON text too (json.dumps of ADO data, the judge's judgment.json), so a quote may come escaped (\" or \\\"): "\\*"
 # before each quote. An authorization header counts as its scheme (Basic, Bearer, token) and a credential of 16+
-# token characters with a digit, "+", "/" or "=", which a word such as "authentication" lacks. The last two branches:
+# token characters with a digit, "+", "/" or "=", which a word such as "authentication" lacks. A classic (ghp_) or
+# fine-grained (github_pat_, 82 characters after the prefix) GitHub token counts whole. The last two branches:
 # an Azure AD client secret (3 chars, a digit, "Q~", 31-34 more), and a client_secret/clientSecret/password, or an
 # authorization with no scheme, assigned a real-looking value (8+ chars with a letter and a digit; not <...>, ***,
 # $VAR, ${VAR} or changeme). The same value rule covers a connection string's Pwd= (not a shell's PWD=/path) and a
@@ -46,7 +49,8 @@ COMPLETENESS = {0: "InProgress", 1: "Partial", 2: "Complete"}
 SECRET_PATTERN = re.compile(r"(?i)(bearer\s+[a-z0-9._~+/=-]{20,}|eyJ[a-zA-Z0-9_-]{20,}\.[a-zA-Z0-9_-]{10,}"
                             r"|authorization\\*[\"']?\s*[:=]\s*\\*[\"']?\s*(?:basic|bearer|token)\s+(?=[^\s\"'<>\\]*[0-9+/=])"
                             r"[a-z0-9+/=._~-]{16,}"
-                            r"|AccountKey=|SharedAccessSignature|sig=[A-Za-z0-9%+/]{20,}|ghp_[A-Za-z0-9]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY"
+                            r"|AccountKey=|SharedAccessSignature|sig=[A-Za-z0-9%+/]{20,}|ghp_[A-Za-z0-9]{30,}"
+                            r"|github_pat_[A-Za-z0-9_]{50,}|-----BEGIN [A-Z ]*PRIVATE KEY"
                             r"|(?<![A-Za-z0-9_~.-])[A-Za-z0-9_~.]{3}\dQ~[A-Za-z0-9_~.-]{31,34}(?![A-Za-z0-9_~.-])"
                             r"|(?:(?:client_?secret|password|authorization)\\*[\"']?\s*[:=]|\bpwd\s*=(?![\s\"'\\]*[/~])|--client-secret(?:\s+|=))"
                             r"\s*\\*[\"']?(?![<*$%{\[]|changeme|redacted|placeholder|your)"
@@ -207,10 +211,87 @@ GITHUB_THREAD_PAGES = 50
 GITHUB_COMMITS_CAP, GITHUB_COMPARE_FILES_CAP = 250, 300
 
 
+GITHUB_API = "https://api.github.com"
+GITHUB_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+
+
+class GitHubError(Exception):
+    """A GitHub read that failed. Never caught as "no data": a phase that cannot read fails."""
+
+
+class GitHubNotFound(GitHubError):
+    """HTTP 404."""
+
+
+class GitHubReader:
+    """Read-only GitHub access through the sandbox's egress proxy, as the kit's review_github.GitHubClient reads. The
+    judge phases carry their own copy and import nothing from the workspace: the kit lives in the judge's writable
+    store, so a judge could rewrite it, and a post-check that imported it could report a changed PR as unchanged."""
+
+    def __init__(self, owner, repository, timeout=30, retries=2):
+        if not all(GITHUB_NAME.fullmatch(p) and p not in (".", "..") for p in (owner, repository)):
+            die("unsafe GitHub owner or repository name")
+        self.owner, self.repository, self.timeout, self.retries, self.last_link = owner, repository, timeout, retries, ""
+
+    def request(self, path):
+        # Every path is built here from ids, a sha and a quoted file path; none comes from GitHub.
+        return self._send(f"{GITHUB_API}/repos/{quote(self.owner, safe='')}/{quote(self.repository, safe='')}/{path}")
+
+    def graphql(self, query, variables):
+        result = self._send(f"{GITHUB_API}/graphql", json.dumps({"query": query, "variables": variables}))
+        if not isinstance(result, dict) or result.get("errors") or not isinstance(result.get("data"), dict):
+            raise GitHubError("GitHub GraphQL query failed")
+        return result["data"]
+
+    def get_pages(self, path):
+        """Every item of a list; fails rather than return a truncated one."""
+        values, sep = [], "&" if "?" in path else "?"
+        for page in range(1, 51):
+            result = self.request(f"{path}{sep}per_page=100&page={page}")
+            if not isinstance(result, list):
+                raise GitHubError("GitHub list response is not an array")
+            values.extend(result)
+            if 'rel="next"' not in self.last_link:
+                return values
+        raise GitHubError("GitHub pagination exceeded 50 pages")
+
+    def _send(self, url, body=None):
+        for attempt in range(self.retries + 1):
+            with tempfile.TemporaryDirectory(prefix="judge-github-") as tmp:
+                headers, output, request = Path(tmp) / "headers", Path(tmp) / "body", Path(tmp) / "request"
+                cmd = ["curl", "--disable", "--silent", "--show-error", "--proto", "=https", "--max-time", str(self.timeout),
+                       "--request", "GET" if body is None else "POST", "--dump-header", str(headers),
+                       "--output", str(output), "--write-out", "%{http_code}", "--header", "Accept: application/vnd.github+json",
+                       "--header", "X-GitHub-Api-Version: 2022-11-28", "--header", "User-Agent: reviewd-judge"]
+                if body is not None:
+                    request.write_text(body, encoding="utf-8")
+                    cmd += ["--header", "Content-Type: application/json", "--data-binary", f"@{request}"]
+                try:
+                    p = subprocess.run(cmd + [url], capture_output=True, timeout=self.timeout + 5)
+                    status = int(p.stdout) if p.returncode == 0 else None
+                except (OSError, subprocess.TimeoutExpired, ValueError):
+                    status = None
+                if status is None:
+                    raise GitHubError("GitHub transport failed; check the sandbox proxy (no credentials logged)")
+                head = headers.read_text(encoding="iso-8859-1") if headers.exists() else ""
+                fields = {k.strip().lower(): v.strip() for k, sep, v in (h.partition(":") for h in head.splitlines()) if sep}
+                self.last_link, retry = fields.get("link", ""), fields.get("retry-after", "")
+                if status in (429, 500, 502, 503, 504) and attempt < self.retries:
+                    time.sleep(min(30, int(retry)) if retry.isdigit() else min(2 ** attempt, 8))
+                    continue
+                if status == 404:
+                    raise GitHubNotFound("GitHub read failed (HTTP 404)")
+                if not 200 <= status < 300:
+                    raise GitHubError(f"GitHub read failed (HTTP {status})")
+                try:
+                    return json.loads(output.read_bytes())
+                except (ValueError, OSError):
+                    raise GitHubError("GitHub returned a non-JSON response") from None
+        raise GitHubError("GitHub retry limit reached")
+
+
 def github():
-    sys.path.insert(0, str(root / ".claude/skills/review-setup/scripts"))
-    import review_github
-    return review_github, review_github.GitHubClient(args["org"], args["repo"])
+    return GitHubReader(args["org"], args["repo"])
 
 
 def github_pr_detail(client, owner, repo, pr):
@@ -264,13 +345,52 @@ def github_discussion(client, pr, limitations):
     die(f"GitHub review threads run past {GITHUB_THREAD_PAGES} pages; no complete ID snapshot is possible")
 
 
+# "[#129](https://github.com/achieveai/NScript/issues/129)": a reference whose link names its repository.
+LINKED_REFERENCE = re.compile(r"\[#\d{1,7}\]\(\s*(https://github\.com/([A-Za-z0-9][\w.-]*)/([A-Za-z0-9][\w.-]*)/"
+                              r"(?:issues|pull)/(\d{1,7})(?!\d)[^)\s]*)\s*\)", re.IGNORECASE)
+
+
+def github_linked_issues(client, title, body, pr):
+    """The issues the PR text names with a bare #N, read like review_github._linked_issues (whose shape the packet
+    keeps); a link to another repository's issue is listed as external and not read."""
+    external = []
+
+    def set_aside(link):
+        url, owner, name, number = link.groups()
+        if (owner.lower(), name.lower()) == (client.owner.lower(), client.repository.lower()):
+            return link.group(0)
+        external.append({"repository": f"{owner}/{name}", "id": int(number), "url": url})
+        return " "  # not "", so the text on each side cannot join into a new #N
+
+    text = LINKED_REFERENCE.sub(set_aside, title + "\n" + body)
+    numbers = sorted({int(n) for n in re.findall(r"(?<![\w/])#(\d{1,7})\b", text)} - {int(pr)})
+    issues, warnings, not_found = {}, [], []
+    for number in numbers[:50]:
+        try:
+            raw = client.request(f"issues/{number}")
+            issues[str(number)] = {"id": number, "title": raw.get("title", ""), "body": raw.get("body") or "",
+                                   "state": raw.get("state"), "is_pull_request": "pull_request" in raw,
+                                   "url": raw.get("html_url")}
+        except GitHubNotFound:
+            not_found.append(number)
+        except GitHubError:
+            warnings.append(f"Linked issue {number} is unavailable.")
+    if len(numbers) > 50:
+        warnings.append("More than 50 linked issue references; only the first 50 were read.")
+    return {"items": issues, "external": external, "not_found": not_found, "warnings": warnings,
+            "complete": not warnings}
+
+
 def github_id_snapshot(discussion):
     """What judge-snapshot compares on GitHub: every comment and review by type and id, with its edit time, review state
     and a hash of its text (a review has no edit time), and every review thread's resolved state."""
     comments = {f"{kind}/{c['id']}": {"updatedAt": c.get("updated_at") or c.get("submitted_at"), "state": c.get("state"),
                                       "bodySha256": hashlib.sha256((c.get("body") or "").encode()).hexdigest()}
                 for kind in GITHUB_LISTS for c in discussion[kind]}
-    threads = {t["id"]: {"isResolved": t["isResolved"]} for t in discussion["reviewThreads"]}
+    # The resolver too: a thread reopened and resolved again by someone else ends as it began, but who closed it
+    # changed. (No GitHub snapshot predates resolvedBy; an ADO one has no threads in this form.)
+    threads = {t["id"]: {"isResolved": t["isResolved"], "resolvedBy": t.get("resolvedBy")}
+               for t in discussion["reviewThreads"]}
     return {"provider": "github", "fetchedAt": utcnow(), "threadCount": len(threads), "commentCount": len(comments),
             "comments": comments, "threads": threads}
 
@@ -407,7 +527,8 @@ def github_index(discussion, ours, first_review_at, limitations):
                 "threadResolved": t["isResolved"] if t else None, "chars": len(body),
                 "beforeFirstReview": bool(when and when < first_review_at), "ours": (kind, cid) in ours}
         if (kind, cid) not in ours and body.strip() and user.get("id") in operator_ids:
-            marker = "revobot" in body.lower()
+            # The literal marker, not a mention: "ask Revobot to re-check" is the operator's own comment.
+            marker = "[Revobot]" in body
             item["operatorAuthored"] = "ours-unreceipted" if marker else "operator-manual"
             (unreceipted if marker else manual).append({"commentType": kind, "commentId": cid, "publishedDate": published})
         rows.append(item)
@@ -906,10 +1027,11 @@ def judge_inputs():
 
     # --- PR detail first: only a completed PR is judged, and nothing is written for another status.
     if gh:
-        review_github, client = github()
+        client = github()
         pr_detail = github_pr_detail(client, org, repo, pr)
         # A merged PR is "completed", ADO's word, which judge close and the prompt read.
-        pr_status = review_github._lifecycle(pr_detail)
+        pr_status = ("active" if pr_detail.get("state") == "open" else
+                     "completed" if pr_detail.get("merged_at") else "abandoned")
     else:
         review_ado, transport = ado()
         number, pr_detail = fetch_pr_detail(transport, project, repo, pr)
@@ -1077,7 +1199,7 @@ def judge_inputs():
         for head in sorted({rd["headSha"] for rd in rounds if rd["headSha"]} - {final_head}):
             try:
                 ch = github_changes(client.request(f"compare/{head}...{final_head}"))
-            except review_github.GitHubNotFound:
+            except GitHubNotFound:
                 limitations.append(f"compare {head[:12]}...{final_head[:12]}: GitHub has no such commit (404), so the "
                                    "files changed after that round are unknown")
                 continue
@@ -1085,9 +1207,7 @@ def judge_inputs():
                 limitations.append(f"compare {head[:12]}...{final_head[:12]} lists only its first "
                                    f"{GITHUB_COMPARE_FILES_CAP} files")
             changes[f"github-changes-{head[:12]}-to-{final_head[:12]}.json"] = ch
-        linked = review_github._linked_issues(client, {
-            "title": pr_detail.get("title") or "", "description": pr_detail.get("body") or "", "pr_number": int(pr),
-            "repository": {"owner": org, "name": repo}})
+        linked = github_linked_issues(client, pr_detail.get("title") or "", pr_detail.get("body") or "", pr)
         limitations.extend(linked["warnings"])
         comment_rows, operator_ids, unreceipted, operator_manual = github_index(discussion, ours, first_review_at,
                                                                                  limitations)
@@ -1441,8 +1561,7 @@ def judge_snapshot():
     if (before.get("provider") == "github") != gh:
         die(f"before snapshot {before_path} is not a {'GitHub' if gh else 'ADO'} snapshot; refusing to compare")
     if gh:
-        _, client = github()
-        after = github_id_snapshot(github_discussion(client, args["pr"], []))
+        after = github_id_snapshot(github_discussion(github(), args["pr"], []))
     else:
         _, transport = ado()
         after = id_snapshot(fetch_threads(transport, pr_api(args["projectId"], args["repositoryId"], args["pr"])))
@@ -1453,10 +1572,18 @@ def judge_snapshot():
                       "compare": (github_compare if gh else compare)(before, after)}))
 
 
+JUDGE_OUTPUTS = ("judgment.json", "judgment.md")  # JudgeClose.Outputs archives the same two, no other file
+
+
 def judge_outputs():
     path = judgment_dir()
-    files = [{"path": str(p.relative_to(path)), "sha256": sha256_file(p), "bytes": p.stat().st_size}
-             for p in sorted(path.rglob("*")) if p.is_file() and p.relative_to(path).parts[0] != "inputs"]
+    # Only the judgment's own two files, each a regular file: close files what this lists into the review store, so
+    # a link (to a credential, say) or another file the judge left here would carry workspace content there.
+    for name in JUDGE_OUTPUTS:
+        if (path / name).is_symlink() or (path / name).exists() and not (path / name).is_file():
+            die(f"{args['judgmentRel']}/{name} is not a regular file")
+    files = [{"path": name, "sha256": sha256_file(path / name), "bytes": (path / name).stat().st_size}
+             for name in JUDGE_OUTPUTS if (path / name).is_file()]
     target, judgment, stage = path / "judgment.json", None, "missing"
     if target.is_file():
         try:
