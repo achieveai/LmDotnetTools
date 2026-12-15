@@ -547,6 +547,44 @@ public class CapabilityTiersTests
         logger.Starting("Capabilities inert").Should().BeEmpty();
     }
 
+    // A refused same-session switch (an empty sandbox listing, a failed connect) discards a stage whose PATCH already
+    // moved the gateway to its tiers. The discard puts the live view back, so the Skill the live agent keeps and the
+    // gateway agree again, unless a newer write (here a later stage) already replaced the discarded stage's tiers.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StageDiscardedAfterItsPatch_RestoresTheLiveTiers_UnlessANewerWriteFollowed(bool newerStage)
+    {
+        var gw = new FakeSkillGateway();
+        using var tiers = new CapabilityTiers(T, await StoreAsync(T), NullLogger.Instance);
+        (await BuildAsync(tiers, Tiers(["skill:alpha:a"], [PinP]), gw, T)).Should().BeTrue();
+        var liveSkill = SkillDescription(tiers);
+        liveSkill.Should().Be(FakeSkillGateway.SkillText(["alpha:a", "alpha:p"]), "guard: the live tiers");
+
+        var refused = await tiers.StageAsync(Tiers(["skill:alpha:a"], [PinP, "skill:alpha:b"]), gw.For(T), default);
+        gw.ListedNames(T).Should().Equal(["alpha:a", "alpha:b", "alpha:p"], "guard: the stage's PATCH landed");
+        using var newer = newerStage
+            ? await tiers.StageAsync(Tiers(["skill:alpha:a"], [PinP, "skill:beta:c"]), gw.For(T), default)
+            : null;
+        var patches = gw.Patches.Count;
+
+        refused.Dispose();
+        await refused.Restored;
+
+        SkillDescription(tiers).Should().Be(liveSkill, "a discarded build never changes the live Skill");
+        if (newerStage)
+        {
+            gw.Patches.Should().HaveCount(patches, "the newer stage's tiers are not rolled back");
+            gw.ListedNames(T).Should().Equal("alpha:a", "alpha:p", "beta:c");
+        }
+        else
+        {
+            gw.Patches.Should().HaveCount(patches + 1);
+            gw.ListedNames(T).Should().Equal(["alpha:a", "alpha:p"], "the gateway is back on the live view");
+            SkillDescription(tiers).Should().Be(FakeSkillGateway.SkillText(gw.ListedNames(T)));
+        }
+    }
+
     // F-016: a root rotation that lands between a build's stage and its commit (a compaction that finished while a
     // switch was building) is not undone by the commit. The next window starts after that rotation's checkpoint, the
     // persisted revision never goes down, and the build's newly pinned key is still listed.

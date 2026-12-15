@@ -1426,8 +1426,14 @@ internal static class ReviewRunner
                 {
                     // A title match is written to (its model switched, then thawed) only while the PR's binding was
                     // never cleared; the claim checks again.
-                    await RefuseIfTitleMatchClearedAsync();
-                    await client.EnsureConversationReusableAsync(thread, workspace, provider, mode, ct);
+                    _ = await WritePriorConversationAsync(
+                        "Provider reconciliation",
+                        async () =>
+                        {
+                            await client.EnsureConversationReusableAsync(thread, workspace, provider, mode, ct);
+                            return true;
+                        }
+                    );
                 }
             }
             // This wait runs before the claim is re-taken, so a retained owner must renew its own lease here.
@@ -1457,31 +1463,10 @@ internal static class ReviewRunner
             // that cannot freeze was never frozen.
             if (!resume && !cleanupOnly)
             {
-                await RefuseIfTitleMatchClearedAsync();
-                // The thaw loads the conversation's agent, which a host refuses with 503 while it cannot build one
-                // (sandbox_unavailable: the gateway is still restoring the session's tools). Retried like a refused
-                // send, on the same bound; no slot is claimed yet, so there is no claim to renew.
-                S2SFreezeResult thawed;
-                for (var thawAttempt = 1; ; thawAttempt++)
-                {
-                    try
-                    {
-                        thawed = await client.SetFrozenAsync(thread, frozen: false, ct);
-                        break;
-                    }
-                    catch (HttpRequestException failure)
-                        when (failure.StatusCode == HttpStatusCode.ServiceUnavailable && thawAttempt < SendAttempts)
-                    {
-                        Console.Error.WriteLine(
-                            $"Unfreeze of {thread} got 503 (attempt {thawAttempt}/{SendAttempts}); retrying."
-                        );
-                        for (var poll = 0; poll < SendRetryPolls; poll++)
-                        {
-                            await delay(ct);
-                        }
-                    }
-                }
-
+                var thawed = await WritePriorConversationAsync(
+                    "Unfreeze",
+                    () => client.SetFrozenAsync(thread, frozen: false, ct)
+                );
                 if (thawed.Refusal is { } refusal and not "not_freezable")
                 {
                     throw new InvalidOperationException($"Host refused to unfreeze {thread}: {refusal}.");
@@ -2204,6 +2189,33 @@ internal static class ReviewRunner
             titleMatch is null
                 ? Task.CompletedTask
                 : PrThreadBindings.RefuseIfClearedAsync(connection, null, repo, pr, ct);
+        // A re-review's writes to its prior conversation before the claim (its model switch, its thaw) load the
+        // conversation's agent, which a host refuses with 503 while it cannot build one (sandbox_unavailable: the
+        // gateway is still restoring the session's tools). Retried like a refused send, on the same bound; no slot is
+        // claimed yet, so there is no claim to renew. A title match checks its clear before every attempt, so a clear
+        // made during a backoff stops the next write.
+        async Task<T> WritePriorConversationAsync<T>(string what, Func<Task<T>> write)
+        {
+            for (var attempt = 1; ; attempt++)
+            {
+                await RefuseIfTitleMatchClearedAsync();
+                try
+                {
+                    return await write();
+                }
+                catch (HttpRequestException failure)
+                    when (failure.StatusCode == HttpStatusCode.ServiceUnavailable && attempt < SendAttempts)
+                {
+                    Console.Error.WriteLine(
+                        $"{what} of {thread} got 503 (attempt {attempt}/{SendAttempts}); retrying."
+                    );
+                    for (var poll = 0; poll < SendRetryPolls; poll++)
+                    {
+                        await delay(ct);
+                    }
+                }
+            }
+        }
         async Task SaveAsync(bool claimRequired = true)
         {
             // Extend the slot lease on every progress checkpoint so a live review is never mistaken for a dead one
