@@ -863,6 +863,9 @@ public sealed class ReviewdJudgeCloseTests
         matched.Skip(secrets.Length).Should().AllBeEquivalentTo(false, "these are not secrets");
     }
 
+    // Stands in for a private key's material: base64 enough to count, not a key.
+    private const string KeyBody = "MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgO";
+
     // Every credential shape the README lists.
     private static readonly string[] ListedSecretShapes =
     [
@@ -875,7 +878,7 @@ public sealed class ReviewdJudgeCloseTests
         "SharedAccessSignature=sv=2022",
         "sig=abcdefghijklmnopqrstuvwxyz",
         "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
-        "-----BEGIN RSA PRIVATE KEY-----",
+        "-----BEGIN RSA PRIVATE KEY-----\n" + KeyBody,
         "the app secret Xyz7Q~abcdefghijklmnopqrstuvwxyz012345 leaked",
         "password = \"Sup3rS3cret99\"",
         "\"password\": \"Sup3rS3cret99\"",
@@ -907,6 +910,8 @@ public sealed class ReviewdJudgeCloseTests
             "Authorization: Basic <base64 of user:pat>",
             "Authorization: Bearer $TOKEN",
             "Authorization: Basic authentication is disabled",
+            "TempFile(\"-----BEGIN RSA PRIVATE KEY-----\\nnot base64!\\n-----END RSA PRIVATE KEY-----\\n\")",
+            "the file starts with -----BEGIN PRIVATE KEY----- and holds a PKCS#8 key",
             "Authorization: <redacted>",
             "Authorization: $AUTH_HEADER",
             "\"authorization\": \"required\"",
@@ -1020,7 +1025,9 @@ public sealed class ReviewdJudgeCloseTests
 
         var refusals = await ReviewdJudgeTests.SandboxAsync(
             python!,
-            "[sandbox.redact_file('a.md', '-----BEGIN RSA PRIVATE KEY-----', '')[2],"
+            "[sandbox.redact_file('a.md', '-----BEGIN RSA PRIVATE KEY-----\\n"
+                + KeyBody
+                + "', '')[2],"
                 + " sandbox.redact_file('a.md', 'Authorization: Bearer\\nabcdefghijklmnopqrstuvwxyz0123', '')[2],"
                 + " sandbox.redact_file('a.json', '{\"p\": \"password=Sup3rS3cret99\"}', '')[2],"
                 + " setattr(sandbox, 'redact_secrets', lambda *a, **k: ('{', 1)),"
@@ -1038,6 +1045,44 @@ public sealed class ReviewdJudgeCloseTests
                     + "\"a.json would not stay valid JSON once redacted\",null,"
                     + "\"notes.md would not stay valid JSON once redacted\"]"
             );
+    }
+
+    // A private key's PEM header with no key material after it (a test of bad key input, a placeholder, prose) is no
+    // secret: close files it as written. Key material after it, on the same line or the next, in a diff, a C# string
+    // or a JSON string, still refuses the close, as does an encrypted key's Proc-Type: line.
+    [SkippableFact]
+    public async Task Redact_file_files_a_private_key_header_without_key_material()
+    {
+        var python = await ReviewdSummaryReplyTests.FindPythonAsync();
+        Skip.If(python is null, "no python3 on PATH");
+        string[] fake =
+        [
+            "+    TempFile(\"-----BEGIN RSA PRIVATE KEY-----\\nnot base64!\\n-----END RSA PRIVATE KEY-----\\n\");\n",
+            "-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n",
+            "-----BEGIN RSA PRIVATE KEY-----",
+        ];
+        string[] real =
+        [
+            "+-----BEGIN PRIVATE KEY-----\n+" + KeyBody + "\n",
+            "\"-----BEGIN RSA PRIVATE KEY-----\\n\" +\n    \"" + KeyBody + "\\n\"",
+            "{\"k\": \"-----BEGIN PRIVATE KEY-----\\n" + KeyBody + "\\n\"}",
+            "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n",
+        ];
+
+        var results = await ReviewdJudgeTests.SandboxAsync(
+            python!,
+            "[list(sandbox.redact_file('t.cs', s, '')) for s in data]",
+            new JsonArray([.. fake.Concat(real).Select(s => (JsonNode)s)])
+        );
+
+        results
+            .AsArray()
+            .Select(r => r!.ToJsonString())
+            .Should()
+            .Equal([
+                .. fake.Select(s => new JsonArray(s, 0, null).ToJsonString()),
+                .. real.Select(_ => new JsonArray(null, 0, "t.cs holds a private key").ToJsonString()),
+            ]);
     }
 
     // A list that ends with a marker: carried on, the next line with a letter would take the "other" key and break it.
@@ -2207,9 +2252,9 @@ public sealed class ReviewdJudgeCloseTests
     // A private key is not redacted: close never files one, so the whole close is refused, and so is a match that
     // spans two lines, which no single line holds. A private key on the line after a marker is still refused.
     [SkippableTheory]
-    [InlineData("-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n", "holds a private key")]
+    [InlineData("-----BEGIN RSA PRIVATE KEY-----\n" + KeyBody + "\n", "holds a private key")]
     [InlineData("Authorization: Bearer\nabcdefghijklmnopqrstuvwxyz0123\n", "matches a credential pattern across lines")]
-    [InlineData("AccountKey=\n-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n", "holds a private key")]
+    [InlineData("AccountKey=\n-----BEGIN RSA PRIVATE KEY-----\n" + KeyBody + "\n", "holds a private key")]
     public async Task Close_commit_refuses_a_credential_it_cannot_redact(string text, string why)
     {
         Skip.If(await ReviewdSummaryReplyTests.FindPythonAsync() is not "python3", "no python3 on PATH");
