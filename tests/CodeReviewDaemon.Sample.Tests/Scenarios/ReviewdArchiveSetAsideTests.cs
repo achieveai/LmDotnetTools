@@ -726,6 +726,204 @@ public sealed class ReviewdArchiveSetAsideTests
         }
     }
 
+    [SkippableFact]
+    public async Task A_copied_source_tree_is_archived_as_it_is_on_disk_with_names_and_attributes_git_cannot_keep_set_aside()
+    {
+        // A reviewer's copy of the source kept its .gitattributes, and git stored the files beside it with other line
+        // endings, so the commit no longer matched the disk (Blackstone #6022740). A name with a backslash, as .NET
+        // writes on Linux, failed the kit's own path check (VGbackend #5948720). The real kit checks the folder here.
+        var work = Directory.CreateTempSubdirectory("reviewd-set-aside-").FullName;
+        var script = Path.Combine(work, "sandbox.py");
+        using (
+            var resource = typeof(ReviewRunner).Assembly.GetManifestResourceStream(
+                "Reviewd.Sample.ReviewRunnerSandbox.py"
+            )!
+        )
+        using (var file = File.Create(script))
+            await resource.CopyToAsync(file);
+        try
+        {
+            const string harness = """
+                import ast, json, subprocess, sys
+                from pathlib import Path
+                kit, script, work = sys.argv[1], sys.argv[2], Path(sys.argv[3])
+                names = {'set_aside', 'set_aside_unarchivable', 'fitting_name', 'ARCHIVE_FILE_LIMIT'}
+                body = [n for n in ast.parse(Path(script).read_text(encoding='utf-8')).body
+                        if (isinstance(n, ast.FunctionDef) and n.name in names)
+                        or (isinstance(n, ast.Assign) and any(getattr(t, 'id', None) in names for t in n.targets))]
+                scope = {}
+                exec('import hashlib, json, os, shutil\nfrom pathlib import Path\n', scope)
+                exec(compile(ast.Module(body, []), 'sandbox', 'exec'), scope)
+                sys.path.insert(0, kit)
+                from review_commit import inventory
+
+                def git(*args):
+                    return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.com',
+                                           '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false',
+                                           '-C', str(work / 'outer'), *args],
+                                          check=True, capture_output=True, text=True).stdout.strip()
+
+                folder, quarantine = work / 'outer' / 'PRs' / 'x-1', work / 'quarantine'
+                copy = folder / 'scratch-head'
+                (copy / 'src').mkdir(parents=True)
+                (copy / '.gitattributes').write_text('* text=auto\n')
+                (copy / 'src' / 'Program.cs').write_bytes(b'class A\r\n{\r\n}\r\n')
+                (copy / 'obj\\project.assets.txt').write_text('{}\n')
+                (copy / 'bin\\Debug').mkdir()
+                (copy / 'bin\\Debug' / 'out.txt').write_text('out\n')
+                (folder / 'notes\tdraft.md').write_text('draft\n')
+                # Its note's name without the tab is this binary's own note name.
+                (folder / 'notes_draft.md').write_bytes(b'\x00draft')
+                (folder / 'findings.md').write_text('# findings\n')
+                first = scope['set_aside_unarchivable'](folder, quarantine)
+                second = scope['set_aside_unarchivable'](folder, quarantine)
+                git('init', '-q', '--initial-branch=main')
+                kept = sorted(Path(p).relative_to('PRs/x-1').as_posix() for p in inventory(work / 'outer', 'PRs/x-1'))
+                git('add', '--all', '--force', '--', 'PRs/x-1')
+                git('commit', '-q', '-m', 'review')
+                print(json.dumps({
+                    'setAside': sorted(n['omitted'] + ':' + n['kind'] for n in first),
+                    'again': len(second),
+                    'notes': {p.relative_to(folder).as_posix(): json.loads(p.read_text())['omitted']
+                              for p in folder.rglob('*.omitted.json')},
+                    'kept': kept,
+                    'changed': [p for p in git('ls-files', '-z', '--', 'PRs/x-1').split('\0')
+                                if p and git('rev-parse', f'HEAD:{p}') != git('hash-object', '--no-filters', '--', p)],
+                    'quarantined': len(list(quarantine.iterdir())),
+                }))
+                """;
+            var (exitCode, stdout, stderr) = await ReviewdPreparedContextTests.RunKitAsync(harness, script, work);
+
+            exitCode.Should().Be(0, stderr);
+            var result = JsonNode.Parse(stdout)!.AsObject();
+            result["setAside"]!
+                .AsArray()
+                .Select(node => node!.GetValue<string>())
+                .Should()
+                .Equal(
+                    "notes\tdraft.md:unsafe-name",
+                    "notes_draft.md:binary",
+                    "scratch-head/.gitattributes:git-attributes",
+                    "scratch-head/bin\\Debug:unsafe-name",
+                    "scratch-head/obj\\project.assets.txt:unsafe-name"
+                );
+            var notes = result["notes"]!
+                .AsObject()
+                .ToDictionary(note => note.Key, note => note.Value!.GetValue<string>());
+            notes
+                .Values.Order(StringComparer.Ordinal)
+                .Should()
+                .Equal(
+                    [
+                        "notes\tdraft.md",
+                        "notes_draft.md",
+                        "scratch-head/.gitattributes",
+                        "scratch-head/bin\\Debug",
+                        "scratch-head/obj\\project.assets.txt",
+                    ],
+                    "each file set aside keeps a note of its own; none overwrites another"
+                );
+            notes["notes_draft.md.omitted.json"].Should().Be("notes_draft.md", "a safe name keeps its usual note name");
+            notes
+                .Single(note => note.Value == "notes\tdraft.md")
+                .Key.Should()
+                .MatchRegex(@"^notes_draft\.md\.[0-9a-f]{8}\.omitted\.json$", "the note's name drops the tab");
+            result["kept"]!
+                .AsArray()
+                .Select(node => node!.GetValue<string>())
+                .Should()
+                .BeEquivalentTo(
+                    notes.Keys.Append("findings.md").Append("scratch-head/src/Program.cs"),
+                    "the kit's path check passes: the review's text, the copied source and every note"
+                );
+            result["changed"]!.AsArray().Should().BeEmpty("git stores every kept file exactly as it is on disk");
+            result["again"]!.GetValue<int>().Should().Be(0, "a retried commit finds nothing more to set aside");
+            result["quarantined"]!.GetValue<int>().Should().Be(5, "nothing is deleted, only moved out");
+        }
+        finally
+        {
+            RealGitFixture.ForceDelete(work);
+        }
+    }
+
+    [SkippableFact]
+    public async Task A_pipe_or_socket_is_left_behind_when_the_quarantine_is_on_another_disk()
+    {
+        // The quarantine is under /tmp, another disk from the review folder in the sandbox, so a move there copies.
+        // A .NET diagnostics socket in a reviewer's scratch could not be copied and failed every commit of its review
+        // (Experimentation #6016739). A nested repository moved out whole can hold git's own socket the same way.
+        Skip.IfNot(OperatingSystem.IsLinux(), "the rule is checked against Linux pipes and sockets, as in the sandbox");
+        Skip.IfNot(Directory.Exists("/dev/shm"), "no second disk to hold the quarantine");
+        var work = Directory.CreateTempSubdirectory("reviewd-set-aside-").FullName;
+        var quarantine = Path.Combine("/dev/shm", $"reviewd-set-aside-{Guid.NewGuid():N}");
+        try
+        {
+            const string harness = """
+                import ast, json, os, socket, sys
+                from pathlib import Path
+                script, work, quarantine = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+                names = {'set_aside', 'set_aside_unarchivable', 'fitting_name', 'ARCHIVE_FILE_LIMIT'}
+                body = [n for n in ast.parse(Path(script).read_text(encoding='utf-8')).body
+                        if (isinstance(n, ast.FunctionDef) and n.name in names)
+                        or (isinstance(n, ast.Assign) and any(getattr(t, 'id', None) in names for t in n.targets))]
+                scope = {}
+                exec('import hashlib, json, os, shutil\nfrom pathlib import Path\n', scope)
+                exec(compile(ast.Module(body, []), 'sandbox', 'exec'), scope)
+                if os.stat(work).st_dev == os.stat(quarantine.parent).st_dev:
+                    print(json.dumps({'sameDisk': True}))
+                    sys.exit(0)
+                folder = work / 'PRs' / 'x-1'
+                (folder / 'scratch' / 'tmp').mkdir(parents=True)
+                (folder / 'findings.md').write_text('# findings\n')
+                (folder / 'scratch' / 'core.123').write_bytes(b'\x7fELF\x00core')
+                os.mkfifo(folder / 'scratch' / 'tmp' / 'pipe')
+                socket.socket(socket.AF_UNIX).bind(str(folder / 'scratch' / 'tmp' / 'dotnet-diagnostic'))
+                clone = folder / 'evidence' / 'clone'
+                (clone / '.git').mkdir(parents=True)
+                (clone / 'README.md').write_text('# a clone of the source\n')
+                socket.socket(socket.AF_UNIX).bind(str(clone / '.git' / 'fsmonitor--daemon.ipc'))
+                # As the commit phase moves a nested repository out whole, before it sets files aside.
+                moved = scope['set_aside'](clone, folder, quarantine)
+                first = scope['set_aside_unarchivable'](folder, quarantine)
+                print(json.dumps({
+                    'sameDisk': False,
+                    'setAside': sorted(n['omitted'] + ':' + n['kind'] for n in first),
+                    'left': sorted(p.relative_to(folder).as_posix() for p in folder.rglob('*')
+                                   if not p.is_dir() and not p.name.endswith('.omitted.json')),
+                    'clone': sorted(p.relative_to(moved).as_posix() for p in moved.rglob('*')),
+                    'quarantined': sorted(p.name for p in quarantine.iterdir()),
+                }))
+                """;
+            var (exitCode, stdout, stderr) = await ReviewdAutoSlotTests.RunSandboxRuleAsync(harness, work, quarantine);
+
+            exitCode.Should().Be(0, stderr);
+            var result = JsonNode.Parse(stdout)!.AsObject();
+            Skip.If(result["sameDisk"]!.GetValue<bool>(), "/dev/shm is on the same disk as the temporary folder");
+            result["setAside"]!
+                .AsArray()
+                .Select(node => node!.GetValue<string>())
+                .Should()
+                .Equal("scratch/core.123:binary", "scratch/tmp/dotnet-diagnostic:special", "scratch/tmp/pipe:special");
+            result["left"]!.AsArray().Select(node => node!.GetValue<string>()).Should().Equal("findings.md");
+            result["clone"]!
+                .AsArray()
+                .Select(node => node!.GetValue<string>())
+                .Should()
+                .Equal([".git", "README.md"], "the clone's files move across; git's socket holds nothing to copy");
+            result["quarantined"]!
+                .AsArray()
+                .Select(node => node!.GetValue<string>())
+                .Should()
+                .Equal(["evidence__clone", "scratch__core.123"], "data moves across; a pipe or socket is left out");
+        }
+        finally
+        {
+            RealGitFixture.ForceDelete(work);
+            if (Directory.Exists(quarantine))
+                RealGitFixture.ForceDelete(quarantine);
+        }
+    }
+
     // A native slot prepared for Nova PR <pr> in slot 2, with an empty review folder. The source checkout reads as
     // the prepared merge, and commit_review reports what it would commit instead of committing.
     private static async Task<(string Root, string Folder)> PreparedSlotAsync(int pr)

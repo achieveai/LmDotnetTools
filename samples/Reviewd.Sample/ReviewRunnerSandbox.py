@@ -842,21 +842,40 @@ def set_aside(path, folder, quarantine):
         suffix += 1
         target = quarantine / f'{flat}.{suffix}'
     target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(path), str(target))
+
+    def copy_data(source, destination):
+        # When the quarantine is on another disk, the move copies. A pipe or socket holds no data and cannot be copied,
+        # which failed every commit of its review (Experimentation #6016739), so the copy leaves it out. A file it
+        # cannot even look at still fails the move, before anything is removed.
+        import stat
+        if stat.S_ISREG(os.lstat(source).st_mode):
+            shutil.copy2(source, destination)
+
+    shutil.move(str(path), str(target), copy_function=copy_data)
     return target
 
 
 def set_aside_unarchivable(folder, quarantine):
     # Moves each file the archive does not keep out of the folder, and leaves <name>.omitted.json naming what it was
     # (see fitting_name for a name too long to take that ending).
+    def unsafe(name):
+        # review_commit refuses a path with a backslash or control character in it (VGbackend #5948720).
+        return any(c == '\\' or ord(c) < 32 for c in name)
+
     notes = []
     for current, dirs, files in os.walk(folder):
-        for name in [d for d in dirs if (Path(current) / d).is_symlink()] + files:
+        for name in [d for d in dirs if (Path(current) / d).is_symlink() or unsafe(d)] + files:
             path = Path(current) / name
             if path.is_symlink():
                 note = {'kind': 'symlink', 'target': os.readlink(path)}
+            elif unsafe(name):
+                note = {'kind': 'unsafe-name'}
             elif not path.is_file():
                 note = {'kind': 'special'}
+            elif name == '.gitattributes':
+                # A copy of the source brings its attributes, and git then stores the files beside it changed (line
+                # endings), so the commit no longer matches the disk (Blackstone #6022740).
+                note = {'kind': 'git-attributes'}
             else:
                 with path.open('rb') as stream:
                     binary = b'\0' in stream.read(8000)
@@ -870,9 +889,15 @@ def set_aside_unarchivable(folder, quarantine):
                 note = {'kind': 'binary' if binary else 'large', 'bytes': size, 'sha256': digest.hexdigest()}
             relative = path.relative_to(folder).as_posix()
             note = {'omitted': relative, **note,
-                    'reason': 'The review archive keeps what the review wrote; not binary, over 1 MiB, or links.'}
-            # The note goes first, so a commit stopped between the two steps never drops a file without a note.
-            (path.parent / fitting_name(name, '.omitted.json', relative)).write_text(json.dumps(note, indent=2) + '\n')
+                    'reason': 'The review archive keeps what the review wrote; not binary, over 1 MiB, links, special '
+                              'files, unsafe names or git attributes.'}
+            # The note goes first, so a commit stopped between the two steps never drops a file without a note. A name
+            # the kit refuses gets a note named without those characters, plus a short hash of its path, so its note
+            # never takes another file's (a\b beside a_b).
+            clean, ending = ''.join('_' if unsafe(c) else c for c in name), '.omitted.json'
+            if clean != name:
+                ending = f'.{hashlib.sha256(os.fsencode(relative)).hexdigest()[:8]}{ending}'
+            (path.parent / fitting_name(clean, ending, relative)).write_text(json.dumps(note, indent=2) + '\n')
             set_aside(path, folder, quarantine)
             notes.append(note)
         dirs[:] = [d for d in dirs if (Path(current) / d).is_dir() and not (Path(current) / d).is_symlink()]
