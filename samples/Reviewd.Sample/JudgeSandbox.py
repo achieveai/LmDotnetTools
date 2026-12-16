@@ -1943,14 +1943,18 @@ def close_commit():
                 return print(json.dumps({"status": "refused", "reason": f"{refusal}; nothing was committed"}))
             if not count:
                 continue
-            cleaned[path] = subprocess.run(["git", "hash-object", "-w", "--no-filters", "--stdin"], capture_output=True, check=True,
+            # A written file is hashed as git add hashes its path (below); a round file's text is already a blob's.
+            filters = ["--path", path] if source else ["--no-filters"]
+            cleaned[path] = subprocess.run(["git", "hash-object", "-w", *filters, "--stdin"], capture_output=True, check=True,
                                            input=text.encode("utf-8", "surrogateescape")).stdout.decode().strip()
             if not source:
                 mode = git([], "ls-files", "-s", "--", path, env=index).stdout.split()[0]
                 git([], "update-index", "--cacheinfo", f"{mode},{cleaned[path]},{path}", env=index)
             redacted.append({"path": path, "count": count})
+        # A written file's source is a numbered file (case twins stay apart), so it is hashed with its git path's
+        # attributes, as git add would hash it there: a store marking *.md as text gets LF, whatever close appended to.
         for path, source in writes:
-            blob = cleaned.get(path) or git([], "hash-object", "-w", "--", str(source)).stdout.strip()
+            blob = cleaned.get(path) or git([], "hash-object", "-w", "--path", path, "--", str(source)).stdout.strip()
             git([], "update-index", "--add", "--cacheinfo", f"100644,{blob},{path}", env=index)
         tree = git([], "write-tree", env=index).stdout.strip()
         name, email = git([], "config", "user.name").stdout.strip(), git([], "config", "user.email").stdout.strip()

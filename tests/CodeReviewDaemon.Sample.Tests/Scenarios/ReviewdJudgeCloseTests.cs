@@ -1307,6 +1307,34 @@ public sealed class ReviewdJudgeCloseTests
         universe.AssertClean(pushed: closed["commit"]!.GetValue<string>());
     }
 
+    // Close writes each file to a numbered scratch file, never one named like its git path, so it must hash it with
+    // that path's attributes, as git add would: a store marking *.md as text files a CRLF ledger with an LF line
+    // appended as LF only. core.autocrlf is off, as in the live stores, so only the attribute converts.
+    [SkippableFact]
+    public async Task Close_commit_hashes_a_written_file_with_its_git_paths_attributes()
+    {
+        Skip.If(await ReviewdSummaryReplyTests.FindPythonAsync() is not "python3", "no python3 on PATH");
+        using var universe = Universe.Create();
+        const string Ledger = "Improvements/nova/process.md";
+        universe.CommitOnMainInIndexOnly((Ledger, "# Ledger\r\n\r\n- old line\r\n"));
+        universe.Git(universe.Store, "config", "core.autocrlf", "false");
+        File.WriteAllText(Path.Combine(universe.Store, ".git", "info", "attributes"), "*.md text\n");
+        universe.Rebaseline();
+        var phase = JudgeClose.Local(universe.Store);
+
+        var prepared = await phase("close-prepare", universe.PrepareArgs(3), default);
+        var args = universe.CommitArgs(prepared, push: true);
+        universe.AppendOnMain(prepared, args, Ledger, "- new line\n");
+        var closed = await phase("close-commit", args, default);
+
+        closed["status"]!.GetValue<string>().Should().Be("closed");
+        universe
+            .Git(universe.Origin, "show", $"main:{Ledger}")
+            .Should()
+            .Be("# Ledger\n\n- old line\n- new line", "the ledger's blob is LF only");
+        universe.AssertClean(pushed: closed["commit"]!.GetValue<string>());
+    }
+
     [SkippableFact]
     public async Task Close_sweep_removes_only_its_own_leftovers_older_than_an_hour_D_C6()
     {
@@ -2637,7 +2665,8 @@ public sealed class ReviewdJudgeCloseTests
         /// <summary>
         /// Commits <paramref name="files" /> on main through the seed's index alone and pushes it: folders that differ
         /// only in case (MCQdbDEV and mcqdbdev) cannot share a Windows working tree. They are marked skip-worktree, so a
-        /// later commit's add -A keeps them.
+        /// later commit's add -A keeps them. Each blob holds <paramref name="files" />' bytes as given (no filters), so
+        /// a CRLF file stays CRLF on main.
         /// </summary>
         public void CommitOnMainInIndexOnly(params (string Path, string Content)[] files)
         {
@@ -2645,7 +2674,7 @@ public sealed class ReviewdJudgeCloseTests
             foreach (var (path, content) in files)
             {
                 File.WriteAllText(blob, content);
-                var id = Git(Seed, "hash-object", "-w", blob);
+                var id = Git(Seed, "hash-object", "-w", "--no-filters", blob);
                 Git(Seed, "-c", "core.ignorecase=false", "update-index", "--add", "--cacheinfo", $"100644,{id},{path}");
                 Git(Seed, "-c", "core.ignorecase=false", "update-index", "--skip-worktree", "--", path);
             }
