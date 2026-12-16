@@ -46,12 +46,13 @@ COMPLETENESS = {0: "InProgress", 1: "Partial", 2: "Complete"}
 # authorization with no scheme, assigned a real-looking value (8+ chars with a letter and a digit; not <...>, ***,
 # $VAR, ${VAR} or changeme). The same value rule covers a connection string's Pwd= (not a shell's PWD=/path) and a
 # --client-secret flag.
-# A private key's PEM header ("-----BEGIN ... PRIVATE KEY", the closing dashes optional) counts only with key material
-# after it: past spaces, line breaks (JSON-escaped too), quotes, string concatenation and a diff's line prefix, 16+
-# base64 characters or an encrypted key's Proc-Type: line. A header alone, as in a test fixture whose body is
-# "not base64!", is no secret.
-PRIVATE_KEY = (r"-----BEGIN [A-Z ]*PRIVATE KEY(?:-----)?"
-               r"(?=(?:\s|\\+[nr]|\\*[\"'`]|[@+,-])*(?:[A-Za-z0-9+/]{16}|Proc-Type:))")
+# A private key's PEM header ("-----BEGIN ... PRIVATE KEY") counts unless the text up to the next "-----END" is too
+# short to hold one: fewer than 40 base64 characters (letters, digits, + and /) and no other dash, across any lines,
+# escapes, quotes or concatenation. The smallest key body (Ed25519, PKCS#8) has 64. So a test fixture whose body is
+# "not base64!" or "..." is no secret, while a header with no END after it, a body wrapped into short lines, built
+# from Environment.NewLine pieces, or next to a diff's removed (-) line all still count.
+PRIVATE_KEY = (r"-----BEGIN [A-Z ]*PRIVATE KEY"
+               r"(?!-*(?:[^A-Za-z0-9+/-]*[A-Za-z0-9+/]){0,39}[^A-Za-z0-9+/-]*-----END)")
 PRIVATE_KEY_PATTERN = re.compile(rf"(?i){PRIVATE_KEY}")
 SECRET_PATTERN = re.compile(r"(?i)(bearer\s+[a-z0-9._~+/=-]{20,}|eyJ[a-zA-Z0-9_-]{20,}\.[a-zA-Z0-9_-]{10,}"
                             r"|authorization\\*[\"']?\s*[:=]\s*\\*[\"']?\s*(?:basic|bearer|token)\s+(?=[^\s\"'<>\\]*[0-9+/=])"
@@ -1728,11 +1729,13 @@ OPENING_QUOTE = re.compile(r"\\*[\"']$")
 
 def redact_secrets(new, old, carry_lines=True):
     """new with each credential match in the lines old lacks (as added_text counts them) replaced by REDACTED, and how
-    many it replaced; (None, 0) when one is a private key, which close never files. With carry_lines, a marker that
+    many it replaced; (None, 0) when new holds a private key, which close never files. With carry_lines, a marker that
     ends a line also takes the next line with a letter or digit, from its first value character to its end."""
+    # The whole text decides, not a line: a key's body may sit on later lines, main's too, under an added header.
+    if new != old and PRIVATE_KEY_PATTERN.search(new):
+        return None, 0
     left, out, count, pending = collections.Counter(split_lines(old)), [], 0, False
-    segments = split_lines(new, keepends=True)
-    for i, segment in enumerate(segments):
+    for segment in split_lines(new, keepends=True):
         line = segment.rstrip("\r\n")
         # A marker that ended an earlier line (main's too), with no letter or digit since, takes this line's value.
         carried = pending and (v := VALUE_LINE.match(line))
@@ -1742,15 +1745,13 @@ def redact_secrets(new, old, carry_lines=True):
             left[line] -= 1
             out.append(segment)
             continue
-        # A key's material may start on a later line (a PEM file, a diff, a concatenated string).
-        if (key := PRIVATE_KEY_PATTERN.search("".join(segments[i:i + 3]))) and key.start() < len(line):
-            return None, 0
         at, parts = 0, []
         if carried:
             parts, at, count = [line[:v.end()], REDACTED], len(line), count + 1
         for m in SECRET_PATTERN.finditer(line):
             start, stop, match = m.start(), m.end(), m.group(0)
-            if start < at:
+            # A header the whole text cleared (its END follows on a later line) is no secret to redact.
+            if start < at or match.upper().startswith("-----BEGIN"):
                 continue
             keep = k.group(0) if (k := SECRET_KEEP.match(match)) else ""
             opening, inside, end = OPENING_QUOTE.search(keep), start + len(keep), stop

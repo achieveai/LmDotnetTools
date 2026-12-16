@@ -863,8 +863,12 @@ public sealed class ReviewdJudgeCloseTests
         matched.Skip(secrets.Length).Should().AllBeEquivalentTo(false, "these are not secrets");
     }
 
-    // Stands in for a private key's material: base64 enough to count, not a key.
+    // Stands in for a private key's material: base64 enough to count (40+), not a key.
     private const string KeyBody = "MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgO";
+
+    // A test of bad key input, as MCQdbDEV !11529 has: a PEM header whose body is too short to be a key.
+    private const string FakeKeyFixture =
+        "TempFile(\"-----BEGIN RSA PRIVATE KEY-----\\nnot base64!\\n-----END RSA PRIVATE KEY-----\\n\");";
 
     // Every credential shape the README lists.
     private static readonly string[] ListedSecretShapes =
@@ -910,8 +914,8 @@ public sealed class ReviewdJudgeCloseTests
             "Authorization: Basic <base64 of user:pat>",
             "Authorization: Bearer $TOKEN",
             "Authorization: Basic authentication is disabled",
-            "TempFile(\"-----BEGIN RSA PRIVATE KEY-----\\nnot base64!\\n-----END RSA PRIVATE KEY-----\\n\")",
-            "the file starts with -----BEGIN PRIVATE KEY----- and holds a PKCS#8 key",
+            FakeKeyFixture,
+            "-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----",
             "Authorization: <redacted>",
             "Authorization: $AUTH_HEADER",
             "\"authorization\": \"required\"",
@@ -1047,42 +1051,55 @@ public sealed class ReviewdJudgeCloseTests
             );
     }
 
-    // A private key's PEM header with no key material after it (a test of bad key input, a placeholder, prose) is no
-    // secret: close files it as written. Key material after it, on the same line or the next, in a diff, a C# string
-    // or a JSON string, still refuses the close, as does an encrypted key's Proc-Type: line.
+    // A private key's PEM header whose text up to its END marker is too short to hold a key (a test of bad key input, a
+    // placeholder) is no secret: close files it as written, and the judge-input scan passes it once JSON-serialized.
+    // Everything else with a header still refuses the close and trips that scan: a header with no END, a body on the
+    // next line, wrapped into short lines, built from Environment.NewLine pieces, beside a diff's removed placeholder,
+    // an OpenSSH or encrypted key, and a header added above a body main already has.
     [SkippableFact]
-    public async Task Redact_file_files_a_private_key_header_without_key_material()
+    public async Task Redact_file_files_a_private_key_header_too_short_to_be_a_key()
     {
         var python = await ReviewdSummaryReplyTests.FindPythonAsync();
         Skip.If(python is null, "no python3 on PATH");
-        string[] fake =
-        [
-            "+    TempFile(\"-----BEGIN RSA PRIVATE KEY-----\\nnot base64!\\n-----END RSA PRIVATE KEY-----\\n\");\n",
-            "-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n",
-            "-----BEGIN RSA PRIVATE KEY-----",
-        ];
+        const string Header = "-----BEGIN PRIVATE KEY-----";
+        const string End = "-----END PRIVATE KEY-----";
+        string[] fake = ["+    " + FakeKeyFixture + "\n", Header + "\n...\n" + End + "\n"];
         string[] real =
         [
-            "+-----BEGIN PRIVATE KEY-----\n+" + KeyBody + "\n",
-            "\"-----BEGIN RSA PRIVATE KEY-----\\n\" +\n    \"" + KeyBody + "\\n\"",
-            "{\"k\": \"-----BEGIN PRIVATE KEY-----\\n" + KeyBody + "\\n\"}",
+            Header,
+            "+" + Header + "\n+" + KeyBody + "\n+" + End + "\n",
+            Header + "\n" + string.Join("\n", KeyBody.Chunk(8).Select(c => new string(c))) + "\n" + End + "\n",
+            "\"" + Header + "\" + Environment.NewLine + \"" + KeyBody + "\" + Environment.NewLine + \"" + End + "\"",
+            " " + Header + "\n-...\n+" + KeyBody + "\n " + End + "\n",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB\n",
             "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n",
         ];
+        // Main already has the body; this close adds only the header above it.
+        string mainBody = KeyBody + "\n" + End + "\n";
 
         var results = await ReviewdJudgeTests.SandboxAsync(
             python!,
-            "[list(sandbox.redact_file('t.cs', s, '')) for s in data]",
-            new JsonArray([.. fake.Concat(real).Select(s => (JsonNode)s)])
+            "[[list(sandbox.redact_file('t.cs', s, '')), bool(sandbox.SECRET_PATTERN.search(json.dumps({'k': s})))]"
+                + " for s in data[:-1]] + [list(sandbox.redact_file('k.pem', '"
+                + Header
+                + "\\n' + data[-1], data[-1]))]",
+            new JsonArray([.. fake.Concat(real).Append(mainBody).Select(s => (JsonNode)s)])
         );
 
         results
             .AsArray()
             .Select(r => r!.ToJsonString())
             .Should()
-            .Equal([
-                .. fake.Select(s => new JsonArray(s, 0, null).ToJsonString()),
-                .. real.Select(_ => new JsonArray(null, 0, "t.cs holds a private key").ToJsonString()),
-            ]);
+            .Equal(
+                [
+                    .. fake.Select(s => new JsonArray(new JsonArray(s, 0, null), false).ToJsonString()),
+                    .. real.Select(_ =>
+                        new JsonArray(new JsonArray(null, 0, "t.cs holds a private key"), true).ToJsonString()
+                    ),
+                    new JsonArray(null, 0, "k.pem holds a private key").ToJsonString(),
+                ],
+                "a short fixture is filed and passes the input scan; a key, or a header over main's body, is refused"
+            );
     }
 
     // A list that ends with a marker: carried on, the next line with a letter would take the "other" key and break it.
@@ -2246,6 +2263,25 @@ public sealed class ReviewdJudgeCloseTests
             .Git(universe.Origin, "show", "main:PRs/x/CLOSING.md")
             .Should()
             .Be("<!-- reviewd-close judgment=3 review=x -->");
+        universe.AssertClean(pushed: closed["commit"]!.GetValue<string>());
+    }
+
+    // A round file holding a test of bad key input (a PEM header over "not base64!", as MCQdbDEV !11529's diff has) is
+    // filed byte for byte with nothing redacted: the close is not refused.
+    [SkippableFact]
+    public async Task Close_commit_files_a_fake_private_key_fixture_unchanged()
+    {
+        Skip.If(await ReviewdSummaryReplyTests.FindPythonAsync() is not "python3", "no python3 on PATH");
+        using var universe = Universe.Create();
+        universe.AddToRound2("PRs/x/fixture.patch", "+    " + FakeKeyFixture);
+        var phase = JudgeClose.Local(universe.Store);
+
+        var prepared = await phase("close-prepare", universe.PrepareArgs(3), default);
+        var closed = await phase("close-commit", universe.CommitArgs(prepared, push: true), default);
+
+        closed["status"]!.GetValue<string>().Should().Be("closed");
+        closed["redacted"].Should().BeNull("a header too short to hold a key is no credential");
+        universe.Git(universe.Origin, "show", "main:PRs/x/fixture.patch").Should().Be("+    " + FakeKeyFixture);
         universe.AssertClean(pushed: closed["commit"]!.GetValue<string>());
     }
 
