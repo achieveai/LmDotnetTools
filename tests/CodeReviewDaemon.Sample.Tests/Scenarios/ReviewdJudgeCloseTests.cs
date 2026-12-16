@@ -348,6 +348,99 @@ public sealed class ReviewdJudgeCloseTests
             );
     }
 
+    // Main's KnowledgeBase/ folders as the two live stores hold them: a repo's folder in its own case or lowercase, and
+    // MCQdbDEV beside mcqdbdev, which collide in a Windows checkout.
+    private static readonly string[] CaseScopes =
+    [
+        "LmDotnetTools",
+        "MCQdbDEV",
+        "agentworkbench",
+        "developers",
+        "mcqdbdev",
+        "system",
+    ];
+
+    // The judge names a scope in its repo's own case (AgentWorkBench, MCQdbDEV). Close files it into main's folder of
+    // that name whatever the case, the slug one of case variants, and a scope main lacks lowercased.
+    [Theory]
+    [InlineData("KnowledgeBase/AgentWorkBench/new.md", "KnowledgeBase/agentworkbench/new.md")]
+    [InlineData("KnowledgeBase/lmdotnettools/new.md", "KnowledgeBase/LmDotnetTools/new.md")]
+    [InlineData("KnowledgeBase/LmDotnetTools/new.md", "KnowledgeBase/LmDotnetTools/new.md")]
+    [InlineData("KnowledgeBase/MCQdbDEV/new.md", "KnowledgeBase/mcqdbdev/new.md")]
+    [InlineData("KnowledgeBase/McqDbDev/new.md", "KnowledgeBase/mcqdbdev/new.md")]
+    [InlineData("KnowledgeBase/NewRepo/new.md", "KnowledgeBase/newrepo/new.md")]
+    [InlineData("KnowledgeBase/developers/new.md", null)]
+    [InlineData("KnowledgeBase/Developers/new.md", null)]
+    [InlineData("KnowledgeBase/DEVELOPERS/new.md", null)]
+    [InlineData("KnowledgeBase/New_Repo/new.md", null)]
+    [InlineData("KnowledgeBase/../new.md", null)]
+    [InlineData("KnowledgeBase/AgentWorkBench/x/new.md", null)]
+    [InlineData("KnowledgeBase/AgentWorkBench/New.md", null)]
+    [InlineData("KnowledgeBase/AgentWorkBench/new.txt", null)]
+    public void Close_compose_files_a_scope_into_mains_folder_of_that_name_whatever_its_case(
+        string target,
+        string? filed
+    )
+    {
+        var judgment = Judgment([Lesson("nova-5776213-case", "write-now", target, op: "create")], []);
+
+        var plan = JudgeClose.Compose(
+            judgment,
+            "Nova",
+            "5776213",
+            "2026-12-16",
+            _ => null,
+            knowledgeScopes: CaseScopes
+        );
+
+        if (filed is null)
+        {
+            plan.Writes.Should().BeEmpty();
+            plan.NotFiled.Should().Equal($"nova-5776213-case: bad target {target}");
+            return;
+        }
+        plan.NotFiled.Should().BeEmpty();
+        plan.Writes.Keys.Should().BeEquivalentTo(["KnowledgeBase/_toc.md", filed]);
+        plan.Writes["KnowledgeBase/_toc.md"]
+            .Should()
+            .Contain($"## {filed.Split('/')[1]}\n\n- [Title nova-5776213-case]({filed["KnowledgeBase/".Length..]})");
+    }
+
+    // An update names main's entry in the judge's case: it appends to the entry, never creates a second one beside it.
+    [Fact]
+    public void Close_compose_appends_an_update_named_in_another_case_to_mains_entry()
+    {
+        const string Entry = "KnowledgeBase/agentworkbench/runner-cwd.md";
+        var onMain = new Dictionary<string, string>
+        {
+            [Entry] =
+                "---\ntitle: Runner cwd\ntags: [awb]\nscope: AgentWorkBench\nsourcePrs: [12]\nupdated: 2026-01-01\n---\n\nOld body.\n",
+        };
+        var judgment = Judgment(
+            [Lesson("agentworkbench-77-cwd", "write-now", "KnowledgeBase/AgentWorkBench/runner-cwd.md")],
+            []
+        );
+
+        var plan = JudgeClose.Compose(
+            judgment,
+            "AgentWorkBench",
+            "77",
+            "2026-12-16",
+            onMain.GetValueOrDefault,
+            knowledgeScopes: CaseScopes
+        );
+
+        plan.NotFiled.Should().BeEmpty();
+        plan.Writes.Keys.Should().Equal([Entry], "an appended entry keeps its toc link");
+        plan.Writes[Entry]
+            .Should()
+            .StartWith("---\ntitle: Runner cwd\n")
+            .And.Contain("\nsourcePrs: [12, 77]\n")
+            .And.Contain("Old body.")
+            .And.Contain("<!-- judge-lesson agentworkbench-77-cwd -->");
+        plan.Added.Should().ContainSingle().Which.Text.Should().EndWith($"appended {Entry}");
+    }
+
     private static JsonObject Habit(string kind, string plain = "Closed the null-check thread with no reply.") =>
         new()
         {
@@ -1616,6 +1709,67 @@ public sealed class ReviewdJudgeCloseTests
         plan.Writes[path].Should().Contain("<!-- judge-habit nova-5776213-closed-without-reply -->");
     }
 
+    // Prepare lists main's KnowledgeBase/ folders from git, in their exact case: a scratch tree on a case-insensitive
+    // disk merges MCQdbDEV and mcqdbdev into one. The lessons land in main's own folders, the slug one of the two.
+    [SkippableFact]
+    public async Task Close_files_a_scope_named_in_another_case_into_mains_folder_through_prepare_and_commit()
+    {
+        Skip.If(await ReviewdSummaryReplyTests.FindPythonAsync() is not "python3", "no python3 on PATH");
+        using var universe = Universe.Create();
+        universe.CommitOnMainInIndexOnly(
+            ("KnowledgeBase/MCQdbDEV/a.md", "upper\n"),
+            ("KnowledgeBase/mcqdbdev/b.md", "lower\n"),
+            ("KnowledgeBase/LmDotnetTools/c.md", "mixed\n")
+        );
+        var phase = JudgeClose.Local(universe.Store);
+
+        var prepared = await phase("close-prepare", universe.PrepareArgs(3), default);
+        var scratch = prepared["scratch"]!.GetValue<string>();
+        var tree = Path.Combine(universe.Store, scratch, "tree");
+        var scopes = prepared["knowledgeScopes"]!.AsArray().Select(s => s!.GetValue<string>()).ToList();
+        var plan = JudgeClose.Compose(
+            Judgment(
+                [
+                    Lesson("nova-5776213-upper", "write-now", "KnowledgeBase/MCQdbDEV/new.md", op: "create"),
+                    Lesson("nova-5776213-mixed", "write-now", "KnowledgeBase/lmdotnettools/new.md", op: "create"),
+                ],
+                []
+            ),
+            "Nova",
+            "5776213",
+            "2026-12-16",
+            p => File.Exists(Path.Combine(tree, p)) ? File.ReadAllText(Path.Combine(tree, p)) : null,
+            knowledgeScopes: scopes
+        );
+        var args = universe.CommitArgs(prepared, push: true);
+        foreach (var (path, content) in plan.Writes)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(tree, path))!);
+            File.WriteAllText(Path.Combine(tree, path), content);
+            args["files"]!.AsArray().Add(new JsonObject { ["path"] = path, ["source"] = $"{scratch}/tree/{path}" });
+        }
+        var closed = await phase("close-commit", args, default);
+
+        scopes.Should().Equal("LmDotnetTools", "MCQdbDEV", "mcqdbdev", "system");
+        plan.NotFiled.Should().BeEmpty();
+        closed["status"]!.GetValue<string>().Should().Be("closed");
+        universe
+            .Git(universe.Origin, "ls-tree", "-r", "--name-only", "main", "KnowledgeBase/")
+            .Split('\n')
+            .Should()
+            .Equal(
+                "KnowledgeBase/LmDotnetTools/c.md",
+                "KnowledgeBase/LmDotnetTools/new.md",
+                "KnowledgeBase/MCQdbDEV/a.md",
+                "KnowledgeBase/_toc.md",
+                "KnowledgeBase/mcqdbdev/b.md",
+                "KnowledgeBase/mcqdbdev/new.md",
+                "KnowledgeBase/system/a.md",
+                "KnowledgeBase/system/b.md"
+            );
+        universe.AssertClean(pushed: closed["commit"]!.GetValue<string>());
+    }
+
     // A rerun after a close deleted the PR's round branches: prepare reads main's CLOSING.md before it fetches any
     // round, so it says already closed instead of failing to fetch a branch that is gone.
     [SkippableFact]
@@ -2494,6 +2648,25 @@ public sealed class ReviewdJudgeCloseTests
         public void CommitOnMain(string path, string message)
         {
             Commit(path, message, message);
+            Git(Seed, "push", "-q", Origin, "main");
+        }
+
+        /// <summary>
+        /// Commits <paramref name="files" /> on main through the seed's index alone and pushes it: folders that differ
+        /// only in case (MCQdbDEV and mcqdbdev) cannot share a Windows working tree. They are marked skip-worktree, so a
+        /// later commit's add -A keeps them.
+        /// </summary>
+        public void CommitOnMainInIndexOnly(params (string Path, string Content)[] files)
+        {
+            var blob = Path.Combine(_root, "blob");
+            foreach (var (path, content) in files)
+            {
+                File.WriteAllText(blob, content);
+                var id = Git(Seed, "hash-object", "-w", blob);
+                Git(Seed, "-c", "core.ignorecase=false", "update-index", "--add", "--cacheinfo", $"100644,{id},{path}");
+                Git(Seed, "-c", "core.ignorecase=false", "update-index", "--skip-worktree", "--", path);
+            }
+            Git(Seed, "commit", "-q", "-m", "case variants");
             Git(Seed, "push", "-q", Origin, "main");
         }
 

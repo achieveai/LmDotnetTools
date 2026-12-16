@@ -362,7 +362,8 @@ internal static class JudgeClose
                     pr,
                     DateTime.UtcNow.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
                     path => File.Exists(Path.Combine(tree, path)) ? File.ReadAllText(Path.Combine(tree, path)) : null,
-                    Text(packet["identity"]!, "authorUniqueName")
+                    Text(packet["identity"]!, "authorUniqueName"),
+                    [.. (prepared["knowledgeScopes"]?.AsArray() ?? []).Select(s => s!.GetValue<string>())]
                 );
                 foreach (var (path, content) in plan.Writes)
                 {
@@ -552,10 +553,31 @@ internal static class JudgeClose
     }
 
     /// <summary>
+    ///     The KnowledgeBase/ folder a lesson's <paramref name="scope" /> files into, or null when it may not: main's
+    ///     folder of that name whatever its case (of several, the lowercase slug one, since folders that differ only
+    ///     in case collide in a Windows checkout; else the one in the scope's own case), or else the lowercased scope,
+    ///     which must be a slug. developers/ is never a lesson's folder.
+    /// </summary>
+    private static string? KnowledgeScope(string scope, IReadOnlyCollection<string> onMain)
+    {
+        if (!Tag.IsMatch(scope) || scope.Equals("developers", StringComparison.OrdinalIgnoreCase))
+            return null;
+        var same = onMain.Where(f => f.Equals(scope, StringComparison.OrdinalIgnoreCase)).ToList();
+        return same.Count switch
+        {
+            0 => Slug.IsMatch(scope.ToLowerInvariant()) ? scope.ToLowerInvariant() : null,
+            1 => same[0],
+            _ => same.FirstOrDefault(Slug.IsMatch) ?? same.FirstOrDefault(f => f == scope),
+        };
+    }
+
+    /// <summary>
     ///     The KB entries, ledger lines and developer habits for one judgment, composed against main's current files
     ///     (<paramref name="onMain" />: path → content, or null when absent). Every write to one path is folded into
     ///     one result, in judgment order. <paramref name="developer" /> is the PR author's provider-reported unique
     ///     name (the packet's, never the judge's): it names the author's DeveloperLearnings folder.
+    ///     <paramref name="knowledgeScopes" /> are main's KnowledgeBase/ folders in their exact case (close-prepare
+    ///     reads them from git): a lesson's scope files into the one its name matches, whatever the case.
     /// </summary>
     internal static Plan Compose(
         JsonObject judgment,
@@ -563,7 +585,8 @@ internal static class JudgeClose
         string pr,
         string date,
         Func<string, string?> onMain,
-        string? developer = null
+        string? developer = null,
+        IReadOnlyCollection<string>? knowledgeScopes = null
     )
     {
         var plan = new Plan(new SortedDictionary<string, string>(StringComparer.Ordinal), [], [], []);
@@ -584,6 +607,10 @@ internal static class JudgeClose
             var sourcePr = Text(item, "sourcePr");
             var tags = (item["tags"]?.AsArray() ?? []).Select(t => t?.ToString() ?? "").ToList();
             var parts = target.Split('/');
+            // The judge names a scope in its repo's own case (AgentWorkBench); main's folder may differ in case only.
+            var scope = parts is ["KnowledgeBase", var named, _] ? KnowledgeScope(named, knowledgeScopes ?? []) : null;
+            if (scope is not null)
+                (parts[1], target) = (scope, $"KnowledgeBase/{scope}/{parts[2]}");
             var reason =
                 policy.Length == 0 ? "no writePolicy"
                 : policy is not ("write-now" or "count-only") ? $"unknown writePolicy {policy}"
@@ -595,12 +622,8 @@ internal static class JudgeClose
                 continue;
             }
             reason ??=
-                parts is not ["KnowledgeBase", var scope, var file]
-                || !Slug.IsMatch(scope)
-                || scope == "developers"
-                || !file.EndsWith(".md", StringComparison.Ordinal)
-                || !Slug.IsMatch(file[..^3])
-                    ? $"bad target {target}"
+                scope is null || !parts[2].EndsWith(".md", StringComparison.Ordinal) || !Slug.IsMatch(parts[2][..^3])
+                    ? $"bad target {Text(item, "target")}"
                 : title.Trim().Length == 0 || body.Trim().Length == 0 ? "no title or body"
                 : title.TrimStart().StartsWith("---", StringComparison.Ordinal) ? "title starts with front matter"
                 : BadBodyText.Any(m => title.Contains(m, StringComparison.Ordinal))

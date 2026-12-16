@@ -501,7 +501,8 @@ interpretation. One PR's case is not a universal rule; scope it.
 
 **Knowledge proposal** (a verified, scoped fact about the system):
 `op` (`create` | `update`), `target` (`KnowledgeBase/<scope>/<slug>.md`; for update, the existing file),
-`title`, `tags` (3-6), `scope` (the KnowledgeBase subfolder), `body` (Markdown, no front matter; the fact, why it
+`title`, `tags` (3-6), `scope` (the KnowledgeBase subfolder: an existing folder's exact name, else a new lowercase
+slug `[a-z0-9-]`; never `developers`), `body` (Markdown, no front matter; the fact, why it
 matters, how to check it, when it stops applying; for `update` too, one self-contained section that is appended
 verbatim, never instructions about existing text such as "preserve…" or "add a subsection…"), `evidence`
 (file:line at SHA, thread IDs), `sourcePr` (`ado/azure-devops/<org>/<project>/<repo>/<pr>`, lowercase), `lessonId`

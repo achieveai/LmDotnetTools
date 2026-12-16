@@ -1885,8 +1885,13 @@ def close_prepare():
                 die(f"git archive failed: {archive.stderr.decode(errors='replace')[:400]}")
             with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as t:
                 t.extractall(tree, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
+        # Main's KnowledgeBase/ folders in their exact case, read from git: compose files a scope into the one of them
+        # its name matches whatever the case, and a case-insensitive scratch tree merges folders that differ by case.
+        listed = git([], "ls-tree", "-d", "-z", "--name-only", f"{main}:KnowledgeBase", check=False)
+        scopes = listed.stdout.split("\0") if listed.returncode == 0 else []
         print(json.dumps({"status": "ready", "main": main, "scratch": str(scratch.relative_to(root)), "overridden": overridden,
-                          "keptOnBranch": kept_on_branch, "fromStore": from_store}))
+                          "keptOnBranch": kept_on_branch, "fromStore": from_store,
+                          "knowledgeScopes": [s for s in scopes if s]}))
         ok = True
     finally:
         if not ok:
