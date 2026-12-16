@@ -46,11 +46,19 @@ COMPLETENESS = {0: "InProgress", 1: "Partial", 2: "Complete"}
 # authorization with no scheme, assigned a real-looking value (8+ chars with a letter and a digit; not <...>, ***,
 # $VAR, ${VAR} or changeme). The same value rule covers a connection string's Pwd= (not a shell's PWD=/path) and a
 # --client-secret flag.
+# A private key's PEM header ("-----BEGIN ... PRIVATE KEY") counts unless the text up to the next "-----END" is too
+# short to hold one: fewer than 40 base64 characters (letters, digits, + and /) and no other dash, across any lines,
+# escapes, quotes or concatenation. The smallest key body (Ed25519, PKCS#8) has 64. So a test fixture whose body is
+# "not base64!" or "..." is no secret, while a header with no END after it, a body wrapped into short lines, built
+# from Environment.NewLine pieces, or next to a diff's removed (-) line all still count.
+PRIVATE_KEY = (r"-----BEGIN [A-Z ]*PRIVATE KEY"
+               r"(?!-*(?:[^A-Za-z0-9+/-]*[A-Za-z0-9+/]){0,39}[^A-Za-z0-9+/-]*-----END)")
+PRIVATE_KEY_PATTERN = re.compile(rf"(?i){PRIVATE_KEY}")
 SECRET_PATTERN = re.compile(r"(?i)(bearer\s+[a-z0-9._~+/=-]{20,}|eyJ[a-zA-Z0-9_-]{20,}\.[a-zA-Z0-9_-]{10,}"
                             r"|authorization\\*[\"']?\s*[:=]\s*\\*[\"']?\s*(?:basic|bearer|token)\s+(?=[^\s\"'<>\\]*[0-9+/=])"
                             r"[a-z0-9+/=._~-]{16,}"
                             r"|AccountKey=|SharedAccessSignature|sig=[A-Za-z0-9%+/]{20,}|ghp_[A-Za-z0-9]{30,}"
-                            r"|github_pat_[A-Za-z0-9_]{50,}|-----BEGIN [A-Z ]*PRIVATE KEY"
+                            r"|github_pat_[A-Za-z0-9_]{50,}|" + PRIVATE_KEY +
                             r"|(?<![A-Za-z0-9_~.-])[A-Za-z0-9_~.]{3}\dQ~[A-Za-z0-9_~.-]{31,34}(?![A-Za-z0-9_~.-])"
                             r"|(?:(?:client_?secret|password|authorization)\\*[\"']?\s*[:=]|\bpwd\s*=(?![\s\"'\\]*[/~])|--client-secret(?:\s+|=))"
                             r"\s*\\*[\"']?(?![<*$%{\[]|changeme|redacted|placeholder|your)"
@@ -1721,8 +1729,11 @@ OPENING_QUOTE = re.compile(r"\\*[\"']$")
 
 def redact_secrets(new, old, carry_lines=True):
     """new with each credential match in the lines old lacks (as added_text counts them) replaced by REDACTED, and how
-    many it replaced; (None, 0) when one is a private key, which close never files. With carry_lines, a marker that
+    many it replaced; (None, 0) when new holds a private key, which close never files. With carry_lines, a marker that
     ends a line also takes the next line with a letter or digit, from its first value character to its end."""
+    # The whole text decides, not a line: a key's body may sit on later lines, main's too, under an added header.
+    if new != old and PRIVATE_KEY_PATTERN.search(new):
+        return None, 0
     left, out, count, pending = collections.Counter(split_lines(old)), [], 0, False
     for segment in split_lines(new, keepends=True):
         line = segment.rstrip("\r\n")
@@ -1739,9 +1750,8 @@ def redact_secrets(new, old, carry_lines=True):
             parts, at, count = [line[:v.end()], REDACTED], len(line), count + 1
         for m in SECRET_PATTERN.finditer(line):
             start, stop, match = m.start(), m.end(), m.group(0)
-            if "private key" in match.lower():
-                return None, 0
-            if start < at:
+            # A header the whole text cleared (its END follows on a later line) is no secret to redact.
+            if start < at or match.upper().startswith("-----BEGIN"):
                 continue
             keep = k.group(0) if (k := SECRET_KEEP.match(match)) else ""
             opening, inside, end = OPENING_QUOTE.search(keep), start + len(keep), stop
