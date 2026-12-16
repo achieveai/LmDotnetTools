@@ -318,7 +318,7 @@ internal static class JudgeClose
         // One try: fetch main and the rounds, compose against that main, commit (and push). Exit null: main moved.
         async Task<(int? Exit, string Main, string Detail)> OnceAsync()
         {
-            // ---- prepare: fetch main and every round into private refs; extract main's KnowledgeBase/ and Improvements/
+            // ---- prepare: fetch main and every round into private refs; hand over main's KnowledgeBase/, Improvements/ and DeveloperLearnings/ files
             var common = new JsonObject
             {
                 ["nonce"] = Guid.NewGuid().ToString("N"),
@@ -355,21 +355,25 @@ internal static class JudgeClose
                 var fromStore = prepared["fromStore"]!.AsArray().Select(b => b!.GetValue<string>()).ToList();
                 // ---- compose against main's files, in this try's private scratch. Compose is not cancelled part way:
                 // one check, right before the commit, decides whether a Ctrl+C stops this close.
-                var tree = Path.Combine(store, scratch, "tree");
+                var (onMain, knowledgeScopes) = OnMain(store, prepared);
                 var plan = Compose(
                     judgment,
                     repo.RepoName,
                     pr,
                     DateTime.UtcNow.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
-                    path => File.Exists(Path.Combine(tree, path)) ? File.ReadAllText(Path.Combine(tree, path)) : null,
+                    onMain,
                     Text(packet["identity"]!, "authorUniqueName"),
-                    [.. (prepared["knowledgeScopes"]?.AsArray() ?? []).Select(s => s!.GetValue<string>())]
+                    knowledgeScopes
                 );
-                foreach (var (path, content) in plan.Writes)
-                {
-                    Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(tree, path))!);
-                    await File.WriteAllTextAsync(Path.Combine(tree, path), content, CancellationToken.None);
-                }
+                // One file per write, by number: paths that differ only in case would share a file on this disk.
+                var sources = plan.Writes.Keys.Select((path, i) => (path, Source: $"{scratch}/out/{i}")).ToList();
+                Directory.CreateDirectory(Path.Combine(store, scratch, "out"));
+                foreach (var (path, source) in sources)
+                    await File.WriteAllTextAsync(
+                        Path.Combine(store, source),
+                        plan.Writes[path],
+                        CancellationToken.None
+                    );
                 var closing = Closing(
                     n,
                     judgments,
@@ -386,9 +390,7 @@ internal static class JudgeClose
                     CancellationToken.None
                 );
                 var files = new JsonArray([
-                    .. plan.Writes.Keys.Select(p =>
-                        (JsonNode)new JsonObject { ["path"] = p, ["source"] = $"{scratch}/tree/{p}" }
-                    ),
+                    .. sources.Select(s => (JsonNode)new JsonObject { ["path"] = s.path, ["source"] = s.Source }),
                     new JsonObject { ["path"] = $"{reviewDir}/CLOSING.md", ["source"] = $"{scratch}/CLOSING.md" },
                     .. Outputs(receipt)
                         .Select(o =>
@@ -553,21 +555,53 @@ internal static class JudgeClose
     }
 
     /// <summary>
+    ///     Main's files as close-prepare handed them over: path → content, or null when main has no regular file at
+    ///     exactly that path (case counts), and main's KnowledgeBase/ folders in their exact case. Prepare writes each
+    ///     blob once, under its id: a case-insensitive disk would hold one file for KnowledgeBase/MCQdbDEV/x.md and
+    ///     KnowledgeBase/mcqdbdev/x.md.
+    /// </summary>
+    internal static (Func<string, string?> Read, IReadOnlyCollection<string> KnowledgeScopes) OnMain(
+        string store,
+        JsonObject prepared
+    )
+    {
+        var blobs = (
+            prepared["onMain"] as JsonObject
+            ?? throw new InvalidOperationException("close-prepare did not list main's files.")
+        ).ToDictionary(f => f.Key, f => f.Value!.GetValue<string>(), StringComparer.Ordinal);
+        var dir = Path.Combine(store, Text(prepared, "scratch"), "main");
+        List<string> scopes =
+        [
+            .. blobs
+                .Keys.Select(p => p.Split('/'))
+                .Where(p => p is ["KnowledgeBase", _, _, ..])
+                .Select(p => p[1])
+                .Distinct(StringComparer.Ordinal),
+        ];
+        return (
+            path => blobs.TryGetValue(path, out var blob) ? File.ReadAllText(Path.Combine(dir, blob)) : null,
+            scopes
+        );
+    }
+
+    /// <summary>
     ///     The KnowledgeBase/ folder a lesson's <paramref name="scope" /> files into, or null when it may not: main's
-    ///     folder of that name whatever its case (of several, the lowercase slug one, since folders that differ only
-    ///     in case collide in a Windows checkout; else the one in the scope's own case), or else the lowercased scope,
-    ///     which must be a slug. developers/ is never a lesson's folder.
+    ///     folder of exactly that name; else main's one folder of that name in another case; else, of several, the
+    ///     lowercase slug one (folders that differ only in case collide in a Windows checkout); else, when main has
+    ///     none, the lowercased scope, which must be a slug. developers/ is never a lesson's folder.
     /// </summary>
     private static string? KnowledgeScope(string scope, IReadOnlyCollection<string> onMain)
     {
         if (!Tag.IsMatch(scope) || scope.Equals("developers", StringComparison.OrdinalIgnoreCase))
             return null;
+        if (onMain.Contains(scope, StringComparer.Ordinal))
+            return scope;
         var same = onMain.Where(f => f.Equals(scope, StringComparison.OrdinalIgnoreCase)).ToList();
         return same.Count switch
         {
             0 => Slug.IsMatch(scope.ToLowerInvariant()) ? scope.ToLowerInvariant() : null,
             1 => same[0],
-            _ => same.FirstOrDefault(Slug.IsMatch) ?? same.FirstOrDefault(f => f == scope),
+            _ => same.FirstOrDefault(Slug.IsMatch),
         };
     }
 

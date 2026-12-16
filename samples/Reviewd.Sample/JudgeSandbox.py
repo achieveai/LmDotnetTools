@@ -23,7 +23,6 @@ import datetime
 import functools
 import hashlib
 import html
-import io
 import json
 import os
 from pathlib import Path
@@ -31,7 +30,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
 from urllib.parse import quote, unquote
@@ -1873,25 +1871,33 @@ def close_prepare():
             else:
                 kept.append(f"{mode} {kind} {blob}\t{path}\0")
         git([], "update-index", "-z", "--index-info", env=index, stdin="".join(kept))
-        tree = scratch / "tree"
-        tree.mkdir()
-        # Compose reads main's files it appends to from here: a lesson's entry, a ledger, an author's habits file.
+        # Compose reads main's files it appends to (a lesson's entry, a ledger, an author's habits file) by their exact
+        # path: on_main maps each regular file to its blob, written once under its id in main/. A tree of main's paths on
+        # a case-insensitive disk would hold one file for KnowledgeBase/MCQdbDEV/x.md and KnowledgeBase/mcqdbdev/x.md.
+        # A blob is main's bytes, with no checkout's line endings (Git for Windows sets core.autocrlf). A path that is
+        # not UTF-8 keeps a U+FFFD, so no path close writes (slugs and ASCII repo names) ever names it.
+        blobs, on_main = scratch / "main", {}
+        blobs.mkdir()
         if present := [p for p in ("KnowledgeBase", "Improvements", "DeveloperLearnings") if tree_id(main, p)]:
-            # Main's bytes, not a checkout's line endings: Git for Windows sets core.autocrlf, and core.eol is native
-            # (CRLF there) for files .gitattributes marks as text; archive applies both.
-            archive = subprocess.run(["git", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive", "--format=tar", main,
-                                      "--", *present], capture_output=True)
-            if archive.returncode:
-                die(f"git archive failed: {archive.stderr.decode(errors='replace')[:400]}")
-            with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as t:
-                t.extractall(tree, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
-        # Main's KnowledgeBase/ folders in their exact case, read from git: compose files a scope into the one of them
-        # its name matches whatever the case, and a case-insensitive scratch tree merges folders that differ by case.
-        listed = git([], "ls-tree", "-d", "-z", "--name-only", f"{main}:KnowledgeBase", check=False)
-        scopes = listed.stdout.split("\0") if listed.returncode == 0 else []
+            listed = subprocess.run(["git", "ls-tree", "-r", "-z", main, "--", *present], capture_output=True)
+            if listed.returncode:
+                die(f"git ls-tree of main failed: {listed.stderr.decode(errors='replace')[:400]}")
+            for entry in filter(None, listed.stdout.split(b"\0")):
+                (mode, _, blob), path = entry.split(b"\t", 1)[0].decode().split(), entry.split(b"\t", 1)[1]
+                if mode in ("100644", "100755"):
+                    on_main[path.decode("utf-8", "replace")] = blob
+            batch = subprocess.run(["git", "cat-file", "--batch"], capture_output=True,
+                                   input="".join(f"{b}\n" for b in sorted(set(on_main.values()))).encode())
+            if batch.returncode:
+                die(f"git cat-file of main's blobs failed: {batch.stderr.decode(errors='replace')[:400]}")
+            out, at = batch.stdout, 0
+            while at < len(out):
+                end = out.index(b"\n", at)
+                blob, kind, size = out[at:end].decode().split()
+                (blobs / blob).write_bytes(out[end + 1:end + 1 + int(size)])
+                at = end + 2 + int(size)
         print(json.dumps({"status": "ready", "main": main, "scratch": str(scratch.relative_to(root)), "overridden": overridden,
-                          "keptOnBranch": kept_on_branch, "fromStore": from_store,
-                          "knowledgeScopes": [s for s in scopes if s]}))
+                          "keptOnBranch": kept_on_branch, "fromStore": from_store, "onMain": on_main}))
         ok = True
     finally:
         if not ok:

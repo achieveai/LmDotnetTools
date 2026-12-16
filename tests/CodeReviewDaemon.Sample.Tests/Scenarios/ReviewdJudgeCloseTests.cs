@@ -361,12 +361,14 @@ public sealed class ReviewdJudgeCloseTests
     ];
 
     // The judge names a scope in its repo's own case (AgentWorkBench, MCQdbDEV). Close files it into main's folder of
-    // that name whatever the case, the slug one of case variants, and a scope main lacks lowercased.
+    // exactly that name, else main's folder of that name in another case (the slug one of case variants), and a scope
+    // main lacks lowercased.
     [Theory]
     [InlineData("KnowledgeBase/AgentWorkBench/new.md", "KnowledgeBase/agentworkbench/new.md")]
     [InlineData("KnowledgeBase/lmdotnettools/new.md", "KnowledgeBase/LmDotnetTools/new.md")]
     [InlineData("KnowledgeBase/LmDotnetTools/new.md", "KnowledgeBase/LmDotnetTools/new.md")]
-    [InlineData("KnowledgeBase/MCQdbDEV/new.md", "KnowledgeBase/mcqdbdev/new.md")]
+    [InlineData("KnowledgeBase/MCQdbDEV/new.md", "KnowledgeBase/MCQdbDEV/new.md")]
+    [InlineData("KnowledgeBase/mcqdbdev/new.md", "KnowledgeBase/mcqdbdev/new.md")]
     [InlineData("KnowledgeBase/McqDbDev/new.md", "KnowledgeBase/mcqdbdev/new.md")]
     [InlineData("KnowledgeBase/NewRepo/new.md", "KnowledgeBase/newrepo/new.md")]
     [InlineData("KnowledgeBase/developers/new.md", null)]
@@ -439,6 +441,40 @@ public sealed class ReviewdJudgeCloseTests
             .And.Contain("Old body.")
             .And.Contain("<!-- judge-lesson agentworkbench-77-cwd -->");
         plan.Added.Should().ContainSingle().Which.Text.Should().EndWith($"appended {Entry}");
+    }
+
+    // Main holds MCQdbDEV beside mcqdbdev. An update naming MCQdbDEV/runner-cwd.md exactly appends to that entry, with
+    // or without a lowercase entry of the same name, which stays as it is.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Close_compose_appends_an_exact_update_to_the_folder_it_names_beside_a_case_variant(bool lowercaseTwin)
+    {
+        const string Upper = "KnowledgeBase/MCQdbDEV/runner-cwd.md";
+        const string Lower = "KnowledgeBase/mcqdbdev/runner-cwd.md";
+        static string Entry(string body) =>
+            $"---\ntitle: Runner cwd\ntags: [mcq]\nscope: MCQdbDEV\nsourcePrs: [12]\nupdated: 2026-01-01\n---\n\n{body}\n";
+        var onMain = new Dictionary<string, string> { [Upper] = Entry("Upper body.") };
+        if (lowercaseTwin)
+            onMain[Lower] = Entry("Lower body.");
+        var judgment = Judgment([Lesson("mcqdbdev-77-cwd", "write-now", Upper)], []);
+
+        var plan = JudgeClose.Compose(
+            judgment,
+            "MCQdbDEV",
+            "77",
+            "2026-12-16",
+            onMain.GetValueOrDefault,
+            knowledgeScopes: CaseScopes
+        );
+
+        plan.NotFiled.Should().BeEmpty();
+        plan.Writes.Keys.Should().Equal([Upper], "the entry it names exists, so nothing else is created or listed");
+        plan.Writes[Upper]
+            .Should()
+            .Contain("Upper body.")
+            .And.NotContain("Lower body.")
+            .And.Contain("<!-- judge-lesson mcqdbdev-77-cwd -->");
     }
 
     private static JsonObject Habit(string kind, string plain = "Closed the null-check thread with no reply.") =>
@@ -1259,9 +1295,7 @@ public sealed class ReviewdJudgeCloseTests
 
         var prepared = await phase("close-prepare", universe.PrepareArgs(3), default);
         var args = universe.CommitArgs(prepared, push: true);
-        var scratch = prepared["scratch"]!.GetValue<string>();
-        File.AppendAllText(Path.Combine(universe.Store, scratch, "tree", Entry), "\n- FAKE1234567890\n");
-        args["files"]!.AsArray().Add(new JsonObject { ["path"] = Entry, ["source"] = $"{scratch}/tree/{Entry}" });
+        universe.AppendOnMain(prepared, args, Entry, "\n- FAKE1234567890\n");
         var closed = await phase("close-commit", args, default);
 
         closed["status"]!.GetValue<string>().Should().Be("closed");
@@ -1436,7 +1470,7 @@ public sealed class ReviewdJudgeCloseTests
         Skip.If(await ReviewdSummaryReplyTests.FindPythonAsync() is not "python3", "no python3 on PATH");
         using var universe = Universe.Create();
         // Git for Windows' defaults, and a store that marks files as text: close composes against main's bytes, so the
-        // scratch tree must not get CRLF.
+        // files prepare hands over must not get CRLF.
         universe.Git(universe.Store, "config", "core.autocrlf", "true");
         universe.Git(universe.Store, "config", "core.eol", "crlf");
         File.WriteAllText(Path.Combine(universe.Store, ".git", "info", "attributes"), "* text\n");
@@ -1447,8 +1481,7 @@ public sealed class ReviewdJudgeCloseTests
         prepared["status"]!.GetValue<string>().Should().Be("ready");
         prepared["main"]!.GetValue<string>().Should().Be(universe.Main);
         prepared["overridden"]!.AsArray().Select(p => p!.GetValue<string>()).Should().Equal("PRs/x/review.md");
-        var scratch = Path.Combine(universe.Store, prepared["scratch"]!.GetValue<string>());
-        File.ReadAllText(Path.Combine(scratch, "tree/KnowledgeBase/system/a.md")).Should().Be("main entry\n");
+        JudgeClose.OnMain(universe.Store, prepared).Read("KnowledgeBase/system/a.md").Should().Be("main entry\n");
         var closed = await phase("close-commit", universe.CommitArgs(prepared, push: true), default);
 
         closed["status"]!.GetValue<string>().Should().Be("closed");
@@ -1676,7 +1709,7 @@ public sealed class ReviewdJudgeCloseTests
     }
 
     // A second close of one author's PR appends to the habits file an earlier close left on main: prepare puts main's
-    // DeveloperLearnings in the scratch tree compose reads, or the write would replace the file and drop the earlier
+    // DeveloperLearnings in the files compose reads, or the write would replace the file and drop the earlier
     // PR's sections.
     [SkippableFact]
     public async Task Close_prepare_lets_a_second_close_append_to_the_authors_habits_on_main()
@@ -1694,80 +1727,18 @@ public sealed class ReviewdJudgeCloseTests
         var phase = JudgeClose.Local(universe.Store);
 
         var prepared = await phase("close-prepare", universe.PrepareArgs(3), default);
-        var tree = Path.Combine(universe.Store, prepared["scratch"]!.GetValue<string>(), "tree");
         var plan = JudgeClose.Compose(
             judgment,
             "Nova",
             "5776213",
             "2026-10-28",
-            p => File.Exists(Path.Combine(tree, p)) ? File.ReadAllText(Path.Combine(tree, p)) : null,
+            JudgeClose.OnMain(universe.Store, prepared).Read,
             "jane.doe@contoso.com"
         );
 
         prepared["status"]!.GetValue<string>().Should().Be("ready");
         plan.Writes[path].Should().StartWith(earlier, "the earlier PR's section stays");
         plan.Writes[path].Should().Contain("<!-- judge-habit nova-5776213-closed-without-reply -->");
-    }
-
-    // Prepare lists main's KnowledgeBase/ folders from git, in their exact case: a scratch tree on a case-insensitive
-    // disk merges MCQdbDEV and mcqdbdev into one. The lessons land in main's own folders, the slug one of the two.
-    [SkippableFact]
-    public async Task Close_files_a_scope_named_in_another_case_into_mains_folder_through_prepare_and_commit()
-    {
-        Skip.If(await ReviewdSummaryReplyTests.FindPythonAsync() is not "python3", "no python3 on PATH");
-        using var universe = Universe.Create();
-        universe.CommitOnMainInIndexOnly(
-            ("KnowledgeBase/MCQdbDEV/a.md", "upper\n"),
-            ("KnowledgeBase/mcqdbdev/b.md", "lower\n"),
-            ("KnowledgeBase/LmDotnetTools/c.md", "mixed\n")
-        );
-        var phase = JudgeClose.Local(universe.Store);
-
-        var prepared = await phase("close-prepare", universe.PrepareArgs(3), default);
-        var scratch = prepared["scratch"]!.GetValue<string>();
-        var tree = Path.Combine(universe.Store, scratch, "tree");
-        var scopes = prepared["knowledgeScopes"]!.AsArray().Select(s => s!.GetValue<string>()).ToList();
-        var plan = JudgeClose.Compose(
-            Judgment(
-                [
-                    Lesson("nova-5776213-upper", "write-now", "KnowledgeBase/MCQdbDEV/new.md", op: "create"),
-                    Lesson("nova-5776213-mixed", "write-now", "KnowledgeBase/lmdotnettools/new.md", op: "create"),
-                ],
-                []
-            ),
-            "Nova",
-            "5776213",
-            "2026-12-16",
-            p => File.Exists(Path.Combine(tree, p)) ? File.ReadAllText(Path.Combine(tree, p)) : null,
-            knowledgeScopes: scopes
-        );
-        var args = universe.CommitArgs(prepared, push: true);
-        foreach (var (path, content) in plan.Writes)
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(tree, path))!);
-            File.WriteAllText(Path.Combine(tree, path), content);
-            args["files"]!.AsArray().Add(new JsonObject { ["path"] = path, ["source"] = $"{scratch}/tree/{path}" });
-        }
-        var closed = await phase("close-commit", args, default);
-
-        scopes.Should().Equal("LmDotnetTools", "MCQdbDEV", "mcqdbdev", "system");
-        plan.NotFiled.Should().BeEmpty();
-        closed["status"]!.GetValue<string>().Should().Be("closed");
-        universe
-            .Git(universe.Origin, "ls-tree", "-r", "--name-only", "main", "KnowledgeBase/")
-            .Split('\n')
-            .Should()
-            .Equal(
-                "KnowledgeBase/LmDotnetTools/c.md",
-                "KnowledgeBase/LmDotnetTools/new.md",
-                "KnowledgeBase/MCQdbDEV/a.md",
-                "KnowledgeBase/_toc.md",
-                "KnowledgeBase/mcqdbdev/b.md",
-                "KnowledgeBase/mcqdbdev/new.md",
-                "KnowledgeBase/system/a.md",
-                "KnowledgeBase/system/b.md"
-            );
-        universe.AssertClean(pushed: closed["commit"]!.GetValue<string>());
     }
 
     // A rerun after a close deleted the PR's round branches: prepare reads main's CLOSING.md before it fetches any
@@ -2248,9 +2219,7 @@ public sealed class ReviewdJudgeCloseTests
 
         var prepared = await phase("close-prepare", universe.PrepareArgs(3), default);
         var args = universe.CommitArgs(prepared, push: false);
-        var scratch = prepared["scratch"]!.GetValue<string>();
-        File.AppendAllText(Path.Combine(universe.Store, scratch, "tree", Entry), "\n\nA clean appended lesson.\n");
-        args["files"]!.AsArray().Add(new JsonObject { ["path"] = Entry, ["source"] = $"{scratch}/tree/{Entry}" });
+        universe.AppendOnMain(prepared, args, Entry, "\n\nA clean appended lesson.\n");
         var planned = await phase("close-commit", args, default);
 
         planned["status"]!.GetValue<string>().Should().Be("planned", "the token-like text was already on main");
@@ -2649,6 +2618,20 @@ public sealed class ReviewdJudgeCloseTests
         {
             Commit(path, message, message);
             Git(Seed, "push", "-q", Origin, "main");
+        }
+
+        /// <summary>
+        /// Files main's <paramref name="path" /> with <paramref name="added" /> appended, as close does: the new text
+        /// goes in a numbered file in prepare's scratch, and <paramref name="args" /> lists it.
+        /// </summary>
+        public void AppendOnMain(JsonObject prepared, JsonObject args, string path, string added)
+        {
+            var scratch = prepared["scratch"]!.GetValue<string>();
+            var files = args["files"]!.AsArray();
+            var source = $"{scratch}/out/{files.Count}";
+            Directory.CreateDirectory(Path.Combine(Store, scratch, "out"));
+            File.WriteAllText(Path.Combine(Store, source), JudgeClose.OnMain(Store, prepared).Read(path) + added);
+            files.Add(new JsonObject { ["path"] = path, ["source"] = source });
         }
 
         /// <summary>
