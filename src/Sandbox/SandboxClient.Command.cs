@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
@@ -122,11 +123,76 @@ public sealed partial class SandboxClient
             ct
         );
 
+    /// <summary>
+    /// Registers an inert command with the gateway. Calls <paramref name="authorize"/> after the
+    /// gateway confirms the exact reservation, then starts only that reservation if authorized.
+    /// </summary>
+    /// <returns>The command result, or <see langword="null"/> if authorization was refused.</returns>
+    /// <remarks>
+    /// A gateway without staged operations reports <see cref="SandboxErrorKind.Unavailable"/>.
+    /// This method never falls back to direct execution or issues a second submission after a lost reply.
+    /// Cancellation before the start request prevents execution. Once that request is sent, cancellation
+    /// abandons the local wait and the gateway may still run the authorized command.
+    /// </remarks>
+    public async Task<SandboxCommandResult?> ExecuteWhenAdmittedAsync(
+        string sessionId,
+        SandboxCommand command,
+        Func<bool> authorize,
+        CancellationToken ct = default
+    )
+    {
+        ArgumentNullException.ThrowIfNull(authorize);
+        var (request, executionTimeout) = await PrepareCommandAsync(sessionId, command, ct).ConfigureAwait(false);
+        var token = await StageOperationAsync(sessionId, request, ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        var accepted = authorize();
+        ct.ThrowIfCancellationRequested();
+        if (!accepted)
+        {
+            return null;
+        }
+
+        var status = await SubmitOperationAsync(sessionId, request.OperationId, request with { StartToken = token }, ct)
+            .ConfigureAwait(false);
+        return await CompleteCommandAsync(
+                sessionId,
+                command,
+                request.OperationId,
+                status,
+                executionTimeout,
+                ResolveResultAsync,
+                (result, released) => result with { OperationRecordReleased = released },
+                ct
+            )
+            .ConfigureAwait(false);
+    }
+
     private async Task<TResult> ExecuteCommandCoreAsync<TResult>(
         string sessionId,
         SandboxCommand command,
         Func<string, string, OperationStatusDto, long?, CancellationToken, Task<TResult>> resolve,
         Func<TResult, bool, TResult> stampReleased,
+        CancellationToken ct
+    )
+    {
+        var (request, executionTimeout) = await PrepareCommandAsync(sessionId, command, ct).ConfigureAwait(false);
+        var status = await SubmitOperationAsync(sessionId, request.OperationId, request, ct).ConfigureAwait(false);
+        return await CompleteCommandAsync(
+                sessionId,
+                command,
+                request.OperationId,
+                status,
+                executionTimeout,
+                resolve,
+                stampReleased,
+                ct
+            )
+            .ConfigureAwait(false);
+    }
+
+    private async Task<(CreateOperationRequestDto Request, TimeSpan ExecutionTimeout)> PrepareCommandAsync(
+        string sessionId,
+        SandboxCommand command,
         CancellationToken ct
     )
     {
@@ -140,7 +206,7 @@ public sealed partial class SandboxClient
         // it names one, else the client-wide option.
         var executionTimeout = command.ExecutionTimeout ?? _options.ExecutionTimeout;
 
-        var requestDto = new CreateOperationRequestDto(
+        var request = new CreateOperationRequestDto(
             operationId,
             command.Arguments[0],
             command.Arguments.Count > 1 ? command.Arguments.Skip(1).ToList() : null,
@@ -150,7 +216,20 @@ public sealed partial class SandboxClient
             command.MaxOutputBytes
         );
 
-        var status = await SubmitOperationAsync(sessionId, operationId, requestDto, ct).ConfigureAwait(false);
+        return (request, executionTimeout);
+    }
+
+    private async Task<TResult> CompleteCommandAsync<TResult>(
+        string sessionId,
+        SandboxCommand command,
+        string operationId,
+        OperationStatusDto status,
+        TimeSpan executionTimeout,
+        Func<string, string, OperationStatusDto, long?, CancellationToken, Task<TResult>> resolve,
+        Func<TResult, bool, TResult> stampReleased,
+        CancellationToken ct
+    )
+    {
         if (IsRunning(status.Status))
         {
             status = await PollOperationAsync(sessionId, operationId, executionTimeout, ct).ConfigureAwait(false);
@@ -314,6 +393,96 @@ public sealed partial class SandboxClient
     private static long GatewayExecutionTimeoutSeconds(TimeSpan executionTimeout) =>
         Math.Max(1, (long)Math.Ceiling(executionTimeout.TotalSeconds));
 
+    private async Task<Guid> StageOperationAsync(
+        string sessionId,
+        CreateOperationRequestDto request,
+        CancellationToken ct
+    )
+    {
+        var operationId = request.OperationId;
+        using var response = await SendDirectAsync(
+                HttpMethod.Post,
+                $"api/v1/sandboxes/{Uri.EscapeDataString(sessionId)}/operations/{Uri.EscapeDataString(operationId)}/stage",
+                JsonContent.Create(request, options: SandboxJson.RestOptions),
+                sessionId,
+                ct,
+                operationId
+            )
+            .ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            var error = await MapDirectErrorAsync(
+                    response,
+                    "staging command operation",
+                    sessionId,
+                    ct,
+                    operationId: operationId
+                )
+                .ConfigureAwait(false);
+            if (
+                error.ErrorCode is null
+                && response.StatusCode
+                    is HttpStatusCode.NotFound
+                        or HttpStatusCode.MethodNotAllowed
+                        or HttpStatusCode.NotImplemented
+            )
+            {
+                throw new SandboxException(
+                    SandboxErrorKind.Unavailable,
+                    "The sandbox gateway does not support staged command operations.",
+                    (int)response.StatusCode,
+                    operationId: operationId
+                )
+                {
+                    Retryable = false,
+                };
+            }
+
+            throw error;
+        }
+
+        try
+        {
+            if (response.StatusCode is HttpStatusCode.OK or HttpStatusCode.Created)
+            {
+                await using var body = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                using var document = await JsonDocument.ParseAsync(body, cancellationToken: ct).ConfigureAwait(false);
+                if (
+                    document.RootElement.ValueKind is JsonValueKind.Object
+                    && string.Equals(
+                        ReadStageField(document.RootElement, "operation_id"),
+                        operationId,
+                        StringComparison.Ordinal
+                    )
+                    && TryParseOperationId(ReadStageField(document.RootElement, "start_token"), out var token)
+                )
+                {
+                    return token;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+        {
+            ct.ThrowIfCancellationRequested();
+        }
+
+        throw new SandboxException(
+            SandboxErrorKind.Protocol,
+            "Sandbox gateway returned an invalid command reservation.",
+            (int)response.StatusCode,
+            operationId: operationId
+        );
+    }
+
+    // Reject duplicate fields so a proxy cannot make two parsers disagree on the reserved id or token.
+    private static string? ReadStageField(JsonElement stage, string name)
+    {
+        var fields = stage.EnumerateObject().Where(field => field.NameEquals(name)).Take(2).ToArray();
+        return fields.Length == 1 && fields[0].Value.ValueKind is JsonValueKind.String
+            ? fields[0].Value.GetString()
+            : null;
+    }
+
     /// <summary>Submits the operation and returns its initial status snapshot (a fresh <c>202</c> or an idempotent-replay <c>200</c>).</summary>
     private async Task<OperationStatusDto> SubmitOperationAsync(
         string sessionId,
@@ -326,9 +495,12 @@ public sealed partial class SandboxClient
         // unreachable gateway, or a gateway-reported error — carries the recovery handle. A submit whose
         // response is lost is precisely the case where the caller cannot tell whether the command ran, and
         // when the SDK generated the id this exception is the only place it is ever surfaced.
+        var route = requestDto.StartToken is null
+            ? "operations"
+            : $"operations/{Uri.EscapeDataString(operationId)}/start";
         using var response = await SendDirectAsync(
                 HttpMethod.Post,
-                $"api/v1/sandboxes/{Uri.EscapeDataString(sessionId)}/operations",
+                $"api/v1/sandboxes/{Uri.EscapeDataString(sessionId)}/{route}",
                 JsonContent.Create(requestDto, options: SandboxJson.RestOptions),
                 sessionId,
                 ct,
@@ -346,6 +518,19 @@ public sealed partial class SandboxClient
                     operationId: operationId
                 )
                 .ConfigureAwait(false);
+        }
+
+        if (
+            requestDto.StartToken is not null
+            && response.StatusCode is not (HttpStatusCode.OK or HttpStatusCode.Accepted)
+        )
+        {
+            throw new SandboxException(
+                SandboxErrorKind.Protocol,
+                "Sandbox gateway returned an unexpected status when starting the reserved command.",
+                (int)response.StatusCode,
+                operationId: operationId
+            );
         }
 
         return await ReadOperationStatusOrThrowAsync(response, $"submitting operation '{operationId}'", operationId, ct)
