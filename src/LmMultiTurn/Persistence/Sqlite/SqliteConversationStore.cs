@@ -119,6 +119,12 @@ public sealed class SqliteConversationStore
 
         var forkPoint = await ForkHistory.ForkPointAsync(this, threadId, ct).ConfigureAwait(false);
 
+        // Compress before taking the write connection: every thread's writes wait on it.
+        var rows = MessageSequence
+            .BatchOrder(messages)
+            .Select(m => (Message: m, Json: SqliteMessageJson.Encode(m.MessageJson)))
+            .ToList();
+
         await using var connection = await _connectionFactory.GetWriteConnectionAsync(ct).ConfigureAwait(false);
 
         // BEGIN IMMEDIATE, not deferred: the sequence is read (MAX) and then extended (INSERT) inside
@@ -143,7 +149,7 @@ public sealed class SqliteConversationStore
                 parent = await LastMessageIdAsync(connection, transaction, threadId, ct).ConfigureAwait(false);
             }
 
-            foreach (var message in MessageSequence.BatchOrder(messages))
+            foreach (var (message, json) in rows)
             {
                 using var command = connection.CreateCommand();
                 command.Transaction = transaction;
@@ -176,7 +182,7 @@ public sealed class SqliteConversationStore
                 _ = command.Parameters.AddWithValue("$message_type", message.MessageType);
                 _ = command.Parameters.AddWithValue("$role", message.Role);
                 _ = command.Parameters.AddWithValue("$from_agent", (object?)message.FromAgent ?? DBNull.Value);
-                _ = command.Parameters.AddWithValue("$message_json", message.MessageJson);
+                _ = command.Parameters.AddWithValue("$message_json", json);
 
                 _ = await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
@@ -383,6 +389,7 @@ public sealed class SqliteConversationStore
 
         await EnsureSchemaAsync(ct).ConfigureAwait(false);
 
+        var json = SqliteMessageJson.Encode(replacement.MessageJson);
         await using var connection = await _connectionFactory.GetWriteConnectionAsync(ct).ConfigureAwait(false);
 
         // Preserve the existing timestamp and seq (neither is in the SET list) so load ordering stays
@@ -411,7 +418,7 @@ public sealed class SqliteConversationStore
         _ = command.Parameters.AddWithValue("$message_type", replacement.MessageType);
         _ = command.Parameters.AddWithValue("$role", replacement.Role);
         _ = command.Parameters.AddWithValue("$from_agent", (object?)replacement.FromAgent ?? DBNull.Value);
-        _ = command.Parameters.AddWithValue("$message_json", replacement.MessageJson);
+        _ = command.Parameters.AddWithValue("$message_json", json);
 
         var rows = await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         if (rows == 0)
@@ -2853,10 +2860,11 @@ public sealed class SqliteConversationStore
 
     private static PersistedMessage ReadMessage(SqliteDataReader reader)
     {
+        var id = reader.GetString(0);
         return new PersistedMessage
         {
             Seq = reader.IsDBNull(11) ? null : reader.GetInt64(11),
-            Id = reader.GetString(0),
+            Id = id,
             ThreadId = reader.GetString(1),
             RunId = reader.GetString(2),
             ParentRunId = reader.IsDBNull(3) ? null : reader.GetString(3),
@@ -2866,7 +2874,7 @@ public sealed class SqliteConversationStore
             MessageType = reader.GetString(7),
             Role = reader.GetString(8),
             FromAgent = reader.IsDBNull(9) ? null : reader.GetString(9),
-            MessageJson = reader.GetString(10),
+            MessageJson = SqliteMessageJson.Read(reader, 10, id),
             ParentMessageId = reader.IsDBNull(12) ? null : reader.GetString(12),
         };
     }

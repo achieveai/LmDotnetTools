@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **LmMultiTurn: the SQLite store compresses large messages.** A `message_json` of 512 UTF-8 bytes or more is now
+  stored as a BLOB in the same column: one tag byte, then a zstd frame (level 3) that carries its size and a checksum.
+  Smaller rows stay TEXT. Loading reads either form row by row, so existing databases need no migration, old rows are
+  never rewritten and the schema version does not change. On 4,000 messages sampled from a production review host the
+  database came out 2.06x smaller. A row that does not decode, fails its checksum or claims more than 1 GB throws
+  `InvalidDataException` naming the message. New dependency: `ZstdSharp.Port` 0.9.1, fully managed. **Roll forward
+  only:** an older build reads a compressed row as garbage text and cannot load that conversation. SQL that searches
+  `message_json` directly no longer sees the text of large new rows; Python 3.14's
+  `compression.zstd.decompress(blob[1:])` decodes one.
+
 - **LmMultiTurn: the agent loop logs the size of its setup, and can refuse a setup that leaves compaction no room
   (#1054).** Setup is what every request carries whatever the history: the tool definitions (the registry's and the
   request options' own) plus the system prompt. It is measured afresh before every request, so a sub-agent template

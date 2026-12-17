@@ -1,7 +1,9 @@
+using AchieveAi.LmDotnetTools.LmMultiTurn.Persistence;
 using AchieveAi.LmDotnetTools.LmTestUtils.TestMode;
 using FluentAssertions;
 using LmStreaming.Sample.Browser.E2E.Tests.Infrastructure;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace LmStreaming.Sample.Browser.E2E.Tests.Scenarios;
 
@@ -89,11 +91,12 @@ public sealed class SqlitePersistenceTests
         );
         assistantCount.Should().BeGreaterThanOrEqualTo(2, "both assistant replies are persisted");
 
-        // The persisted assistant text is the real merged content, not a streaming fragment.
-        var answerJson = await ScalarAsync(
-            connection,
-            "SELECT group_concat(message_json, ' ') FROM messages WHERE thread_id = $t AND role = 'Assistant';",
-            ("$t", threadId!)
+        // The persisted assistant text is the real merged content, not a streaming fragment. Read through the
+        // host's own store: a large row is stored compressed, so SQL on message_json no longer sees its text.
+        var store = session.Factory.AppServices.GetRequiredService<IConversationStore>();
+        var answerJson = string.Join(
+            ' ',
+            (await store.LoadMessagesAsync(threadId!)).Where(m => m.Role == "Assistant").Select(m => m.MessageJson)
         );
         answerJson.Should().Contain("forty-two", "the merged assistant answer text is stored in SQLite");
     }
