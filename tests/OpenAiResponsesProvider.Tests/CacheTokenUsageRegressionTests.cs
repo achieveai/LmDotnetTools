@@ -126,6 +126,19 @@ public sealed class CacheTokenUsageRegressionTests
         1975L,
         null
     )]
+    // Only an omitted 12h count is inferred: a present but invalid one stays unknown even when 30m covers every write.
+    [InlineData(
+        """{ "cached_tokens": 0, "cache_write_tokens": 1975, "cache_write_tokens_details": { "ttl_30m_tokens": 1975, "ttl_12h_tokens": -1 } }""",
+        0,
+        1975L,
+        null
+    )]
+    [InlineData(
+        """{ "cached_tokens": 0, "cache_write_tokens": 1975, "cache_write_tokens_details": { "ttl_30m_tokens": 1975, "ttl_12h_tokens": null } }""",
+        0,
+        1975L,
+        null
+    )]
     [InlineData(
         """{ "cached_tokens": 0, "cache_write_tokens": 1975, "cache_write_tokens_details": { "ttl_30m_tokens": 1976, "ttl_12h_tokens": -1 } }""",
         0,

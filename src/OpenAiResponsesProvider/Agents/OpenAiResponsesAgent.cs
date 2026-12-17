@@ -620,7 +620,9 @@ public sealed class OpenAiResponsesAgent : IStreamingAgent, IDisposable
 
         var thirtyMinutes = ReadNonNegativeCount(split, "ttl_30m_tokens");
         var twelveHours = ReadNonNegativeCount(split, "ttl_12h_tokens");
-        if (twelveHours is null && thirtyMinutes == writes)
+        // Only an omitted 12h count is inferred; a present but invalid one (-1, null) stays unknown.
+        // A 30m count was read, so the split is an object here.
+        if (thirtyMinutes == writes && !split.TryGetProperty("ttl_12h_tokens", out _))
         {
             return 0;
         }
