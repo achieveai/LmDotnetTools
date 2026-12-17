@@ -112,8 +112,16 @@ public sealed class CacheTokenUsageRegressionTests
         1975L,
         975L
     )]
+    // No extended retention is ever requested, so a missing split, or a 30m count covering every write, is exact at 0.
     [InlineData(
         """{ "cached_tokens": 0, "cache_write_tokens": 1975, "cache_write_tokens_details": { "ttl_30m_tokens": 1975 } }""",
+        0,
+        1975L,
+        0L
+    )]
+    [InlineData("""{ "cached_tokens": 0, "cache_write_tokens": 1975 }""", 0, 1975L, 0L)]
+    [InlineData(
+        """{ "cached_tokens": 0, "cache_write_tokens": 1975, "cache_write_tokens_details": { "ttl_30m_tokens": 1000 } }""",
         0,
         1975L,
         null
