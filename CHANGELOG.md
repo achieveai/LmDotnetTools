@@ -9,14 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **LmMultiTurn: the SQLite store compresses large messages.** A `message_json` of 512 UTF-8 bytes or more is now
   stored as a BLOB in the same column: one tag byte, then a zstd frame (level 3) that carries its size and a checksum.
-  Smaller rows stay TEXT. Loading reads either form row by row. On 4,000 messages sampled from a production review host
-  the database came out 2.06x smaller. A row that does not decode, fails its checksum or claims more than 1 GB loads as
-  unreadable instead of failing the whole load: resilient recovery skips it and reports its message id; strict
-  conversion throws `InvalidDataException` naming it. New dependency: `ZstdSharp.Port` 0.9.1, fully managed. **Roll
-  forward only:** the schema version moves to 8 (no row is rewritten), so an older build refuses the database at
-  startup instead of skipping compressed rows; rolling back means restoring a backup taken before the upgrade. SQL that
-  searches `message_json` directly no longer sees the text of large new rows; Python 3.14's
-  `compression.zstd.decompress(blob[1:])` decodes one.
+  Smaller rows stay TEXT. Loading reads either form row by row. On 4,000 messages sampled from a production review
+  host the database came out 2.06x smaller. A row that does not decode, fails its checksum or claims more than 1 GB
+  loads as unreadable instead of failing the whole load: resilient recovery skips it and reports its message id;
+  strict conversion throws `JsonException` naming it, as for any unreadable row, so existing handlers skip it too. New
+  dependency: `ZstdSharp.Port` 0.9.1, fully managed. **Roll forward only:** the schema version moves to 8 (no row is
+  rewritten), so an older build refuses the database at startup instead of skipping compressed rows; rolling back
+  means restoring a backup taken before the upgrade. SQL that searches `message_json` directly no longer sees the text
+  of large new rows; Python 3.14's `compression.zstd.decompress(blob[1:])` decodes one.
 
 - **LmMultiTurn: the agent loop logs the size of its setup, and can refuse a setup that leaves compaction no room
   (#1054).** Setup is what every request carries whatever the history: the tool definitions (the registry's and the

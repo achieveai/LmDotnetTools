@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Text;
+using System.Text.Json;
 using AchieveAi.LmDotnetTools.LmCore.Messages;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Persistence;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Persistence.Sqlite;
@@ -237,12 +238,12 @@ public class SqliteMessageJsonTests : IAsyncLifetime
         skipped[0].Row.Id.Should().Be("bad", because);
         skipped[0]
             .Error.Should()
-            .BeOfType<InvalidDataException>(because)
+            .BeOfType<JsonException>(because)
             .Which.Message.Should()
             .Match(expectedMessage, because);
 
         var strict = () => MessagePersistenceConverter.FromPersistedMessages(loaded);
-        strict.Should().Throw<InvalidDataException>(because).WithMessage(expectedMessage);
+        strict.Should().Throw<JsonException>(because).WithMessage(expectedMessage);
     }
 
     /// <summary>
