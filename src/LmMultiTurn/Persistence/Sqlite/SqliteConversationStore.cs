@@ -122,7 +122,11 @@ public sealed class SqliteConversationStore
         // Compress before taking the write connection: every thread's writes wait on it.
         var rows = MessageSequence
             .BatchOrder(messages)
-            .Select(m => (Message: m, Json: SqliteMessageJson.Encode(m.MessageJson)))
+            .Select(m =>
+            {
+                ct.ThrowIfCancellationRequested();
+                return (Message: m, Json: SqliteMessageJson.Encode(m.MessageJson));
+            })
             .ToList();
 
         await using var connection = await _connectionFactory.GetWriteConnectionAsync(ct).ConfigureAwait(false);
@@ -389,6 +393,7 @@ public sealed class SqliteConversationStore
 
         await EnsureSchemaAsync(ct).ConfigureAwait(false);
 
+        ct.ThrowIfCancellationRequested();
         var json = SqliteMessageJson.Encode(replacement.MessageJson);
         await using var connection = await _connectionFactory.GetWriteConnectionAsync(ct).ConfigureAwait(false);
 
@@ -2861,6 +2866,21 @@ public sealed class SqliteConversationStore
     private static PersistedMessage ReadMessage(SqliteDataReader reader)
     {
         var id = reader.GetString(0);
+
+        // A row whose JSON cannot be read still loads, so its siblings, the history a fork inherits and the
+        // saver's check for an already stored row keep working. Converting it throws, naming the row.
+        string json;
+        string? unreadable = null;
+        try
+        {
+            json = SqliteMessageJson.Read(reader, 10, id);
+        }
+        catch (InvalidDataException ex)
+        {
+            json = string.Empty;
+            unreadable = ex.Message;
+        }
+
         return new PersistedMessage
         {
             Seq = reader.IsDBNull(11) ? null : reader.GetInt64(11),
@@ -2874,7 +2894,8 @@ public sealed class SqliteConversationStore
             MessageType = reader.GetString(7),
             Role = reader.GetString(8),
             FromAgent = reader.IsDBNull(9) ? null : reader.GetString(9),
-            MessageJson = SqliteMessageJson.Read(reader, 10, id),
+            MessageJson = json,
+            UnreadableReason = unreadable,
             ParentMessageId = reader.IsDBNull(12) ? null : reader.GetString(12),
         };
     }

@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Text;
+using AchieveAi.LmDotnetTools.LmCore.Messages;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Persistence;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Persistence.Sqlite;
 using FluentAssertions;
@@ -10,11 +11,15 @@ namespace LmMultiTurn.Tests.Persistence;
 
 /// <summary>
 /// How <see cref="SqliteConversationStore"/> stores <c>message_json</c>: large rows as tagged zstd BLOBs,
-/// small rows and every row an older build wrote as TEXT, all read back exactly as written.
+/// small rows and every row an older build wrote as TEXT, all read back exactly as written. A damaged row
+/// loads as unreadable without hiding the rest of its conversation.
 /// </summary>
 public class SqliteMessageJsonTests : IAsyncLifetime
 {
     private const string ThreadId = "thread-1";
+
+    private static readonly string GoodLarge = TextJson(new string('g', 2000));
+    private static readonly string GoodSmall = TextJson("good two");
 
     private string _databasePath = null!;
     private SqliteConversationStore _store = null!;
@@ -115,41 +120,69 @@ public class SqliteMessageJsonTests : IAsyncLifetime
         (await _store.LoadMessagesAsync(ThreadId)).Select(m => m.MessageJson).Should().Equal(large, small);
     }
 
-    public static TheoryData<string, byte[], string> BadBlobs()
+    [Fact]
+    public async Task A_row_that_shrinks_far_past_the_first_buffer_guess_still_loads_exactly()
     {
-        // A well-formed frame header declaring 2,000,000,000 bytes of content, then one RLE block.
-        var bomb = new byte[] { 1, 0x28, 0xB5, 0x2F, 0xFD, 0xE0, 0, 0, 0, 0, 0, 0, 0, 0, 0x23, 0x03, 0x00, 0x41 };
-        BinaryPrimitives.WriteUInt64LittleEndian(bomb.AsSpan(6), 2_000_000_000);
-        return new()
+        // Two million bytes of one repeated phrase shrink so far that the decode's first guess (16x the
+        // frame plus 64 KiB) is too small, and the buffer has to grow to fit.
+        var json = Json(string.Concat(Enumerable.Repeat("the same tool output line ", 80_000)));
+
+        await _store.AppendMessagesAsync(ThreadId, [Message("m1", json)]);
+
+        var (_, bytes) = await RawAsync("m1");
+        ((bytes.Length * 16L) + (64 * 1024)).Should().BeLessThan(Encoding.UTF8.GetByteCount(json));
+        (await _store.LoadMessagesAsync(ThreadId)).Single().MessageJson.Should().Be(json);
+    }
+
+    [Fact]
+    public void A_frame_claiming_far_more_than_it_holds_is_refused_without_allocating_the_claim()
+    {
+        // A valid header declaring 900,000,000 bytes, then one 100-byte block: 18 bytes on disk.
+        var blob = Frame(declared: 900_000_000, rleBytes: 100);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+
+        var act = () => SqliteMessageJson.Decode(blob, "liar");
+
+        act.Should().Throw<InvalidDataException>().WithMessage("*'liar'*does not decode*");
+        (GC.GetAllocatedBytesForCurrentThread() - before)
+            .Should()
+            .BeLessThan(64L * 1024 * 1024, "the buffer follows the frame's real output, not its header's claim");
+    }
+
+    public static TheoryData<string, byte[], string> BadBlobs() =>
+        new()
         {
             { "empty", [], "unknown format (tag none)" },
             { "unknown tag", [7, 0x28, 0xB5, 0x2F, 0xFD], "unknown format (tag 7)" },
             { "not a frame", [1, 0xDE, 0xAD, 0xBE, 0xEF], "does not decode" },
-            { "oversized frame", bomb, "claiming 2000000000 bytes" },
+            { "oversized frame", Frame(declared: 2_000_000_000, rleBytes: 100), "claiming 2000000000 bytes" },
+            { "shorter than it claims", Frame(declared: 1_000, rleBytes: 100), "does not decode" },
+            {
+                "longer than it claims",
+                Frame(declared: 50, rleBytes: 100),
+                "does not decode: it holds more than the 50 bytes"
+            },
         };
-    }
 
     [Theory]
     [MemberData(nameof(BadBlobs))]
-    public async Task A_blob_that_cannot_be_decoded_fails_loud_naming_the_message(
+    public async Task A_blob_that_cannot_be_decoded_loads_as_an_unreadable_row_beside_its_readable_siblings(
         string label,
         byte[] blob,
         string expected
     )
     {
-        await _store.AppendMessagesAsync(ThreadId, [Message("bad", Json("placeholder"))]);
+        await AppendGoodBadGoodAsync();
         await SetRawAsync("bad", blob);
 
-        var act = async () => await _store.LoadMessagesAsync(ThreadId);
-
-        await act.Should().ThrowAsync<InvalidDataException>(label).WithMessage($"*'bad'*{expected}*");
+        await AssertOnlyBadIsUnreadableAsync($"*'bad'*{expected}*", label);
     }
 
     [Fact]
-    public async Task A_compressed_row_carries_a_checksum_that_catches_a_flipped_byte()
+    public async Task A_flipped_byte_fails_the_row_checksum_and_only_that_row_is_unreadable()
     {
-        await _store.AppendMessagesAsync(ThreadId, [Message("m1", Json(new string('q', 3000)))]);
-        var (_, bytes) = await RawAsync("m1");
+        await AppendGoodBadGoodAsync();
+        var (_, bytes) = await RawAsync("bad");
 
         // Byte 5 is the frame header descriptor (after the tag and the 4-byte magic); bit 2 says the
         // frame ends in a checksum of its content. Without it, a flipped byte that still decodes would
@@ -158,12 +191,78 @@ public class SqliteMessageJsonTests : IAsyncLifetime
             .Should()
             .NotBe(0, "every compressed row is written with a content checksum");
         bytes[^1] ^= 0xFF;
-        await SetRawAsync("m1", bytes);
+        await SetRawAsync("bad", bytes);
 
-        var act = async () => await _store.LoadMessagesAsync(ThreadId);
-
-        await act.Should().ThrowAsync<InvalidDataException>().WithMessage("*'m1'*does not decode*");
+        await AssertOnlyBadIsUnreadableAsync("*'bad'*does not decode*", "a flipped checksum byte");
     }
+
+    /// <summary>A thread of three real messages: a compressed one, a compressed 'bad' one, a text one.</summary>
+    private async Task AppendGoodBadGoodAsync()
+    {
+        await _store.AppendMessagesAsync(
+            ThreadId,
+            [
+                Message("good1", GoodLarge),
+                Message("bad", TextJson(new string('b', 3000)), timestamp: 2),
+                Message("good2", GoodSmall, timestamp: 3),
+            ]
+        );
+        (await RawAsync("bad")).Type.Should().Be("blob");
+    }
+
+    /// <summary>
+    /// Every load returns all three rows with the good ones exact; resilient restore keeps the good two
+    /// and reports 'bad'; strict conversion throws naming 'bad'.
+    /// </summary>
+    private async Task AssertOnlyBadIsUnreadableAsync(string expectedMessage, string because)
+    {
+        var loaded = await _store.LoadMessagesAsync(ThreadId);
+        var range = await _store.LoadMessageRangeAsync(ThreadId, 1, 3, 10);
+
+        foreach (var rows in new[] { loaded, range })
+        {
+            rows.Select(m => m.Id).Should().Equal(["good1", "bad", "good2"], because);
+            rows[0].MessageJson.Should().Be(GoodLarge, because);
+            rows[2].MessageJson.Should().Be(GoodSmall, because);
+        }
+
+        var skipped = new List<(PersistedMessage Row, Exception Error)>();
+        var restored = MessagePersistenceConverter.FromPersistedMessagesResilient(
+            loaded,
+            (row, error) => skipped.Add((row, error))
+        );
+
+        restored.Cast<TextMessage>().Select(m => m.Text).Should().Equal([new string('g', 2000), "good two"], because);
+        skipped.Should().ContainSingle(because);
+        skipped[0].Row.Id.Should().Be("bad", because);
+        skipped[0]
+            .Error.Should()
+            .BeOfType<InvalidDataException>(because)
+            .Which.Message.Should()
+            .Match(expectedMessage, because);
+
+        var strict = () => MessagePersistenceConverter.FromPersistedMessages(loaded);
+        strict.Should().Throw<InvalidDataException>(because).WithMessage(expectedMessage);
+    }
+
+    /// <summary>
+    /// A tagged zstd frame whose header declares <paramref name="declared"/> bytes of content, holding
+    /// one last block that repeats 'A' <paramref name="rleBytes"/> times.
+    /// </summary>
+    private static byte[] Frame(ulong declared, int rleBytes)
+    {
+        // Tag, magic, descriptor (8-byte content size, single segment), the size, then a block header:
+        // last block, type RLE, size; and the byte to repeat.
+        var frame = new byte[] { 1, 0x28, 0xB5, 0x2F, 0xFD, 0xE0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x41 };
+        BinaryPrimitives.WriteUInt64LittleEndian(frame.AsSpan(6), declared);
+        var blockHeader = 1 | (1 << 1) | (rleBytes << 3);
+        frame[14] = (byte)blockHeader;
+        frame[15] = (byte)(blockHeader >> 8);
+        frame[16] = (byte)(blockHeader >> 16);
+        return frame;
+    }
+
+    private static string TextJson(string text) => $$"""{"$type":"text","text":"{{text}}","role":"user"}""";
 
     private static string Json(string text) => $"{{\"text\":\"{text}\"}}";
 

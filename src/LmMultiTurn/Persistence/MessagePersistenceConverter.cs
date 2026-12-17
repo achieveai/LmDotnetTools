@@ -82,9 +82,17 @@ public static class MessagePersistenceConverter
     /// <param name="jsonOptions">Optional JSON serializer options. Defaults to snake_case with IMessageJsonConverter.</param>
     /// <returns>The deserialized IMessage.</returns>
     /// <exception cref="JsonException">Thrown if deserialization fails.</exception>
+    /// <exception cref="InvalidDataException">
+    /// Thrown if the store could not read the row's stored JSON (a damaged compressed row), naming the row.
+    /// </exception>
     public static IMessage FromPersistedMessage(PersistedMessage persisted, JsonSerializerOptions? jsonOptions = null)
     {
         ArgumentNullException.ThrowIfNull(persisted);
+
+        if (persisted.UnreadableReason is { } reason)
+        {
+            throw new InvalidDataException(reason);
+        }
 
         var options = jsonOptions ?? DefaultOptions;
 

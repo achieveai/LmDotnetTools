@@ -88,11 +88,12 @@ public sealed class SqliteSchemaMigrationTests : IAsyncLifetime
         SqliteSchemaInitializer
             .LatestSchemaVersion.Should()
             .Be(
-                7,
+                8,
                 "slice 2 adds the thread_metadata owner columns (3) and resource_grants (4) on top of "
-                    + "slice 1's two steps, #680 adds the messages seq column and index (5), and "
-                    + "conversation fork adds the messages parent_message_id column (6), while "
-                    + "compact listing projections and their indexes are step 7"
+                    + "slice 1's two steps, #680 adds the messages seq column and index (5), "
+                    + "conversation fork adds the messages parent_message_id column (6), compact "
+                    + "listing projections and their indexes are step 7, and step 8 only marks the "
+                    + "file as holding compressed message_json"
             );
     }
 
@@ -319,6 +320,44 @@ public sealed class SqliteSchemaMigrationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task AVersionSevenDatabase_MovesToEight_WithoutChangingATableOrARow()
+    {
+        // Step 8 has no statements: it moves the version so that a build which cannot read compressed
+        // message_json refuses the file at startup instead of skipping those rows. A version 7 file
+        // already has every table and column, so the step must leave both the schema and the rows alone.
+        string schema;
+        await using (var seed = await OpenAsync())
+        {
+            await SqliteSchemaInitializer.InitializeSchemaAsync(seed);
+            using var stamp = seed.CreateCommand();
+            stamp.CommandText = """
+                PRAGMA user_version = 7;
+                INSERT INTO thread_metadata (thread_id, last_updated) VALUES ('v7-thread', 42);
+                """;
+            _ = await stamp.ExecuteNonQueryAsync();
+            (await ReadUserVersionAsync(seed)).Should().Be(7);
+            schema = await SchemaAsync(seed);
+        }
+
+        await using var connection = await OpenAsync();
+        await SqliteSchemaInitializer.InitializeSchemaAsync(connection);
+
+        (await ReadUserVersionAsync(connection)).Should().Be(8);
+        (await SchemaAsync(connection)).Should().Be(schema, "step 8 changes no table, column or index");
+        (await ReadScalarAsync(connection, "SELECT last_updated FROM thread_metadata WHERE thread_id = 'v7-thread';"))
+            .Should()
+            .Be(42);
+
+        static async Task<string> SchemaAsync(SqliteConnection connection)
+        {
+            using var command = connection.CreateCommand();
+            command.CommandText =
+                "SELECT group_concat(sql, char(10)) FROM (SELECT sql FROM sqlite_master ORDER BY name);";
+            return (string)(await command.ExecuteScalarAsync())!;
+        }
+    }
+
+    [Fact]
     public async Task VersionSixUpgrade_CreatesListingSchema_AndBackfillsEveryProjection()
     {
         await SeedVersionSixDatabaseAsync();
@@ -329,7 +368,7 @@ public sealed class SqliteSchemaMigrationTests : IAsyncLifetime
         }
 
         await using var connection = await OpenAsync();
-        (await ReadUserVersionAsync(connection)).Should().Be(7);
+        (await ReadUserVersionAsync(connection)).Should().Be(SqliteSchemaInitializer.LatestSchemaVersion);
         (await TableExistsAsync(connection, "schema_data_migrations")).Should().BeTrue();
         (
             await ReadNamesAsync(

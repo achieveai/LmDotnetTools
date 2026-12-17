@@ -10,9 +10,9 @@ namespace AchieveAi.LmDotnetTools.LmMultiTurn.Persistence.Sqlite;
 /// How <see cref="SqliteConversationStore"/> keeps <c>messages.message_json</c> on disk. A row of
 /// <see cref="MinCompressedBytes"/> UTF-8 bytes or more is stored as a BLOB: one tag byte, then a zstd
 /// frame that carries its own content size and checksum. A smaller row stays TEXT, as every row was
-/// before. SQLite keeps each value's storage class, so a read tells the two apart row by row: old
-/// databases need no migration and the schema version does not move. An older build cannot read a
-/// BLOB row, so a host that has written one rolls forward only.
+/// before. SQLite keeps each value's storage class, so a read tells the two apart row by row and no
+/// old row is rewritten. An older build cannot read a BLOB row, so schema version 8 marks the file and
+/// such a build refuses it at startup: a host that has run this build rolls forward only.
 /// </summary>
 internal static class SqliteMessageJson
 {
@@ -36,6 +36,11 @@ internal static class SqliteMessageJson
 
     // zstd's default level: on real transcripts it shrank about as well as level 9 and wrote 2.5x faster.
     private const int CompressionLevel = 3;
+
+    // Decode's first buffer: this many times the frame, plus a floor. No row of a 4,000-message production
+    // sample shrank more than 15x, so a real row almost never needs a second attempt.
+    private const int FirstGuessRatio = 16;
+    private const int FirstGuessFloor = 64 * 1024;
 
     /// <summary>
     /// The value to bind for <paramref name="json"/>: the tagged zstd BLOB, or the string itself below
@@ -84,9 +89,15 @@ internal static class SqliteMessageJson
 
     /// <summary>
     /// The JSON a BLOB row holds. Throws <see cref="InvalidDataException"/>, naming the message, for an
-    /// unknown tag, a frame that does not decode or fails its checksum, or one claiming more than
-    /// <see cref="MaxDecodedBytes"/>.
+    /// unknown tag, a frame that does not decode, fails its checksum or holds a different size than its
+    /// header says, or one claiming more than <see cref="MaxDecodedBytes"/>.
     /// </summary>
+    /// <remarks>
+    /// The header's size is only a claim: a few damaged bytes can claim nearly 1 GB. So the buffer starts at
+    /// <see cref="FirstGuessRatio"/> times the frame plus <see cref="FirstGuessFloor"/>, never above the
+    /// claim, and grows only after zstd has filled it with real output. Each attempt decodes from the start;
+    /// the buffer grows 4x, so the retries cost about a third of the final decode at most.
+    /// </remarks>
     internal static string Decode(ReadOnlySpan<byte> blob, string messageId)
     {
         if (blob.IsEmpty || blob[0] != ZstdTag)
@@ -107,16 +118,34 @@ internal static class SqliteMessageJson
                 );
             }
 
-            var utf8 = ArrayPool<byte>.Shared.Rent((int)size);
-            try
+            var declared = (int)size;
+            var capacity = (int)Math.Min(declared, ((long)frame.Length * FirstGuessRatio) + FirstGuessFloor);
+            using var decompressor = new Decompressor();
+            while (true)
             {
-                using var decompressor = new Decompressor();
-                var written = decompressor.Unwrap(frame, utf8.AsSpan(0, (int)size));
-                return Encoding.UTF8.GetString(utf8, 0, written);
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(utf8);
+                var utf8 = ArrayPool<byte>.Shared.Rent(capacity);
+                try
+                {
+                    // zstd checks the checksum and that the output is exactly the declared size; it answers
+                    // false only when the output does not fit.
+                    if (decompressor.TryUnwrap(frame, utf8.AsSpan(0, capacity), out var written))
+                    {
+                        return Encoding.UTF8.GetString(utf8, 0, written);
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(utf8);
+                }
+
+                if (capacity == declared)
+                {
+                    throw new InvalidDataException(
+                        $"Message '{messageId}' has a compressed message_json that does not decode: it holds more than the {declared} bytes it declares."
+                    );
+                }
+
+                capacity = (int)Math.Min(declared, capacity * 4L);
             }
         }
         catch (ZstdException ex)

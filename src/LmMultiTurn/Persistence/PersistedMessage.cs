@@ -90,4 +90,14 @@ public sealed record PersistedMessage
     /// Use MessagePersistenceConverter to deserialize back to IMessage.
     /// </summary>
     public required string MessageJson { get; init; }
+
+    /// <summary>
+    /// Why the store could not read this row's <see cref="MessageJson"/>, which is then empty; null for a
+    /// readable row. Only <c>SqliteConversationStore</c> sets it, for a compressed row that does not decode,
+    /// so one damaged row loads beside the rest of its conversation instead of failing the whole load.
+    /// <see cref="MessagePersistenceConverter.FromPersistedMessage"/> throws <see cref="InvalidDataException"/>
+    /// with this text for such a row. Internal, so no serializer writes it and nothing outside this
+    /// library sets it.
+    /// </summary>
+    internal string? UnreadableReason { get; init; }
 }

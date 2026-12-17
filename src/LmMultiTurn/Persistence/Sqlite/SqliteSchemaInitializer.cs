@@ -383,6 +383,12 @@ public static class SqliteSchemaInitializer
                 CreateThreadMetadataForkParentIndexSql,
             ]
         ),
+        // Step 8 - compressed message_json (SqliteMessageJson). No table changes: the step only moves
+        // user_version. A compressed row is a BLOB that an older build reads as garbage text, skips,
+        // and keeps appending after; at version 8 such a build refuses the file at startup instead
+        // (ThrowIfNewerThanThisBuild). The store's first open takes this step, before any compressed
+        // write.
+        new(8, []),
     ];
 
     /// <summary>
