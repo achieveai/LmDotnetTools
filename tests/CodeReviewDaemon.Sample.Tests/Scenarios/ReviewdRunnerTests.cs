@@ -7535,11 +7535,30 @@ public sealed class ReviewdRunnerTests
             var settledFatal = commitOperations[2];
             settledFatal.Should().NotBe(settledRetryable, "the rerun after a settled failure is a fresh commit");
             (await ReplayIdAsync()).Should().Be(settledFatal);
-            // Not one of the retryable messages, so it settles as a plain commit failure, held at commit-pending.
+            // Not one of the listed messages, but a settled commit has stopped, so it too resumes at verification
+            // (live: ADO !11603 and AgentWorkBench #300 sat held at commit-pending with nothing to resume them). Each
+            // rerun is a fresh commit; only the MaxUnlistedCommitFailures-th such failure in a row is held.
             retryableCommit = "Archive manifest does not match the review folder.";
             await refusedCommit.Should().ThrowAsync<InvalidOperationException>().WithMessage("*Archive manifest*");
-            retryableCommit = null;
             commitOperations.Should().HaveCount(4).And.EndWith(settledFatal);
+            (await ReplayIdAsync()).Should().BeNull("the replayed commit settled, so its id is never resubmitted");
+            for (var rerun = 2; rerun < ReviewRunner.MaxUnlistedCommitFailures; rerun++)
+            {
+                await refusedCommit.Should().ThrowAsync<InvalidOperationException>().WithMessage("*Archive manifest*");
+                (await ReplayIdAsync()).Should().BeNull();
+            }
+            (await store.GetAsync<JsonObject>(attemptKey))![ReviewRunner.CommitSettledFailures]!
+                .GetValue<int>()
+                .Should()
+                .Be(ReviewRunner.MaxUnlistedCommitFailures - 1);
+            await refusedCommit.Should().ThrowAsync<InvalidOperationException>().WithMessage("*Archive manifest*");
+            retryableCommit = null;
+            commitOperations.Should().HaveCount(3 + ReviewRunner.MaxUnlistedCommitFailures);
+            commitOperations
+                .Skip(4)
+                .Should()
+                .OnlyHaveUniqueItems("every rerun after a settled failure is a fresh commit")
+                .And.NotContain(settledFatal);
             var held = (await store.GetAsync<JsonObject>(attemptKey))!;
             held["stage"]!.GetValue<string>().Should().Be("commit-pending");
             held.ContainsKey(ReviewRunner.CommitReplay)
