@@ -711,6 +711,51 @@ def stamp_receipt(read, pr_id, head, merge):
     return read_receipt(lambda name: json.dumps({**json.loads(read(name)), **revision}))
 
 
+# The entry keys verify reads on GitHub, each with the GitHub field name a publisher has written in its place. The
+# receipts of LmDotnetTools #1055 (rounds 2 and 3) recorded type, id and body, and verify refused the posted review on
+# every requeue until the slot's lease lapsed and the whole review ran, and posted, again.
+RECEIPT_ALIASES = {'commentType': 'type', 'commentId': 'id', 'content': 'body'}
+
+
+def receipt_schema(github):
+    ids = '"commentType": "issue_comment|review|review_comment", ' if github else '"threadId": <int>, '
+    return ('{"prId", "headSha", "mergeSha", "comments": [{' + ids
+            + '"commentId": <int>, "kind": "summary|inline|reply", "content": "<exact posted text>"}]}')
+
+
+def receipt_entry(comment, github):
+    # One receipt entry with the keys verify reads. On GitHub an alias stands for a key the entry lacks. It is renamed,
+    # never derived: content is the recorded body, which verify still compares with GitHub's read-back.
+    if not github or not isinstance(comment, dict):
+        return comment
+    entry = dict(comment)
+    for key, alias in RECEIPT_ALIASES.items():
+        if key not in entry and alias in entry:
+            entry[key] = entry.pop(alias)
+    return entry
+
+
+def receipt_comments(receipt, github):
+    # The receipt's comments, each with the keys verify reads, or a refusal that says what to fix. A receipt with no
+    # comments list (SandboxedOstoolsMcpServer #436 wrote review, summary, summary_reply and inline_comments) failed as
+    # having no posted summary, and an entry without the keys as invalid IDs; neither named the schema.
+    comments = receipt.get('comments') if isinstance(receipt, dict) else None
+    if not isinstance(comments, list):
+        found = ', '.join(sorted(receipt)) if isinstance(receipt, dict) else type(receipt).__name__
+        raise ReviewError(f'publication_receipts.json has no comments list (it has {found or "no keys"}). '
+                          f'Write it as {receipt_schema(github)}, one flat entry per comment this run posted.')
+    if not comments:
+        raise ReviewError('Publication receipt must include a posted summary.')
+    comments = [receipt_entry(comment, github) for comment in comments]
+    keys = ('commentType' if github else 'threadId', 'commentId', 'content')
+    for number, comment in enumerate(comments, 1):
+        missing = [key for key in keys if not isinstance(comment, dict) or key not in comment]
+        if missing:
+            raise ReviewError(f'publication_receipts.json comment {number} has no {", ".join(missing)}. '
+                              f'Write each entry as in {receipt_schema(github)}.')
+    return comments
+
+
 def recorded_summary_correction(comments, path, head):
     # The publisher saves the intended edit before PATCH. Readback decides whether it landed even if
     # the original receipt was never updated. A rejected edit cannot verify as the previous approval.
@@ -740,9 +785,7 @@ def publication_comments(folder, head, merge, *, materialize=False):
             parts[name] = json.loads(text)
         return text
 
-    comments = stamp_receipt(read, pr, head, merge).get('comments')
-    if not isinstance(comments, list) or not comments:
-        raise ReviewError('Publication receipt must include a posted summary.')
+    comments = receipt_comments(stamp_receipt(read, pr, head, merge), github)
     correction = recorded_summary_correction(comments, safe_path(folder, 'publication-summary-correction.json'), head)
     if correction is None:
         return comments
@@ -751,8 +794,9 @@ def publication_comments(folder, head, merge, *, materialize=False):
         # The runner verified the intended edit before committing. Preserve it in the canonical
         # receipt even if the publisher was interrupted. Leave every other receipt field intact.
         for name, part in parts.items():
-            if old in part['comments']:
-                part['comments'][part['comments'].index(old)] = intended
+            entries = [receipt_entry(comment, github) for comment in part['comments']]
+            if old in entries:
+                part['comments'][entries.index(old)] = intended
                 replace_file(folder, name, json.dumps(part) + '\n')
                 break
     return [intended if comment is old else comment for comment in comments]
