@@ -544,6 +544,19 @@ internal static class ReviewRunner
             || failure.Message.Contains("Git push failed (exit ", StringComparison.Ordinal)
         );
 
+    // Any other commit that settled as a failure has stopped too, so a rerun after re-verifying never runs beside it,
+    // and a commit that already landed finds nothing staged and only pushes. Held at commit-pending instead, nothing
+    // resumed it: the batch never resumes that stage and the reaper keeps a verified attempt for an operator (live:
+    // ADO !11603 held 6 days, AgentWorkBench #300 on a failed parent-origin ls-remote). So it goes back to
+    // verification too, counted on the attempt; only the MaxUnlistedCommitFailures-th such failure in a row is held.
+    internal const string CommitSettledFailures = "commitSettledFailures";
+    internal const int MaxUnlistedCommitFailures = 3;
+
+    internal static bool UnlistedCommitRetryable(Exception failure, JsonObject attempt) =>
+        failure is SettledSandboxException { Phase: "commit" }
+        && !CommitRetryable(failure)
+        && (attempt[CommitSettledFailures]?.GetValue<int>() ?? 0) + 1 < MaxUnlistedCommitFailures;
+
     // The commit's response was lost, so it may or may not have run, and may still be running: the gateway transport
     // timed out or was unreachable. The SDK reports its own HttpClient timeouts as a TransportTimeout, and the lease
     // renewal beside the step never replaces the step's outcome, so a commit's TaskCanceledException is only the
@@ -2339,7 +2352,12 @@ internal static class ReviewRunner
             }
             catch (Exception refused)
                 when (phase == "commit"
-                    && (RefusedAtCapacity(refused) || CommitRetryable(refused) || CommitResponseLost(refused))
+                    && (
+                        RefusedAtCapacity(refused)
+                        || CommitRetryable(refused)
+                        || CommitResponseLost(refused)
+                        || UnlistedCommitRetryable(refused, receipt)
+                    )
                 )
             {
                 // Verify-pending resumes by re-verifying (read-only) and then committing again. Only a settled
@@ -2355,6 +2373,10 @@ internal static class ReviewRunner
                 else if (refused is SettledSandboxException)
                 {
                     receipt.Remove(CommitReplay);
+                    if (!CommitRetryable(refused))
+                    {
+                        receipt[CommitSettledFailures] = (receipt[CommitSettledFailures]?.GetValue<int>() ?? 0) + 1;
+                    }
                 }
                 receipt["stage"] = "verify-pending";
                 try
@@ -2373,13 +2395,16 @@ internal static class ReviewRunner
             }
             catch (SettledSandboxException) when (phase == "commit")
             {
-                // A replayed commit that settled as a failure is not retried under its id again.
+                // A replayed commit that settled as a failure is not retried under its id again. Reached only by the
+                // MaxUnlistedCommitFailures-th unlisted failure in a row, which is held for an operator.
                 receipt.Remove(CommitReplay);
+                receipt[CommitSettledFailures] = (receipt[CommitSettledFailures]?.GetValue<int>() ?? 0) + 1;
                 throw;
             }
             if (phase == "commit")
             {
                 receipt.Remove(CommitReplay);
+                receipt.Remove(CommitSettledFailures);
                 // Saved with its stage, so a stop before the completion still has the result that finishes it.
                 receipt["artifactCommit"] = result.DeepClone();
             }
