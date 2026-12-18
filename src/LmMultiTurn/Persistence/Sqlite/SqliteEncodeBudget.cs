@@ -13,7 +13,10 @@ internal sealed class SqliteEncodeBudget(int maxEncoders, long maxRetainedBytes)
     /// <summary>Half the cores: compression must leave room for everything else the host runs.</summary>
     internal static readonly int DefaultMaxEncoders = Math.Max(1, Environment.ProcessorCount / 2);
 
-    /// <summary>About 280 MB of JSON strings at the 0.23 ratio measured on production messages.</summary>
+    /// <summary>
+    /// Each row is charged its worst case, about its UTF-8 length, so about 64 MiB of JSON compresses or waits
+    /// at once. The blobs actually held come to about half that on production messages.
+    /// </summary>
     internal const long DefaultMaxRetainedBytes = 64L * 1024 * 1024;
 
     private readonly SemaphoreSlim _encoders = new(maxEncoders, maxEncoders);
@@ -38,8 +41,9 @@ internal sealed class SqliteEncodeBudget(int maxEncoders, long maxRetainedBytes)
 
     /// <summary>
     /// Waits until <paramref name="bytes"/> fit in the budget and holds them until the reservation is disposed.
-    /// A request larger than the whole budget takes the whole budget, so that caller runs alone. Zero bytes
-    /// (rows that all stay TEXT) never waits.
+    /// A request larger than the whole budget gets the whole budget, so that caller runs alone and must keep
+    /// what it compresses within <see cref="Reservation.Bytes"/>. Zero bytes (rows that all stay TEXT) never
+    /// waits.
     /// </summary>
     public async Task<Reservation> ReserveAsync(long bytes, CancellationToken ct)
     {
@@ -106,6 +110,9 @@ internal sealed class SqliteEncodeBudget(int maxEncoders, long maxRetainedBytes)
     /// <summary>Bytes held in a <see cref="SqliteEncodeBudget"/>; disposing it gives them back.</summary>
     internal readonly struct Reservation(SqliteEncodeBudget? budget, long bytes) : IDisposable
     {
+        /// <summary>The bytes granted: the request, or the whole budget when the request was larger.</summary>
+        public long Bytes => bytes;
+
         public void Dispose() => budget?.Release(bytes);
     }
 }

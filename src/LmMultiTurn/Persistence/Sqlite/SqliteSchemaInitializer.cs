@@ -383,12 +383,18 @@ public static class SqliteSchemaInitializer
                 CreateThreadMetadataForkParentIndexSql,
             ]
         ),
-        // Step 8 - compressed message_json (SqliteMessageJson). No table changes: the step only moves
+        // Step 8 - reserved, no statements. codex/review-daemon-workflow numbers its
+        // input_acceptances.action_tools_suppressed column 8, and hosts built from that branch already run
+        // databases at 8. Keeping the number free lets step 9 move those databases past every build that
+        // cannot read compressed rows. A database that took this empty step lacks that column, so the
+        // branch that merges it here must add the column where it is missing.
+        new(8, []),
+        // Step 9 - compressed message_json (SqliteMessageJson). No table changes: the step only moves
         // user_version. A compressed row is a BLOB that an older build reads as garbage text, skips,
-        // and keeps appending after; at version 8 such a build refuses the file at startup instead
+        // and keeps appending after; at version 9 such a build refuses the file at startup instead
         // (ThrowIfNewerThanThisBuild). The store's first open takes this step, before any compressed
         // write.
-        new(8, []),
+        new(9, []),
     ];
 
     /// <summary>

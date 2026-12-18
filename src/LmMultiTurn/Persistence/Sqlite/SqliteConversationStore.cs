@@ -128,20 +128,32 @@ public sealed class SqliteConversationStore
 
         // Compress before taking the write connection: every thread's writes wait on it. The budget's
         // reservation lasts until the write is done, so callers stuck behind a busy writer stop compressing.
+        // A batch that would need more than the whole budget compresses only the rows that fit in it; the rest
+        // are written as the TEXT they came as, so no caller holds more compressed bytes than the budget.
         ct.ThrowIfCancellationRequested();
         var ordered = MessageSequence.BatchOrder(messages);
-        var bounds = ordered.ConvertAll(m => SqliteMessageJson.EncodedBound(m.MessageJson));
+        var bounds = ordered.ConvertAll(m =>
+        {
+            ct.ThrowIfCancellationRequested();
+            return SqliteMessageJson.EncodedBound(m.MessageJson);
+        });
         using var reservation = await EncodeBudget.ReserveAsync(bounds.Sum(), ct).ConfigureAwait(false);
+        var room = reservation.Bytes;
         var rows = new List<(PersistedMessage Message, object Json)>(ordered.Count);
         for (var i = 0; i < ordered.Count; i++)
         {
             var json = ordered[i].MessageJson;
+            if (bounds[i] == 0 || bounds[i] > room)
+            {
+                rows.Add((ordered[i], json));
+                continue;
+            }
+
+            room -= bounds[i];
             rows.Add(
                 (
                     ordered[i],
-                    bounds[i] == 0
-                        ? json
-                        : await EncodeBudget.EncodeAsync(() => SqliteMessageJson.Encode(json), ct).ConfigureAwait(false)
+                    await EncodeBudget.EncodeAsync(() => SqliteMessageJson.Encode(json), ct).ConfigureAwait(false)
                 )
             );
         }
@@ -410,11 +422,13 @@ public sealed class SqliteConversationStore
 
         await EnsureSchemaAsync(ct).ConfigureAwait(false);
 
-        // As in an append: compress within the budget, before the write connection.
+        // As in an append: compress within the budget, before the write connection. A row too big for the
+        // whole budget stays TEXT.
+        ct.ThrowIfCancellationRequested();
         var bound = SqliteMessageJson.EncodedBound(replacement.MessageJson);
         using var reservation = await EncodeBudget.ReserveAsync(bound, ct).ConfigureAwait(false);
         var json =
-            bound == 0
+            bound == 0 || bound > reservation.Bytes
                 ? replacement.MessageJson
                 : await EncodeBudget
                     .EncodeAsync(() => SqliteMessageJson.Encode(replacement.MessageJson), ct)

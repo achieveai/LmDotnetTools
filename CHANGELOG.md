@@ -11,16 +11,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stored as a BLOB in the same column: one tag byte, then a zstd frame (level 3) that carries its size and a checksum.
   Smaller rows stay TEXT. Rows compress before the write lock is taken, within a per-store budget: at most half the
   cores compress at once, and callers waiting for the writer hold at most 64 MiB of compressed rows (a single larger
-  batch runs alone). Loading reads either form row by row. On 4,000 messages sampled from a production review host the
-  database came out 2.06x smaller. A row that does not decode, fails its checksum or claims more than 1 GB loads as
-  unreadable instead of failing the whole load: resilient recovery skips it and reports its message id; strict
-  conversion throws `JsonException` naming it, as for any unreadable row, so existing handlers skip it too. A fork
-  that would share a tool result row it cannot read is refused, as if that result were still pending. New dependency:
-  `ZstdSharp.Port` 0.9.1, fully managed. **Roll forward only:** the schema version moves to 8 (no row is rewritten),
-  so an older build refuses the database at startup instead of skipping compressed rows; rolling back means restoring
-  a backup taken before the upgrade. Stop every process that uses the database before the first start of this build:
-  an older process that is already running does not check the version again. SQL that searches `message_json` directly
-  no longer sees the text of large new rows; Python 3.14's `compression.zstd.decompress(blob[1:])` decodes one.
+  batch runs alone and compresses only the rows that fit; the rest stay TEXT). Loading reads either form row by row.
+  On 4,000 messages sampled from a production review host the database came out 2.06x smaller. A row that does not
+  decode, fails its checksum or claims more than 1 GB loads as unreadable instead of failing the whole load: resilient
+  recovery skips it and reports its message id; strict conversion throws `JsonException` naming it, as for any
+  unreadable row, so existing handlers skip it too. A fork that would share a tool result row it cannot read is
+  refused, as if that result were still pending. New dependency: `ZstdSharp.Port` 0.9.1, fully managed. **Roll forward
+  only:** the schema version moves to 9 (no row is rewritten; step 8 is empty, reserved for an `input_acceptances`
+  column numbered 8 on another branch), so an older build refuses the database at startup instead of skipping
+  compressed rows; rolling back means restoring a backup taken before the upgrade. Stop every process that uses the
+  database before the first start of this build: an older process that is already running does not check the version
+  again. SQL that searches `message_json` directly no longer sees the text of large new rows; Python 3.14's
+  `compression.zstd.decompress(blob[1:])` decodes one.
 
 - **LmMultiTurn: the agent loop logs the size of its setup, and can refuse a setup that leaves compaction no room
   (#1054).** Setup is what every request carries whatever the history: the tool definitions (the registry's and the

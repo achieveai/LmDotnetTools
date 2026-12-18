@@ -293,6 +293,43 @@ $REVIEWD_HOME/bin/deploy.sh host <publish dir> <commit>    # then step 2
 - Rollback: `ln -sfn releases/cli/<older commit> $REVIEWD_HOME/cli` (or `host`), then restart.
   A host older than judge read-only egress ignores it: a new judge stops (no acknowledgement), but one
   already in flight resumes with full ADO egress. Do not resume judgments on a rolled-back host.
+  A host rollback across a schema change also needs the backup restored first: see below.
+
+### A host build that changes the database schema
+
+Some host builds move `data/host/conversations.db` to a new schema version: message compression
+(#1072) does. The move is one way. An older host refuses the file at startup, and one already running
+does not check again, so it would misread rows the new build wrote. Ask whoever ships the build
+whether it changes the schema; when in doubt, treat it as one that does.
+
+Before the first start of such a build:
+
+1. Stop the host and every other process that opens the database: `auth serve`, scripts, ad hoc
+   `sqlite3` or Python sessions. Then confirm nothing holds it; this must print nothing:
+
+   ```bash
+   fuser $REVIEWD_HOME/data/host/conversations.db*
+   ```
+
+2. Back it up while nothing runs, and check the copy. The copy needs as much free disk as the
+   database, and the check reads all of it, so it takes a while on a large file.
+
+   ```bash
+   B=<backup dir>/conversations-pre-upgrade.db
+   python3 -I -c 'import sqlite3,sys; sqlite3.connect(sys.argv[1]).backup(sqlite3.connect(sys.argv[2]))' \
+       $REVIEWD_HOME/data/host/conversations.db $B
+   python3 -I -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); print(c.execute("pragma integrity_check").fetchone()[0], c.execute("pragma user_version").fetchone()[0])' $B
+   ```
+
+   Go on only if it prints `ok` and the old version.
+3. Deploy it with `deploy.sh host` (above), which refuses while any process still holds the database,
+   then start it (step 2).
+
+To roll back across it: stop the host and run the `fuser` check again. Delete `conversations.db-wal`
+and `conversations.db-shm` first (SQLite would replay a leftover WAL onto the restored file), then copy
+the checked backup over `data/host/conversations.db`. Point `host` at the older release and start it.
+Conversations written since the upgrade are lost. Never start the older host on the upgraded file;
+it refuses one whose schema version is newer than it knows.
 
 ## Known gaps
 
