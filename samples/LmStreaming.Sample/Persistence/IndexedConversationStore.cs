@@ -15,7 +15,11 @@ namespace LmStreaming.Sample.Persistence;
 /// every host instance rebuilds before admitting mutations or hierarchy reads, so a crashed publication
 /// can never make an old sidecar certify completeness. All writers must use this instance.
 /// </summary>
-public sealed class IndexedConversationStore(IConversationStore inner, string indexPath)
+public sealed class IndexedConversationStore(
+    IConversationStore inner,
+    string indexPath,
+    TimeProvider? timeProvider = null
+)
     : IConversationStore,
         IConversationThreadIdLookupStore,
         IConversationOwnershipStore,
@@ -46,6 +50,12 @@ public sealed class IndexedConversationStore(IConversationStore inner, string in
     private int _pending;
     private bool _faulted;
 
+    // While faulted, a read reruns the startup rebuild at most once per interval: a failure such as a briefly
+    // full disk is usually transient, and without this the host refused every hierarchy read until restart.
+    internal static readonly TimeSpan FaultRepairInterval = TimeSpan.FromSeconds(30);
+    private readonly TimeProvider _time = timeProvider ?? TimeProvider.System;
+    private DateTimeOffset _nextRepairAt;
+
     public sealed class HierarchyBusyException()
         : InvalidOperationException("Hierarchy metadata is changing; retry discovery.")
     {
@@ -69,31 +79,7 @@ public sealed class IndexedConversationStore(IConversationStore inner, string in
         {
             if (_ready)
                 return;
-            Dictionary<string, string> parents;
-            if (inner is IConversationRelationStore relations)
-            {
-                var links = await relations.ListSubAgentParentLinksAsync(ct);
-                parents = links.ToDictionary(
-                    link => link.ThreadId,
-                    link => link.ParentThreadId,
-                    StringComparer.Ordinal
-                );
-            }
-            else
-            {
-                WarnFallbackOnce(
-                    ref s_relationFallbackWarningLogged,
-                    "hierarchy initialization",
-                    nameof(IConversationRelationStore)
-                );
-                var metadata = await inner.ListThreadsAsync(int.MaxValue, 0, ct: ct);
-                parents = new Dictionary<string, string>(StringComparer.Ordinal);
-                foreach (var row in metadata)
-                {
-                    if (SubAgentProvenance.TryProject(row) is { ParentThreadId: { } parent })
-                        parents.Add(row.ThreadId, parent);
-                }
-            }
+            var parents = await LoadParentsAsync(ct);
             await PersistAsync(parents, ct);
             lock (_gate)
             {
@@ -106,6 +92,66 @@ public sealed class IndexedConversationStore(IConversationStore inner, string in
         finally
         {
             _initialize.Release();
+        }
+    }
+
+    // Every parent link, read from authoritative metadata.
+    private async Task<Dictionary<string, string>> LoadParentsAsync(CancellationToken ct)
+    {
+        if (inner is IConversationRelationStore relations)
+        {
+            var links = await relations.ListSubAgentParentLinksAsync(ct);
+            return links.ToDictionary(link => link.ThreadId, link => link.ParentThreadId, StringComparer.Ordinal);
+        }
+        WarnFallbackOnce(
+            ref s_relationFallbackWarningLogged,
+            "hierarchy initialization",
+            nameof(IConversationRelationStore)
+        );
+        var metadata = await inner.ListThreadsAsync(int.MaxValue, 0, ct: ct);
+        var parents = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var row in metadata)
+        {
+            if (SubAgentProvenance.TryProject(row) is { ParentThreadId: { } parent })
+                parents.Add(row.ThreadId, parent);
+        }
+        return parents;
+    }
+
+    // Reruns the startup rebuild for a faulted index, at most once per FaultRepairInterval. Holding _publish
+    // keeps every reconcile out, so no new fault can land mid-rebuild; writes judged while faulted are always
+    // marked, so one that lands after the listing still reconciles after it. Only a complete rebuild and
+    // write clears the fault; a failed one leaves reads refusing exactly as before.
+    private async Task RepairIfDueAsync(CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            var now = _time.GetUtcNow();
+            if (!_faulted || now < _nextRepairAt)
+                return;
+            _nextRepairAt = now + FaultRepairInterval;
+        }
+        await _publish.WaitAsync(ct);
+        try
+        {
+            var parents = await LoadParentsAsync(ct);
+            await PersistAsync(parents, ct);
+            lock (_gate)
+            {
+                _parents = parents;
+                RebuildDerived();
+                _faulted = false;
+                _epoch++;
+            }
+            Trace.TraceInformation("Hierarchy index rebuilt from metadata after a publication failure");
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceError("Hierarchy index rebuild failed; discovery stays refused until the next attempt: {0}", ex);
+        }
+        finally
+        {
+            _publish.Release();
         }
     }
 
@@ -212,8 +258,12 @@ public sealed class IndexedConversationStore(IConversationStore inner, string in
             var parent = ParentOf(next);
             lock (_gate)
             {
-                // A record naming another thread may read back under either id: always reconcile it.
-                if (marked || ((next is null || next.ThreadId == threadId) && LinkMatches(key, threadId, parent)))
+                // A record naming another thread may read back under either id: always reconcile it. So is
+                // every write while faulted: the index it would be judged against is not trusted.
+                if (
+                    marked
+                    || (!_faulted && (next is null || next.ThreadId == threadId) && LinkMatches(key, threadId, parent))
+                )
                     return;
                 marked = true;
                 _pending++;
@@ -283,6 +333,8 @@ public sealed class IndexedConversationStore(IConversationStore inner, string in
         {
             lock (_gate)
             {
+                if (!_faulted)
+                    _nextRepairAt = _time.GetUtcNow() + FaultRepairInterval;
                 _faulted = true;
                 if (pending)
                     _pending--;
@@ -293,8 +345,8 @@ public sealed class IndexedConversationStore(IConversationStore inner, string in
         {
             _publish.Release();
         }
-        // Publication failure is latched separately from active writes. Only restart reconstructs
-        // authoritative metadata; later successful mutations cannot clear the fault.
+        // Publication failure is latched separately from active writes. A successful mutation cannot clear
+        // the fault; only a full rebuild from authoritative metadata can (RepairIfDueAsync, or a restart).
     }
 
     /// <inheritdoc />
@@ -340,6 +392,7 @@ public sealed class IndexedConversationStore(IConversationStore inner, string in
     )
     {
         await InitializeAsync(ct);
+        await RepairIfDueAsync(ct);
         long lastSnapshotEpoch = 0;
         long lastCurrentEpoch = 0;
         var lastPendingCount = 0;

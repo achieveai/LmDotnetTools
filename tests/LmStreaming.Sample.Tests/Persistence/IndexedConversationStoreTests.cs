@@ -9,6 +9,7 @@ using LmStreaming.Sample.Services;
 using LmStreaming.Sample.Tests.Controllers;
 using LmStreaming.Sample.Tests.TestDoubles;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Time.Testing;
 using Serilog.Events;
 
 namespace LmStreaming.Sample.Tests.Persistence;
@@ -401,6 +402,44 @@ public sealed class IndexedConversationStoreTests : IDisposable
         await store.SaveMetadataAsync("unrelated", new ThreadMetadata { ThreadId = "unrelated", LastUpdated = 0 });
         await Assert.ThrowsAsync<InvalidOperationException>(() => store.ReadChildrenAsync("root", true));
         (await Create(inner).ReadChildrenAsync("root", true)).Should().ContainSingle();
+    }
+
+    /// <summary>
+    /// Live, a briefly full disk failed one index write and the host then refused every sub-agent read for
+    /// hours, until a restart rebuilt the index. A read now reruns that rebuild itself, at most once per
+    /// interval, and stays refused while the rebuild still fails.
+    /// </summary>
+    [Fact]
+    public async Task FailedPublication_HealsOnAReadOnceARebuildSucceeds()
+    {
+        var blocker = Path.Combine(_directory, "index-dir");
+        var time = new FakeTimeProvider();
+        var store = new IndexedConversationStore(
+            new InMemoryConversationStore(),
+            Path.Combine(blocker, ".index.json"),
+            time
+        );
+        await store.InitializeAsync();
+        // A file where the index directory belongs: every index write fails at once with an IOException.
+        Directory.Delete(blocker, recursive: true);
+        File.WriteAllText(blocker, "");
+
+        await Assert.ThrowsAsync<IOException>(() =>
+            store.SaveMetadataAsync("subagent-child", Child("subagent-child", "root"))
+        );
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.ReadChildrenAsync("root", true));
+
+        // Due, but the write still fails: refused, and the next attempt waits a full interval.
+        time.Advance(IndexedConversationStore.FaultRepairInterval);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.ReadChildrenAsync("root", true));
+        File.Delete(blocker);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.ReadChildrenAsync("root", true));
+
+        time.Advance(IndexedConversationStore.FaultRepairInterval);
+        (await store.ReadChildrenAsync("root", true)).Should().ContainSingle(n => n.ThreadId == "subagent-child");
+        PublishedParents(Path.Combine("index-dir", ".index.json"))
+            .Should()
+            .Equal(new Dictionary<string, string> { ["subagent-child"] = "root" });
     }
 
     [Fact]
