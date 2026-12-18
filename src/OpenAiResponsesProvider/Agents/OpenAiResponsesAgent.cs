@@ -606,15 +606,27 @@ public sealed class OpenAiResponsesAgent : IStreamingAgent, IDisposable
         return true;
     }
 
+    // This agent never asks for extended (12h) prompt-cache retention, so every write it causes is a 30m write.
+    // A response with no split, or with a 30m count covering every write, is therefore exact at 0 twelve-hour
+    // writes, as the Anthropic provider reads a missing split on a 5-minute request. Copilot omits the split
+    // on some responses; reading those as unknown left whole conversations Partial and froze every Reviewd judge
+    // on its fail-closed cost cap. A split that is present but malformed or self-contradicting stays unknown.
     private static long? ReadCacheWrite12h(JsonElement inputDetails, long writes)
     {
         if (!inputDetails.TryGetProperty("cache_write_tokens_details", out var split))
         {
-            return writes == 0 ? 0 : null;
+            return 0;
         }
 
         var thirtyMinutes = ReadNonNegativeCount(split, "ttl_30m_tokens");
         var twelveHours = ReadNonNegativeCount(split, "ttl_12h_tokens");
+        // Only an omitted 12h count is inferred; a present but invalid one (-1, null) stays unknown.
+        // A 30m count was read, so the split is an object here.
+        if (thirtyMinutes == writes && !split.TryGetProperty("ttl_12h_tokens", out _))
+        {
+            return 0;
+        }
+
         return thirtyMinutes is { } shortWrite && twelveHours == writes - shortWrite ? twelveHours : null;
     }
 
