@@ -150,6 +150,24 @@ public class SqliteMessageJsonTests : IAsyncLifetime
             .BeLessThan(64L * 1024 * 1024, "the buffer follows the frame's real output, not its header's claim");
     }
 
+    [Fact]
+    public void A_large_frame_with_a_damaged_claim_allocates_by_its_real_output_not_its_length()
+    {
+        // Eight million random letters make a frame of about 5 MB; its header then claims 900,000,000 bytes.
+        // Sizing the buffer by the frame (16x) would rent 128 MiB before a byte of output was checked.
+        var random = new Random(1072);
+        var text = new string([.. Enumerable.Range(0, 8_000_000).Select(_ => (char)random.Next('a', 'z' + 1))]);
+        var blob = WithClaim((byte[])SqliteMessageJson.Encode(text), 900_000_000);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+
+        var act = () => SqliteMessageJson.Decode(blob, "liar");
+
+        act.Should().Throw<InvalidDataException>().WithMessage("*'liar'*does not decode*");
+        (GC.GetAllocatedBytesForCurrentThread() - before)
+            .Should()
+            .BeLessThan(48L * 1024 * 1024, "the buffer grows only as real output fills it: 4 MiB, then 16 MiB");
+    }
+
     public static TheoryData<string, byte[], string> BadBlobs() =>
         new()
         {
@@ -261,6 +279,20 @@ public class SqliteMessageJsonTests : IAsyncLifetime
         frame[15] = (byte)(blockHeader >> 8);
         frame[16] = (byte)(blockHeader >> 16);
         return frame;
+    }
+
+    /// <summary>
+    /// <paramref name="blob"/> with its frame header's content size replaced by <paramref name="claim"/>. Expects
+    /// the shape zstd writes for a few megabytes: no dictionary, a window byte, a 4-byte content size.
+    /// </summary>
+    private static byte[] WithClaim(byte[] blob, uint claim)
+    {
+        var descriptor = blob[5]; // after the tag and the 4-byte magic
+        (descriptor >> 6).Should().Be(2, "a 4-byte content size");
+        ((descriptor >> 5) & 1).Should().Be(0, "a window byte follows the descriptor");
+        (descriptor & 3).Should().Be(0, "no dictionary id");
+        BinaryPrimitives.WriteUInt32LittleEndian(blob.AsSpan(7), claim);
+        return blob;
     }
 
     private static string TextJson(string text) => $$"""{"$type":"text","text":"{{text}}","role":"user"}""";

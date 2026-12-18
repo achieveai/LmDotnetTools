@@ -325,6 +325,9 @@ public sealed class SqliteSchemaMigrationTests : IAsyncLifetime
         // Step 8 has no statements: it moves the version so that a build which cannot read compressed
         // message_json refuses the file at startup instead of skipping those rows. A version 7 file
         // already has every table and column, so the step must leave both the schema and the rows alone.
+        // A message big enough to compress shows that the upgrade does not rewrite old TEXT rows either.
+        var legacyJson =
+            $$"""{"$type":"text","text":"{{new string('x', 2 * SqliteMessageJson.MinCompressedBytes)}}","role":"user"}""";
         string schema;
         await using (var seed = await OpenAsync())
         {
@@ -333,7 +336,10 @@ public sealed class SqliteSchemaMigrationTests : IAsyncLifetime
             stamp.CommandText = """
                 PRAGMA user_version = 7;
                 INSERT INTO thread_metadata (thread_id, last_updated) VALUES ('v7-thread', 42);
+                INSERT INTO messages (id, thread_id, run_id, timestamp, message_type, role, message_json)
+                VALUES ('v7-message', 'v7-thread', 'run-1', 1, 'TextMessage', 'User', $json);
                 """;
+            _ = stamp.Parameters.AddWithValue("$json", legacyJson);
             _ = await stamp.ExecuteNonQueryAsync();
             (await ReadUserVersionAsync(seed)).Should().Be(7);
             schema = await SchemaAsync(seed);
@@ -347,6 +353,14 @@ public sealed class SqliteSchemaMigrationTests : IAsyncLifetime
         (await ReadScalarAsync(connection, "SELECT last_updated FROM thread_metadata WHERE thread_id = 'v7-thread';"))
             .Should()
             .Be(42);
+        using (var message = connection.CreateCommand())
+        {
+            message.CommandText = "SELECT typeof(message_json), message_json FROM messages WHERE id = 'v7-message';";
+            using var reader = await message.ExecuteReaderAsync();
+            (await reader.ReadAsync()).Should().BeTrue();
+            reader.GetString(0).Should().Be("text", "the upgrade leaves an old row's storage as it was");
+            reader.GetString(1).Should().Be(legacyJson);
+        }
 
         static async Task<string> SchemaAsync(SqliteConnection connection)
         {

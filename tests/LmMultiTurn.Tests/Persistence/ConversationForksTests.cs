@@ -110,6 +110,42 @@ public sealed class ConversationForksTests : IAsyncLifetime
             .NotBeNull("the pending result lies after this fork point");
     }
 
+    [Fact]
+    public async Task Resolve_RefusesToShareAToolResultRowItCannotRead_ButNotAnyOtherUnreadableRow()
+    {
+        // A damaged result row may still wait for its delayed result, and resolving it later would change
+        // a row the fork shares. Any other damaged row cannot change later, so it does not block a fork.
+        var store = _harness.Open("sqlite");
+        await store.SaveMetadataAsync(Source, Seed(Source));
+        await AppendAsync(store, Source, ("u1", "run-1", "User"), ("a1", "run-1", "Assistant"));
+        var settled = MessagePersistenceConverter.ToPersistedMessage(
+            new ToolCallResultMessage
+            {
+                ToolCallId = "tc-done",
+                ToolName = "lookup",
+                Result = "found",
+                Role = Role.User,
+                RunId = "run-2",
+            },
+            Source,
+            "run-2"
+        );
+        await store.AppendMessagesAsync(Source, [settled]);
+        (await ConversationForks.ResolveAsync(store, Source, new(AfterRunId: "run-2"), null))
+            .Point.Should()
+            .NotBeNull("a settled result does not block a fork");
+
+        await _harness.SetSqliteMessageJsonAsync(settled.Id, new byte[] { 0xFF });
+        (await ConversationForks.ResolveAsync(store, Source, new(AfterRunId: "run-2"), null))
+            .Refusal.Should()
+            .Be(ForkRefusals.PendingDelayedResult);
+
+        await _harness.SetSqliteMessageJsonAsync("a1", new byte[] { 0xFF });
+        (await ConversationForks.ResolveAsync(store, Source, new(AfterRunId: "run-1"), null))
+            .Point.Should()
+            .NotBeNull("an unreadable assistant message has no result to wait for");
+    }
+
     [Theory]
     [MemberData(nameof(DurableKinds))]
     public async Task Resolve_OfAnIdleLegacyConversation_NumbersItsRows_InTheOrderTheyRead(string kind)

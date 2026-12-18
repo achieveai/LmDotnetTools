@@ -42,6 +42,13 @@ public sealed class SqliteConversationStore
     private bool _schemaInitialized;
     private bool _disposed;
 
+    /// <summary>
+    /// Bounds the compression appends and replaces do before taking the write connection, across every caller.
+    /// Tests swap in a small one.
+    /// </summary>
+    internal SqliteEncodeBudget EncodeBudget { get; init; } =
+        new(SqliteEncodeBudget.DefaultMaxEncoders, SqliteEncodeBudget.DefaultMaxRetainedBytes);
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -119,15 +126,25 @@ public sealed class SqliteConversationStore
 
         var forkPoint = await ForkHistory.ForkPointAsync(this, threadId, ct).ConfigureAwait(false);
 
-        // Compress before taking the write connection: every thread's writes wait on it.
-        var rows = MessageSequence
-            .BatchOrder(messages)
-            .Select(m =>
-            {
-                ct.ThrowIfCancellationRequested();
-                return (Message: m, Json: SqliteMessageJson.Encode(m.MessageJson));
-            })
-            .ToList();
+        // Compress before taking the write connection: every thread's writes wait on it. The budget's
+        // reservation lasts until the write is done, so callers stuck behind a busy writer stop compressing.
+        ct.ThrowIfCancellationRequested();
+        var ordered = MessageSequence.BatchOrder(messages);
+        var bounds = ordered.ConvertAll(m => SqliteMessageJson.EncodedBound(m.MessageJson));
+        using var reservation = await EncodeBudget.ReserveAsync(bounds.Sum(), ct).ConfigureAwait(false);
+        var rows = new List<(PersistedMessage Message, object Json)>(ordered.Count);
+        for (var i = 0; i < ordered.Count; i++)
+        {
+            var json = ordered[i].MessageJson;
+            rows.Add(
+                (
+                    ordered[i],
+                    bounds[i] == 0
+                        ? json
+                        : await EncodeBudget.EncodeAsync(() => SqliteMessageJson.Encode(json), ct).ConfigureAwait(false)
+                )
+            );
+        }
 
         await using var connection = await _connectionFactory.GetWriteConnectionAsync(ct).ConfigureAwait(false);
 
@@ -393,8 +410,15 @@ public sealed class SqliteConversationStore
 
         await EnsureSchemaAsync(ct).ConfigureAwait(false);
 
-        ct.ThrowIfCancellationRequested();
-        var json = SqliteMessageJson.Encode(replacement.MessageJson);
+        // As in an append: compress within the budget, before the write connection.
+        var bound = SqliteMessageJson.EncodedBound(replacement.MessageJson);
+        using var reservation = await EncodeBudget.ReserveAsync(bound, ct).ConfigureAwait(false);
+        var json =
+            bound == 0
+                ? replacement.MessageJson
+                : await EncodeBudget
+                    .EncodeAsync(() => SqliteMessageJson.Encode(replacement.MessageJson), ct)
+                    .ConfigureAwait(false);
         await using var connection = await _connectionFactory.GetWriteConnectionAsync(ct).ConfigureAwait(false);
 
         // Preserve the existing timestamp and seq (neither is in the SET list) so load ordering stays

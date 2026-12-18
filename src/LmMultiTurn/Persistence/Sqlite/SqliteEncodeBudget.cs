@@ -1,0 +1,111 @@
+namespace AchieveAi.LmDotnetTools.LmMultiTurn.Persistence.Sqlite;
+
+/// <summary>
+/// Bounds the compression that appends and replaces do before they take the write connection, across every
+/// caller of one <see cref="SqliteConversationStore"/>. At most <c>maxEncoders</c> rows compress at once, and
+/// the compressed rows of callers that are encoding, waiting for the writer or writing hold at most
+/// <c>maxRetainedBytes</c>. While the writer is busy, extra callers wait here holding only the strings they
+/// came with, instead of spending CPU and memory on rows that cannot be written yet. The writer itself is never
+/// held while a row compresses.
+/// </summary>
+internal sealed class SqliteEncodeBudget(int maxEncoders, long maxRetainedBytes)
+{
+    /// <summary>Half the cores: compression must leave room for everything else the host runs.</summary>
+    internal static readonly int DefaultMaxEncoders = Math.Max(1, Environment.ProcessorCount / 2);
+
+    /// <summary>About 280 MB of JSON strings at the 0.23 ratio measured on production messages.</summary>
+    internal const long DefaultMaxRetainedBytes = 64L * 1024 * 1024;
+
+    private readonly SemaphoreSlim _encoders = new(maxEncoders, maxEncoders);
+
+    // One reservation waits at a time, so a large one is not passed over forever by small ones.
+    private readonly SemaphoreSlim _admission = new(1, 1);
+    private readonly object _lock = new();
+    private long _retained;
+    private TaskCompletionSource? _released;
+
+    /// <summary>Bytes held by reservations not yet disposed.</summary>
+    internal long RetainedBytes
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _retained;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Waits until <paramref name="bytes"/> fit in the budget and holds them until the reservation is disposed.
+    /// A request larger than the whole budget takes the whole budget, so that caller runs alone. Zero bytes
+    /// (rows that all stay TEXT) never waits.
+    /// </summary>
+    public async Task<Reservation> ReserveAsync(long bytes, CancellationToken ct)
+    {
+        bytes = Math.Min(bytes, maxRetainedBytes);
+        if (bytes <= 0)
+        {
+            return default;
+        }
+
+        await _admission.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            while (true)
+            {
+                Task released;
+                lock (_lock)
+                {
+                    if (_retained + bytes <= maxRetainedBytes)
+                    {
+                        _retained += bytes;
+                        return new Reservation(this, bytes);
+                    }
+
+                    _released ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    released = _released.Task;
+                }
+
+                await released.WaitAsync(ct).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            _ = _admission.Release();
+        }
+    }
+
+    /// <summary>Runs <paramref name="encode"/> once one of the encoder slots is free.</summary>
+    public async Task<T> EncodeAsync<T>(Func<T> encode, CancellationToken ct)
+    {
+        await _encoders.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return encode();
+        }
+        finally
+        {
+            _ = _encoders.Release();
+        }
+    }
+
+    private void Release(long bytes)
+    {
+        TaskCompletionSource? released;
+        lock (_lock)
+        {
+            _retained -= bytes;
+            released = _released;
+            _released = null;
+        }
+
+        _ = released?.TrySetResult();
+    }
+
+    /// <summary>Bytes held in a <see cref="SqliteEncodeBudget"/>; disposing it gives them back.</summary>
+    internal readonly struct Reservation(SqliteEncodeBudget? budget, long bytes) : IDisposable
+    {
+        public void Dispose() => budget?.Release(bytes);
+    }
+}

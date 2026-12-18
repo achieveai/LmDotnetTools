@@ -37,10 +37,12 @@ internal static class SqliteMessageJson
     // zstd's default level: on real transcripts it shrank about as well as level 9 and wrote 2.5x faster.
     private const int CompressionLevel = 3;
 
-    // Decode's first buffer: this many times the frame, plus a floor. No row of a 4,000-message production
-    // sample shrank more than 15x, so a real row almost never needs a second attempt.
+    // Decode's first buffer: this many times the frame, plus a floor, up to a cap. No row of a 4,000-message
+    // production sample shrank more than 15x or came near the cap, so a real row almost never needs a second
+    // attempt. The cap keeps a large damaged frame from buying a large buffer before any output is checked.
     private const int FirstGuessRatio = 16;
     private const int FirstGuessFloor = 64 * 1024;
+    private const int FirstGuessCap = 4 * 1024 * 1024;
 
     /// <summary>
     /// The value to bind for <paramref name="json"/>: the tagged zstd BLOB, or the string itself below
@@ -74,6 +76,16 @@ internal static class SqliteMessageJson
     }
 
     /// <summary>
+    /// The most bytes <see cref="Encode"/> can return as a BLOB for <paramref name="json"/>, or 0 when it stays
+    /// TEXT. Computed before compressing, so a caller can reserve room for the result.
+    /// </summary>
+    public static long EncodedBound(string json)
+    {
+        var size = Encoding.UTF8.GetByteCount(json);
+        return size is < MinCompressedBytes or > MaxDecodedBytes ? 0 : Compressor.GetCompressBound(size) + 1L;
+    }
+
+    /// <summary>
     /// Reads the <c>message_json</c> column at <paramref name="ordinal"/> of the current row, whichever
     /// form it was stored in.
     /// </summary>
@@ -94,9 +106,11 @@ internal static class SqliteMessageJson
     /// </summary>
     /// <remarks>
     /// The header's size is only a claim: a few damaged bytes can claim nearly 1 GB. So the buffer starts at
-    /// <see cref="FirstGuessRatio"/> times the frame plus <see cref="FirstGuessFloor"/>, never above the
-    /// claim, and grows only after zstd has filled it with real output. Each attempt decodes from the start;
-    /// the buffer grows 4x, so the retries cost about a third of the final decode at most.
+    /// <see cref="FirstGuessRatio"/> times the frame plus <see cref="FirstGuessFloor"/>, at most
+    /// <see cref="FirstGuessCap"/> and never above the claim, and grows 4x only after zstd has filled it with
+    /// real output. Memory therefore follows what the frame really decodes to: at most the cap, or 4x the
+    /// output already produced. Each attempt decodes from the start, so the retries cost about a third of the
+    /// final decode at most.
     /// </remarks>
     internal static string Decode(ReadOnlySpan<byte> blob, string messageId)
     {
@@ -119,7 +133,8 @@ internal static class SqliteMessageJson
             }
 
             var declared = (int)size;
-            var capacity = (int)Math.Min(declared, ((long)frame.Length * FirstGuessRatio) + FirstGuessFloor);
+            var capacity = (int)
+                Math.Min(declared, Math.Min(((long)frame.Length * FirstGuessRatio) + FirstGuessFloor, FirstGuessCap));
             using var decompressor = new Decompressor();
             while (true)
             {
