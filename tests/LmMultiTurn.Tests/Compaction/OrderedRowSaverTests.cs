@@ -243,6 +243,30 @@ public class OrderedRowSaverTests
     }
 
     [Fact]
+    public async Task ARowAlreadyStored_IsStillRecognised_WhenAnotherRowCannotBeRead_OnSqlite()
+    {
+        await using var stores = new ConversationStoreHarness();
+        var store = stores.Open("sqlite");
+        await store.AppendMessagesAsync(Thread, [Row("damaged"), Row("tcr:duplicate")]);
+        await stores.SetSqliteMessageJsonAsync("damaged", new byte[] { 1, 0xDE, 0xAD, 0xBE, 0xEF });
+        var logger = new RecordingLogger();
+        var saver = new OrderedRowSaver(store, Thread, logger);
+
+        // The check for an already stored row reads the whole thread; an unrelated damaged row must not
+        // make it fail and leave the duplicate, and every row behind it, waiting for good.
+        _ = saver.Enqueue(Row("tcr:duplicate"));
+        _ = saver.Enqueue(Row("later"));
+        await saver.DrainAsync().WaitAsync(Limit);
+
+        saver.Waiting.Should().Be(0);
+        (await StoredIdsAsync(store)).Should().Equal("damaged", "tcr:duplicate", "later");
+        logger
+            .At(LogLevel.Information)
+            .Should()
+            .Equal("Row tcr:duplicate for thread thread-saver is already stored; treating its failed save as done");
+    }
+
+    [Fact]
     public async Task ADifferentRowUnderTheSameId_IsNotTakenAsThisRowsSave_OnSqlite()
     {
         await using var stores = new ConversationStoreHarness();
