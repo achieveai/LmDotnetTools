@@ -11,11 +11,13 @@ namespace LmMultiTurn.Tests.Persistence;
 /// <summary>
 /// How <see cref="SqliteConversationStore"/> limits the work appends and replaces do before they take the write
 /// connection: <see cref="SqliteEncodeBudget"/> bounds how many rows compress at once and how many compressed
-/// bytes callers hold while the writer is busy, and a canceled append stops before it reads its batch.
+/// bytes callers hold while the writer is busy, and a canceled append stops before it reads its batch, or at the
+/// next row once a row has compressed.
 /// </summary>
 public class SqliteEncodeBudgetTests : IAsyncLifetime
 {
-    // Every wait on a held gate ends here, so a leaked slot or reservation fails the test instead of hanging it.
+    // Every wait on a held gate, and every store's disposal (Teardown), ends here, so a leaked slot, reservation or
+    // connection permit fails the test instead of hanging it.
     private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(5);
 
     private string _databasePath = null!;
@@ -92,30 +94,22 @@ public class SqliteEncodeBudgetTests : IAsyncLifetime
     [Fact]
     public async Task No_more_rows_compress_at_once_than_the_encoder_limit()
     {
-        var budget = new SqliteEncodeBudget(maxEncoders: 2, maxRetainedBytes: 100);
         using var release = new ManualResetEventSlim();
         var entered = 0;
-        List<Task<int>> encodes;
+        var budget = new SqliteEncodeBudget(
+            maxEncoders: 2,
+            maxRetainedBytes: 100,
+            encode: json =>
+            {
+                _ = Interlocked.Increment(ref entered);
+                release.Wait();
+                return json;
+            }
+        );
+        List<Task<object>> encodes;
         try
         {
-            encodes =
-            [
-                .. Enumerable
-                    .Range(0, 3)
-                    .Select(_ =>
-                        Task.Run(() =>
-                            budget.EncodeAsync(
-                                () =>
-                                {
-                                    _ = Interlocked.Increment(ref entered);
-                                    release.Wait();
-                                    return 0;
-                                },
-                                default
-                            )
-                        )
-                    ),
-            ];
+            encodes = [.. Enumerable.Range(0, 3).Select(_ => Task.Run(() => budget.EncodeAsync("row", default)))];
 
             await WaitUntilAsync(() => Volatile.Read(ref entered) == 2);
             await Task.Delay(100);
@@ -136,10 +130,11 @@ public class SqliteEncodeBudgetTests : IAsyncLifetime
         var json = TextJson(new string('x', 100_000));
         var bound = SqliteMessageJson.EncodedBound(json);
         var factory = new WatchedFactory(_databasePath);
-        await using var store = new SqliteConversationStore(factory, ownsFactory: true)
+        var store = new SqliteConversationStore(factory, ownsFactory: true)
         {
             EncodeBudget = new(maxEncoders: 1, maxRetainedBytes: (2 * bound) + (bound / 2)),
         };
+        await using var teardown = new Teardown(store);
         // Creates the schema before the writer is held.
         await store.AppendMessagesAsync("warm-up", [Row("warm-up", "w", TextJson("small"))]);
 
@@ -171,10 +166,11 @@ public class SqliteEncodeBudgetTests : IAsyncLifetime
     [Fact]
     public async Task A_write_that_compresses_waits_for_room_in_the_budget_but_one_that_stays_text_does_not()
     {
-        await using var store = new SqliteConversationStore(_databasePath)
+        var store = new SqliteConversationStore(_databasePath)
         {
             EncodeBudget = new(maxEncoders: 1, maxRetainedBytes: 1024 * 1024),
         };
+        await using var teardown = new Teardown(store);
         await store.AppendMessagesAsync(
             "t",
             [Row("t", "big", TextJson("small"), 1), Row("t", "small", TextJson("a"), 2)]
@@ -210,10 +206,11 @@ public class SqliteEncodeBudgetTests : IAsyncLifetime
         // alone is over the budget stays TEXT. So no caller holds more compressed bytes than the budget.
         var json = TextJson(new string('x', 100_000));
         var bound = SqliteMessageJson.EncodedBound(json);
-        await using var store = new SqliteConversationStore(_databasePath)
+        var store = new SqliteConversationStore(_databasePath)
         {
             EncodeBudget = new(maxEncoders: 1, maxRetainedBytes: (2 * bound) + (bound / 2)),
         };
+        await using var teardown = new Teardown(store);
 
         await store
             .AppendMessagesAsync("t", [.. Enumerable.Range(0, 4).Select(i => Row("t", $"m{i}", json, i))])
@@ -235,7 +232,8 @@ public class SqliteEncodeBudgetTests : IAsyncLifetime
         // The last await before the batch is sorted is the fork-point metadata read, so the token is canceled
         // when that read's connection closes.
         var factory = new WatchedFactory(_databasePath);
-        await using var store = new SqliteConversationStore(factory, ownsFactory: true);
+        var store = new SqliteConversationStore(factory, ownsFactory: true);
+        await using var teardown = new Teardown(store);
         await store.AppendMessagesAsync("warm-up", [Row("warm-up", "w", TextJson("small"))]);
         using var cts = new CancellationTokenSource();
         factory.AfterReadClosed = cts.Cancel;
@@ -246,6 +244,72 @@ public class SqliteEncodeBudgetTests : IAsyncLifetime
         await append.Should().ThrowAsync<OperationCanceledException>();
         factory.ReadsClosed.Should().Be(1, "the token was canceled after the metadata read, not before it");
         batch.Reads.Should().Be(0, "a canceled append neither sorts nor compresses its batch");
+    }
+
+    [Fact]
+    public async Task An_append_canceled_while_a_row_compresses_stops_at_the_next_row_and_never_asks_for_the_writer()
+    {
+        // Room for one row of three: the first compresses and the other two would be written as TEXT, which has no
+        // wait of its own. The token is canceled while that first row compresses.
+        var json = TextJson(new string('x', 100_000));
+        var bound = SqliteMessageJson.EncodedBound(json);
+        using var cts = new CancellationTokenSource();
+        var encoded = 0;
+        var factory = new WatchedFactory(_databasePath);
+        var store = new SqliteConversationStore(factory, ownsFactory: true)
+        {
+            EncodeBudget = new(
+                maxEncoders: 1,
+                maxRetainedBytes: bound,
+                encode: row =>
+                {
+                    encoded++;
+                    cts.Cancel();
+                    return SqliteMessageJson.Encode(row);
+                }
+            ),
+        };
+        await using var teardown = new Teardown(store);
+        await store.AppendMessagesAsync("warm-up", [Row("warm-up", "w", TextJson("small"))]);
+        var arrived = factory.Arrived;
+
+        var append = () =>
+            store
+                .AppendMessagesAsync(
+                    "t",
+                    [Row("t", "m0", json, 0), Row("t", "m1", json, 1), Row("t", "m2", json, 2)],
+                    cts.Token
+                )
+                .WaitAsync(Deadline);
+
+        await append.Should().ThrowAsync<OperationCanceledException>();
+        encoded.Should().Be(1);
+        factory
+            .Arrived.Should()
+            .Be(arrived, "the append stops at the next row, before it asks for the write connection");
+        store.EncodeBudget.RetainedBytes.Should().Be(0, "a canceled append gives its reservation back");
+        (await store.LoadMessagesAsync("t")).Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task A_teardown_whose_write_connection_never_comes_back_fails_at_its_deadline_instead_of_hanging()
+    {
+        // A store that owns its factory waits, when disposed, for every connection permit to come back. One that some
+        // code leaks would hang an `await using` for good; the Teardown every test here uses gives up instead.
+        var factory = new WatchedFactory(_databasePath);
+        var store = new SqliteConversationStore(factory, ownsFactory: true);
+        await store.AppendMessagesAsync("t", [Row("t", "m", TextJson("small"))]).WaitAsync(Deadline);
+        var leaked = await factory.GetWriteConnectionAsync().WaitAsync(Deadline);
+        try
+        {
+            var teardown = async () => await new Teardown(store, TimeSpan.FromMilliseconds(200)).DisposeAsync();
+
+            await teardown.Should().ThrowWithinAsync<TimeoutException>(Deadline);
+        }
+        finally
+        {
+            await leaked.DisposeAsync();
+        }
     }
 
     private async Task<List<string>> StorageClassesAsync(string threadId)
@@ -278,6 +342,15 @@ public class SqliteEncodeBudgetTests : IAsyncLifetime
             DateTime.UtcNow.Should().BeBefore(deadline, "the condition should hold within 5 seconds");
             await Task.Delay(10);
         }
+    }
+
+    /// <summary>
+    /// Disposes a store within <see cref="Deadline"/> (or the deadline given). Disposing a store that owns its factory
+    /// waits for every connection permit to come back, so without this a leaked one would hang the test's teardown.
+    /// </summary>
+    private sealed class Teardown(SqliteConversationStore store, TimeSpan? deadline = null) : IAsyncDisposable
+    {
+        public async ValueTask DisposeAsync() => await store.DisposeAsync().AsTask().WaitAsync(deadline ?? Deadline);
     }
 
     /// <summary>

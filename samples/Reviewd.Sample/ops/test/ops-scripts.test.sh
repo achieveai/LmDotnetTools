@@ -2,10 +2,10 @@
 # Checks the ops scripts against fake installs on Linux (or WSL): a restart signals only its own
 # install's batch, never leaves it stopped, fails closed when two batches share one database, keep-alive
 # never starts a batch during a restart, keep-alive reads slow mode where doctor.py throttle writes it, a
-# start refuses an empty root while the old worktree still holds state, and the host starts with the
-# question tool off. Each fake install gets its own copy of the scripts in bin/, as deployed: env.sh
-# finds the install from where it lives, never from the caller's REVIEWD_HOME. Needs python3, setsid and
-# flock.
+# start refuses an empty root while the old worktree still holds state, the host starts with the
+# question tool off, and a host deploy refuses while anything holds the conversation database. Each fake
+# install gets its own copy of the scripts in bin/, as deployed: env.sh finds the install from where it
+# lives, never from the caller's REVIEWD_HOME. Needs python3, setsid, flock and fuser.
 #   ops/test/ops-scripts.test.sh
 set -uo pipefail
 OPS=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
@@ -204,6 +204,25 @@ for _ in $(seq 1 50); do [ -z "$(pids C)" ] && break; sleep 0.1; done
 seed "$T/C/data/reviews.db" owned review-running
 start C
 check "a migrated root starts without acknowledgement" '[ -n "$(pids C)" ]'
+
+install D
+mkdir -p "$T/D/data/host" "$T/build"
+echo build > "$T/build/LmStreaming.Sample.dll"
+conversations=$T/D/data/host/conversations.db
+"$PYTHON" -I -c 'import sqlite3, sys; sqlite3.connect(sys.argv[1]).execute("create table t (x)")' "$conversations"
+"$PYTHON" -I -c 'import sqlite3, sys, time; sqlite3.connect(sys.argv[1]).execute("select * from t"); time.sleep(30)' \
+    "$conversations" &
+holder=$!
+for _ in $(seq 1 50); do fuser "$conversations" > /dev/null 2>&1 && break; sleep 0.1; done
+"$T/D/bin/deploy.sh" host "$T/build" one > "$T/D/deploy.out" 2>&1
+code=$?
+check "a host deploy refuses while a process holds the conversation database" \
+    '[ $code -eq 1 ] && grep -q "pid $holder" "$T/D/deploy.out" && [ ! -e "$T/D/releases/host/one" ] && [ ! -e "$T/D/host" ]'
+kill "$holder"
+wait "$holder" 2> /dev/null
+"$T/D/bin/deploy.sh" host "$T/build" one > "$T/D/deploy.out" 2>&1
+code=$?
+check "it deploys once nothing holds it" '[ $code -eq 0 ] && [ "$(readlink "$T/D/host")" = releases/host/one ]'
 
 echo "$failures failure(s)"
 [ "$failures" -eq 0 ]

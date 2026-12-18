@@ -298,20 +298,36 @@ $REVIEWD_HOME/bin/deploy.sh host <publish dir> <commit>    # then step 2
 ### A host build that changes the database schema
 
 Some host builds move `data/host/conversations.db` to a new schema version: message compression
-(#1072) does. The move is one way. An older host refuses the file at startup, and one already running
-does not check again, so it would misread rows the new build wrote. Ask whoever ships the build
-whether it changes the schema; when in doubt, treat it as one that does.
+(#1072) does. The move is one way. An older host refuses the file when it first uses it, but one
+already running does not check again, so it would misread rows the new build wrote. Ask whoever ships
+the build whether it changes the schema; when in doubt, treat it as one that does.
+
+Only the host opens the database: batches, judges and `auth serve` reach it over HTTP. But a stopped
+host does not stay stopped: `keepalive.sh` (the `reviewd-keepalive` timers) starts it again whenever
+:5000 does not answer, `doctor.py` starts a stopped keep-alive timer again, and a supervisor session
+might do either. So stop every `reviewd-*` timer before the host, and start them again only once the
+host you want is running.
 
 Before the first start of such a build:
 
-1. Stop the host and every other process that opens the database: `auth serve`, scripts, ad hoc
-   `sqlite3` or Python sessions. Then confirm nothing holds it; this must print nothing:
+1. Stop the timers, keeping the list, and any doctor or supervisor run in progress. Both checks
+   must print nothing:
+
+   ```bash
+   systemctl --user list-timers 'reviewd-*' --no-legend | awk '{print $(NF-1)}' > ~/reviewd-timers
+   systemctl --user stop 'reviewd-*.timer' 'reviewd-doctor.service' 'reviewd-supervise.service'
+   systemctl --user list-timers 'reviewd-*' --no-legend
+   pgrep -af 'keepalive.sh|start-host.sh'
+   ```
+
+2. Stop the host (`kill <pid>`, section 2) and anything else that opens the database: ad hoc `sqlite3`
+   or Python sessions. Then confirm nothing holds it; this must print nothing:
 
    ```bash
    fuser $REVIEWD_HOME/data/host/conversations.db*
    ```
 
-2. Back it up while nothing runs, and check the copy. The copy needs as much free disk as the
+3. Back it up while nothing runs, and check the copy. The copy needs as much free disk as the
    database, and the check reads all of it, so it takes a while on a large file.
 
    ```bash
@@ -322,13 +338,20 @@ Before the first start of such a build:
    ```
 
    Go on only if it prints `ok` and the old version.
-3. Deploy it with `deploy.sh host` (above), which refuses while any process still holds the database,
-   then start it (step 2).
+4. Deploy it with `deploy.sh host` (above), which refuses while any process still holds the database,
+   then start it (section 2). Once it answers, start the timers again:
+   `systemctl --user start $(cat ~/reviewd-timers)`.
 
-To roll back across it: stop the host and run the `fuser` check again. Delete `conversations.db-wal`
-and `conversations.db-shm` first (SQLite would replay a leftover WAL onto the restored file), then copy
-the checked backup over `data/host/conversations.db`. Point `host` at the older release and start it.
-Conversations written since the upgrade are lost. Never start the older host on the upgraded file;
+To roll back across it:
+
+1. Stop the timers and the host, as for the upgrade, and run the `fuser` check.
+2. Delete `conversations.db-wal` and `conversations.db-shm` first (SQLite would replay a leftover WAL
+   onto the restored file), then copy the checked backup over `data/host/conversations.db`.
+3. Just before the start, check again: `fuser` prints nothing, and the backup check run on
+   `$REVIEWD_HOME/data/host/conversations.db` prints `ok` and the old version.
+4. Point `host` at the older release, start it (section 2), then start the timers again.
+
+Conversations written since the upgrade are lost. Never start the older host on the upgraded file:
 it refuses one whose schema version is newer than it knows.
 
 ## Known gaps

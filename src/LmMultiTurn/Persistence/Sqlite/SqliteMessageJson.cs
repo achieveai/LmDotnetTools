@@ -12,7 +12,7 @@ namespace AchieveAi.LmDotnetTools.LmMultiTurn.Persistence.Sqlite;
 /// frame that carries its own content size and checksum. A smaller row stays TEXT, as every row was
 /// before. SQLite keeps each value's storage class, so a read tells the two apart row by row and no
 /// old row is rewritten. An older build cannot read a BLOB row, so schema version 9 marks the file and
-/// such a build refuses it at startup: a host that has run this build rolls forward only.
+/// such a build refuses it on its first open: a host that has run this build rolls forward only.
 /// </summary>
 internal static class SqliteMessageJson
 {

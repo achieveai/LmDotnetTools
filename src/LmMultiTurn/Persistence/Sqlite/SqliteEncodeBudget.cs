@@ -6,9 +6,10 @@ namespace AchieveAi.LmDotnetTools.LmMultiTurn.Persistence.Sqlite;
 /// the compressed rows of callers that are encoding, waiting for the writer or writing hold at most
 /// <c>maxRetainedBytes</c>. While the writer is busy, extra callers wait here holding only the strings they
 /// came with, instead of spending CPU and memory on rows that cannot be written yet. The writer itself is never
-/// held while a row compresses.
+/// held while a row compresses. <c>encode</c> replaces <see cref="SqliteMessageJson.Encode"/>, so a test can see a
+/// row compress.
 /// </summary>
-internal sealed class SqliteEncodeBudget(int maxEncoders, long maxRetainedBytes)
+internal sealed class SqliteEncodeBudget(int maxEncoders, long maxRetainedBytes, Func<string, object>? encode = null)
 {
     /// <summary>Half the cores: compression must leave room for everything else the host runs.</summary>
     internal static readonly int DefaultMaxEncoders = Math.Max(1, Environment.ProcessorCount / 2);
@@ -20,6 +21,7 @@ internal sealed class SqliteEncodeBudget(int maxEncoders, long maxRetainedBytes)
     internal const long DefaultMaxRetainedBytes = 64L * 1024 * 1024;
 
     private readonly SemaphoreSlim _encoders = new(maxEncoders, maxEncoders);
+    private readonly Func<string, object> _encode = encode ?? SqliteMessageJson.Encode;
 
     // One reservation waits at a time, so a large one is not passed over forever by small ones.
     private readonly SemaphoreSlim _admission = new(1, 1);
@@ -80,13 +82,15 @@ internal sealed class SqliteEncodeBudget(int maxEncoders, long maxRetainedBytes)
         }
     }
 
-    /// <summary>Runs <paramref name="encode"/> once one of the encoder slots is free.</summary>
-    public async Task<T> EncodeAsync<T>(Func<T> encode, CancellationToken ct)
+    /// <summary>
+    /// The value <see cref="SqliteMessageJson.Encode"/> gives <paramref name="json"/>, once an encoder slot is free.
+    /// </summary>
+    public async Task<object> EncodeAsync(string json, CancellationToken ct)
     {
         await _encoders.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            return encode();
+            return _encode(json);
         }
         finally
         {

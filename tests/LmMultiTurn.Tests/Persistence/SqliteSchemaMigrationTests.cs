@@ -326,7 +326,7 @@ public sealed class SqliteSchemaMigrationTests : IAsyncLifetime
     public async Task AnOlderDatabase_MovesToNine_WithoutChangingATableOrARow(int version, bool codexColumn)
     {
         // Steps 8 and 9 have no statements: 9 moves the version so that a build which cannot read compressed
-        // message_json refuses the file at startup instead of skipping those rows. A version 7 file already
+        // message_json refuses the file on its first open instead of skipping those rows. A version 7 file already
         // has every table and column, and so does a file a codex/review-daemon-workflow host stamped 8 with
         // its own input_acceptances column, so the steps must leave the schema and the rows alone. A message
         // big enough to compress shows that the upgrade does not rewrite old TEXT rows either.

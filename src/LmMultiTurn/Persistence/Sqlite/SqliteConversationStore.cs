@@ -142,6 +142,8 @@ public sealed class SqliteConversationStore
         var rows = new List<(PersistedMessage Message, object Json)>(ordered.Count);
         for (var i = 0; i < ordered.Count; i++)
         {
+            // Rows that stay TEXT have no wait of their own, so a token canceled while a row compressed is seen here.
+            ct.ThrowIfCancellationRequested();
             var json = ordered[i].MessageJson;
             if (bounds[i] == 0 || bounds[i] > room)
             {
@@ -150,12 +152,7 @@ public sealed class SqliteConversationStore
             }
 
             room -= bounds[i];
-            rows.Add(
-                (
-                    ordered[i],
-                    await EncodeBudget.EncodeAsync(() => SqliteMessageJson.Encode(json), ct).ConfigureAwait(false)
-                )
-            );
+            rows.Add((ordered[i], await EncodeBudget.EncodeAsync(json, ct).ConfigureAwait(false)));
         }
 
         await using var connection = await _connectionFactory.GetWriteConnectionAsync(ct).ConfigureAwait(false);
@@ -430,9 +427,7 @@ public sealed class SqliteConversationStore
         var json =
             bound == 0 || bound > reservation.Bytes
                 ? replacement.MessageJson
-                : await EncodeBudget
-                    .EncodeAsync(() => SqliteMessageJson.Encode(replacement.MessageJson), ct)
-                    .ConfigureAwait(false);
+                : await EncodeBudget.EncodeAsync(replacement.MessageJson, ct).ConfigureAwait(false);
         await using var connection = await _connectionFactory.GetWriteConnectionAsync(ct).ConfigureAwait(false);
 
         // Preserve the existing timestamp and seq (neither is in the SET list) so load ordering stays

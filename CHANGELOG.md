@@ -18,10 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unreadable row, so existing handlers skip it too. A fork that would share a tool result row it cannot read is
   refused, as if that result were still pending. New dependency: `ZstdSharp.Port` 0.9.1, fully managed. **Roll forward
   only:** the schema version moves to 9 (no row is rewritten; step 8 is empty, reserved for an `input_acceptances`
-  column numbered 8 on another branch), so an older build refuses the database at startup instead of skipping
-  compressed rows; rolling back means restoring a backup taken before the upgrade. Stop every process that uses the
-  database before the first start of this build: an older process that is already running does not check the version
-  again. SQL that searches `message_json` directly no longer sees the text of large new rows; Python 3.14's
+  column numbered 8 on another branch), so an older build refuses the database when it first opens it instead of
+  skipping compressed rows; rolling back means restoring a backup taken before the upgrade. Stop every process that
+  uses the database before the first start of this build: an older process that is already running does not check the
+  version again. SQL that searches `message_json` directly no longer sees the text of large new rows; Python 3.14's
   `compression.zstd.decompress(blob[1:])` decodes one.
 
 - **LmMultiTurn: the agent loop logs the size of its setup, and can refuse a setup that leaves compaction no room
