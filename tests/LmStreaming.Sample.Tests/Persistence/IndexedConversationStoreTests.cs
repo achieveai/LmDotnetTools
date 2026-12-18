@@ -404,42 +404,134 @@ public sealed class IndexedConversationStoreTests : IDisposable
         (await Create(inner).ReadChildrenAsync("root", true)).Should().ContainSingle();
     }
 
-    /// <summary>
-    /// Live, a briefly full disk failed one index write and the host then refused every sub-agent read for
-    /// hours, until a restart rebuilt the index. A read now reruns that rebuild itself, at most once per
-    /// interval, and stays refused while the rebuild still fails.
-    /// </summary>
-    [Fact]
-    public async Task FailedPublication_HealsOnAReadOnceARebuildSucceeds()
+    // A store whose index write has failed: `subagent-child` is linked under `root` in memory, but the index
+    // file never recorded it. The returned blocker is a file where the index directory belongs; while it
+    // exists every index write fails at once with an IOException, and deleting it lets writes land again.
+    private async Task<(
+        IndexedConversationStore Store,
+        CountingConversationStore Counting,
+        InMemoryConversationStore Metadata,
+        FakeTimeProvider Time,
+        string Blocker
+    )> FaultedStoreAsync()
     {
         var blocker = Path.Combine(_directory, "index-dir");
+        var metadata = new InMemoryConversationStore();
+        var counting = new CountingConversationStore(metadata);
         var time = new FakeTimeProvider();
-        var store = new IndexedConversationStore(
-            new InMemoryConversationStore(),
-            Path.Combine(blocker, ".index.json"),
-            time
-        );
+        var store = new IndexedConversationStore(counting, Path.Combine(blocker, ".index.json"), time);
         await store.InitializeAsync();
-        // A file where the index directory belongs: every index write fails at once with an IOException.
         Directory.Delete(blocker, recursive: true);
         File.WriteAllText(blocker, "");
-
         await Assert.ThrowsAsync<IOException>(() =>
             store.SaveMetadataAsync("subagent-child", Child("subagent-child", "root"))
         );
         await Assert.ThrowsAsync<InvalidOperationException>(() => store.ReadChildrenAsync("root", true));
+        return (store, counting, metadata, time, blocker);
+    }
 
-        // Due, but the write still fails: refused, and the next attempt waits a full interval.
-        time.Advance(IndexedConversationStore.FaultRepairInterval);
+    private Dictionary<string, string> PublishedRepairParents() =>
+        PublishedParents(Path.Combine("index-dir", ".index.json"));
+
+    /// <summary>
+    /// Live, a briefly full disk failed one index write and the host then refused every sub-agent read for
+    /// hours, until a restart rebuilt the index. A read now reruns that rebuild itself, once per 30 s, from
+    /// metadata rather than from the links it last held, and stays refused while the rebuild still fails.
+    /// </summary>
+    [Fact]
+    public async Task FailedPublication_HealsOnAReadOnceARebuildSucceeds()
+    {
+        var (store, counting, metadata, time, blocker) = await FaultedStoreAsync();
+        // One listing so far: the startup backfill. Each rebuild is one more.
+        counting.ListThreadsCallCount.Should().Be(1);
+
+        time.Advance(TimeSpan.FromSeconds(29));
         await Assert.ThrowsAsync<InvalidOperationException>(() => store.ReadChildrenAsync("root", true));
+        counting.ListThreadsCallCount.Should().Be(1, "no rebuild is due before 30 s");
+
+        time.Advance(TimeSpan.FromSeconds(1));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.ReadChildrenAsync("root", true));
+        counting.ListThreadsCallCount.Should().Be(2, "the rebuild ran at 30 s, and its write failed");
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.ReadChildrenAsync("root", true));
+        counting.ListThreadsCallCount.Should().Be(2, "a failed rebuild waits a full interval before the next");
+
+        // Metadata moves on while faulted, behind the index's back: memory still says `root`.
+        await metadata.SaveMetadataAsync("subagent-child", Child("subagent-child", "root-2"));
         File.Delete(blocker);
+        time.Advance(TimeSpan.FromSeconds(29));
         await Assert.ThrowsAsync<InvalidOperationException>(() => store.ReadChildrenAsync("root", true));
+        counting.ListThreadsCallCount.Should().Be(2);
 
-        time.Advance(IndexedConversationStore.FaultRepairInterval);
-        (await store.ReadChildrenAsync("root", true)).Should().ContainSingle(n => n.ThreadId == "subagent-child");
-        PublishedParents(Path.Combine("index-dir", ".index.json"))
+        time.Advance(TimeSpan.FromSeconds(1));
+        (await store.ReadChildrenAsync("root", true)).Should().BeEmpty();
+        counting.ListThreadsCallCount.Should().Be(3);
+        (await store.ReadChildrenAsync("root-2", true)).Should().ContainSingle(n => n.ThreadId == "subagent-child");
+        PublishedRepairParents().Should().Equal(new Dictionary<string, string> { ["subagent-child"] = "root-2" });
+    }
+
+    /// <summary>
+    /// The rebuild lists every link and then installs that snapshot. A link attached after the listing must
+    /// survive it, so the rebuild has to hold the same gate as the attachment's reconcile.
+    /// </summary>
+    [Fact]
+    public async Task FailedPublication_RebuildKeepsALinkAttachedWhileItLists()
+    {
+        var (store, counting, _, time, blocker) = await FaultedStoreAsync();
+        File.Delete(blocker);
+        time.Advance(TimeSpan.FromSeconds(30));
+        var listed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        counting.HoldNextListing(() =>
+        {
+            listed.SetResult();
+            return release.Task;
+        });
+
+        var read = Task.Run(() => store.ReadChildrenAsync("root", true));
+        await listed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var attach = store.SaveMetadataAsync("subagent-late", Child("subagent-late", "root"));
+        (await counting.LoadMetadataAsync("subagent-late")).Should().NotBeNull("the attachment has landed");
+        // Its reconcile waits for the rebuild. Were it not held, this is the time it would take to publish.
+        await Task.WhenAny(attach, Task.Delay(100));
+        release.SetResult();
+
+        // The first read may find the attachment still publishing; it must not fault.
+        (await Record.ExceptionAsync(() => read))
             .Should()
-            .Equal(new Dictionary<string, string> { ["subagent-child"] = "root" });
+            .Match(e => e == null || e is IndexedConversationStore.HierarchyBusyException);
+        await attach;
+        (await store.ReadChildrenAsync("root", true))
+            .Select(n => n.ThreadId)
+            .Should()
+            .Equal("subagent-child", "subagent-late");
+        PublishedRepairParents()
+            .Should()
+            .Equal(new Dictionary<string, string> { ["subagent-child"] = "root", ["subagent-late"] = "root" });
+    }
+
+    /// <summary>
+    /// A caller that gives up mid-rebuild sees its cancellation, not a fault, and does not spend the attempt:
+    /// the next read rebuilds at once rather than 30 s later.
+    /// </summary>
+    [Fact]
+    public async Task FailedPublication_CanceledRebuildRethrowsAndLeavesTheAttemptDue()
+    {
+        var (store, counting, _, time, blocker) = await FaultedStoreAsync();
+        File.Delete(blocker);
+        time.Advance(TimeSpan.FromSeconds(30));
+        using var cancel = new CancellationTokenSource();
+        counting.HoldNextListing(() =>
+        {
+            cancel.Cancel();
+            return Task.CompletedTask;
+        });
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            store.ReadChildrenAsync("root", true, cancel.Token)
+        );
+
+        (await store.ReadChildrenAsync("root", true)).Should().ContainSingle(n => n.ThreadId == "subagent-child");
+        counting.ListThreadsCallCount.Should().Be(3);
     }
 
     [Fact]

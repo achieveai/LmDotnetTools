@@ -124,35 +124,60 @@ public sealed class IndexedConversationStore(
     // write clears the fault; a failed one leaves reads refusing exactly as before.
     private async Task RepairIfDueAsync(CancellationToken ct)
     {
-        lock (_gate)
-        {
-            var now = _time.GetUtcNow();
-            if (!_faulted || now < _nextRepairAt)
-                return;
-            _nextRepairAt = now + FaultRepairInterval;
-        }
+        if (!RepairDue(out _))
+            return;
         await _publish.WaitAsync(ct);
         try
         {
-            var parents = await LoadParentsAsync(ct);
-            await PersistAsync(parents, ct);
+            // Reserve the attempt only once the gate is held: a waiter canceled in the queue spends nothing,
+            // and one that queued behind a rebuild finds the fault cleared or the next attempt not yet due.
+            DateTimeOffset reserved;
             lock (_gate)
             {
-                _parents = parents;
-                RebuildDerived();
-                _faulted = false;
-                _epoch++;
+                if (!RepairDue(out var now))
+                    return;
+                reserved = _nextRepairAt;
+                _nextRepairAt = now + FaultRepairInterval;
             }
-            Trace.TraceInformation("Hierarchy index rebuilt from metadata after a publication failure");
-        }
-        catch (Exception ex)
-        {
-            Trace.TraceError("Hierarchy index rebuild failed; discovery stays refused until the next attempt: {0}", ex);
+            try
+            {
+                var parents = await LoadParentsAsync(ct);
+                await PersistAsync(parents, ct);
+                lock (_gate)
+                {
+                    _parents = parents;
+                    RebuildDerived();
+                    _faulted = false;
+                    _epoch++;
+                }
+                Trace.TraceInformation("Hierarchy index rebuilt from metadata after a publication failure");
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                // The caller gave up; the rebuild did not fail. Hand the attempt back to the next read.
+                lock (_gate)
+                    _nextRepairAt = reserved;
+                throw;
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceError(
+                    "Hierarchy index rebuild failed; discovery stays refused until the next attempt: {0}",
+                    ex
+                );
+            }
         }
         finally
         {
             _publish.Release();
         }
+    }
+
+    private bool RepairDue(out DateTimeOffset now)
+    {
+        now = _time.GetUtcNow();
+        lock (_gate)
+            return _faulted && now >= _nextRepairAt;
     }
 
     private Task PersistAsync(Dictionary<string, string> parents, CancellationToken ct) =>
