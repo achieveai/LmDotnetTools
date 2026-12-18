@@ -129,10 +129,25 @@ public sealed partial class SandboxClient
     /// </summary>
     /// <returns>The command result, or <see langword="null"/> if authorization was refused.</returns>
     /// <remarks>
+    /// <para>
+    /// An unused reservation expires 60 seconds after the gateway creates it, or when the gateway restarts.
+    /// Finish <paramref name="authorize"/> and allow time for the start request to reach the gateway within that
+    /// window. A start for an expired or lost reservation reports <see cref="SandboxErrorKind.NotFound"/>.
+    /// Starting after a confirmed expiry requires a fresh reservation and authorization.
+    /// </para>
+    /// <para>
     /// A gateway without staged operations reports <see cref="SandboxErrorKind.Unavailable"/>.
-    /// This method never falls back to direct execution or issues a second submission after a lost reply.
+    /// If the stage reply is lost, this call leaves the reservation inert. A later attempt still needs a
+    /// reservation reply and authorization. If the start reply is lost, inspect the original operation with
+    /// <c>GET /api/v1/sandboxes/{session_id}/operations/{operation_id}</c> on the original gateway, using
+    /// <see cref="SandboxException.OperationId"/>. An ordinary submit with the same ID conflicts while the
+    /// gateway retains the staged record.
+    /// A missing status after restart does not show whether the command ran. Recover without submitting the command again.
+    /// </para>
+    /// <para>
     /// Cancellation before the start request prevents execution. Once that request is sent, cancellation
     /// abandons the local wait and the gateway may still run the authorized command.
+    /// </para>
     /// </remarks>
     public async Task<SandboxCommandResult?> ExecuteWhenAdmittedAsync(
         string sessionId,
@@ -450,11 +465,13 @@ public sealed partial class SandboxClient
                 if (
                     document.RootElement.ValueKind is JsonValueKind.Object
                     && string.Equals(
-                        ReadStageField(document.RootElement, "operation_id"),
+                        ReadUniqueStringField(document.RootElement, "operation_id"),
                         operationId,
                         StringComparison.Ordinal
                     )
-                    && TryParseOperationId(ReadStageField(document.RootElement, "start_token"), out var token)
+                    && ReadUniqueStringField(document.RootElement, "start_token") is { } tokenText
+                    && TryParseOperationId(tokenText, out var token)
+                    && string.Equals(tokenText, token.ToString("D"), StringComparison.Ordinal)
                 )
                 {
                     return token;
@@ -475,9 +492,9 @@ public sealed partial class SandboxClient
     }
 
     // Reject duplicate fields so a proxy cannot make two parsers disagree on the reserved id or token.
-    private static string? ReadStageField(JsonElement stage, string name)
+    private static string? ReadUniqueStringField(JsonElement element, string name)
     {
-        var fields = stage.EnumerateObject().Where(field => field.NameEquals(name)).Take(2).ToArray();
+        var fields = element.EnumerateObject().Where(field => field.NameEquals(name)).Take(2).ToArray();
         return fields.Length == 1 && fields[0].Value.ValueKind is JsonValueKind.String
             ? fields[0].Value.GetString()
             : null;
@@ -533,7 +550,13 @@ public sealed partial class SandboxClient
             );
         }
 
-        return await ReadOperationStatusOrThrowAsync(response, $"submitting operation '{operationId}'", operationId, ct)
+        return await ReadOperationStatusOrThrowAsync(
+                response,
+                $"submitting operation '{operationId}'",
+                operationId,
+                ct,
+                requireUniqueOperationId: requestDto.StartToken is not null
+            )
             .ConfigureAwait(false);
     }
 
@@ -622,15 +645,31 @@ public sealed partial class SandboxClient
         HttpResponseMessage response,
         string operation,
         string operationId,
-        CancellationToken ct
+        CancellationToken ct,
+        bool requireUniqueOperationId = false
     )
     {
         OperationStatusDto? status;
         try
         {
-            status = await response
-                .Content.ReadFromJsonAsync<OperationStatusDto>(SandboxJson.RestOptions, ct)
-                .ConfigureAwait(false);
+            if (requireUniqueOperationId)
+            {
+                var json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                using var document = JsonDocument.Parse(json);
+                var root = document.RootElement;
+                if (root.ValueKind != JsonValueKind.Object || ReadUniqueStringField(root, "operation_id") is null)
+                {
+                    throw new JsonException("A start response must contain exactly one string operation_id.");
+                }
+
+                status = root.Deserialize<OperationStatusDto>(SandboxJson.RestOptions);
+            }
+            else
+            {
+                status = await response
+                    .Content.ReadFromJsonAsync<OperationStatusDto>(SandboxJson.RestOptions, ct)
+                    .ConfigureAwait(false);
+            }
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or NotSupportedException)
         {

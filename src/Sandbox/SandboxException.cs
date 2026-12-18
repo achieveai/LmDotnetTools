@@ -48,10 +48,11 @@ public sealed class SandboxException : Exception
     /// operation that has one, INCLUDING deterministic ones such as <see cref="SandboxErrorKind.Authorization"/> (a
     /// <c>401</c>/<c>403</c>) and a refused redirect. How to use it depends on the kind of id:
     /// <list type="bullet">
-    /// <item>a command id: branch on <see cref="Kind"/> and re-issue the command with this id only after AMBIGUOUS
-    /// failures, chiefly <see cref="SandboxErrorKind.TransportTimeout"/> (the response was lost, so the command may or
-    /// may not have run) and <see cref="SandboxErrorKind.Unavailable"/>. The gateway then replays the existing
-    /// operation instead of running a side-effecting command a second time.</item>
+    /// <item>an ordinary <see cref="SandboxClient.ExecuteAsync"/> command id: for an ambiguous failure such as a
+    /// lost response, reuse this id to recover the existing operation while the same gateway still retains it.</item>
+    /// <item>a staged <see cref="SandboxClient.ExecuteWhenAdmittedAsync"/> command id: after a lost start reply,
+    /// inspect the existing operation with a GET to the same gateway, session, and operation id. An absent record
+    /// after restart leaves the outcome unknown. Submitting the command again can run it twice.</item>
     /// <item>a source-preparation id: <see cref="SandboxClient.ResumeSourcePreparationAsync"/> polls the same app's
     /// existing operation by GET without another POST. That includes after a <see cref="SandboxErrorKind.Protocol"/>
     /// failure from a malformed HTTP <c>202</c> that carried a validated id. It is never a command id to replay.</item>
