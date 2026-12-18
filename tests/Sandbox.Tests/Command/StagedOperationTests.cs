@@ -1,4 +1,6 @@
 using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
 using System.Text.Json.Nodes;
 using FluentAssertions;
 using Xunit;
@@ -17,7 +19,7 @@ public sealed class StagedOperationTests
          "artifacts":{"mount_id":7,"stdout_path":"stdout","stderr_path":"stderr"}}
         """;
     private static readonly SandboxCommand S_command = new(
-        ["echo", "hello"],
+        ["echo", "zebra", "apple"],
         workingDirectory: "reports/daily",
         operationId: "watch-read"
     )
@@ -72,7 +74,7 @@ public sealed class StagedOperationTests
         var stageBody = JsonNode.Parse(requests[0].Body!)!.AsObject();
         var expected = JsonNode.Parse(
             """
-            {"operation_id":"watch-read","executable":"echo","args":["hello"],
+            {"operation_id":"watch-read","executable":"echo","args":["zebra","apple"],
              "env":{"EXAMPLE":"value"},"cwd":{"mount_id":7,"path":"reports/daily"},
              "timeout_secs":5,"max_output_bytes":4096}
             """
@@ -88,41 +90,10 @@ public sealed class StagedOperationTests
     public async Task Generated_operation_id_is_deleted_after_both_artifacts_are_read()
     {
         var (client, handler) = Client();
-        var operationId = "";
-        handler
-            .On(
-                req =>
-                    req.Method == HttpMethod.Post
-                    && req.RequestUri!.AbsolutePath.EndsWith("/stage", StringComparison.Ordinal),
-                _ =>
-                {
-                    operationId = JsonNode.Parse(handler.Requests[^1].Body!)!["operation_id"]!.GetValue<string>();
-                    return JsonResponse(
-                        StageReply.Replace("watch-read", operationId, StringComparison.Ordinal),
-                        HttpStatusCode.Created
-                    );
-                }
-            )
-            .On(
-                req =>
-                    req.Method == HttpMethod.Post
-                    && req.RequestUri!.AbsolutePath.EndsWith(
-                        $"/operations/{operationId}/start",
-                        StringComparison.Ordinal
-                    ),
-                _ =>
-                    JsonResponse(
-                        Succeeded.Replace("watch-read", operationId, StringComparison.Ordinal),
-                        HttpStatusCode.Accepted
-                    )
-            )
-            .On(
-                req =>
-                    req.Method == HttpMethod.Delete
-                    && req.RequestUri!.AbsolutePath.EndsWith($"/operations/{operationId}", StringComparison.Ordinal),
-                _ => new HttpResponseMessage(HttpStatusCode.NoContent)
-            );
-        RegisterOutput(handler);
+        RegisterGeneratedOperation(
+            handler,
+            id => JsonResponse(Succeeded.Replace("watch-read", id, StringComparison.Ordinal), HttpStatusCode.Accepted)
+        );
 
         var result = await client.ExecuteWhenAdmittedAsync(
             "session",
@@ -130,6 +101,7 @@ public sealed class StagedOperationTests
             () => true
         );
 
+        var operationId = GeneratedOperationId(handler);
         result.Should().NotBeNull();
         result!.OperationId.Should().Be(operationId).And.NotBeNullOrWhiteSpace();
         result.StandardOutput.Should().Be("hello");
@@ -141,6 +113,50 @@ public sealed class StagedOperationTests
         handler.Requests[^3].Uri.Query.Should().Contain("path=stdout");
         handler.Requests[^2].Uri.Query.Should().Contain("path=stderr");
         handler.Requests[^1].Uri.AbsolutePath.Should().Be($"/api/v1/sandboxes/session/operations/{operationId}");
+    }
+
+    [Fact]
+    public async Task Invalid_utf8_in_start_reply_stops_before_result_recovery()
+    {
+        var (client, handler) = Client();
+        RegisterGeneratedOperation(
+            handler,
+            id =>
+            {
+                var json = Succeeded.Replace(
+                    "\"operation_id\":\"watch-read\"",
+                    $"\"operation_id\":\"{id}\",\"created_at\":\"?\"",
+                    StringComparison.Ordinal
+                );
+                var bytes = Encoding.UTF8.GetBytes(json);
+                bytes[Array.IndexOf(bytes, (byte)'?')] = 0xff;
+                return new HttpResponseMessage(HttpStatusCode.Accepted)
+                {
+                    Content = new ByteArrayContent(bytes)
+                    {
+                        Headers = { ContentType = new MediaTypeHeaderValue("application/json") { CharSet = "utf-8" } },
+                    },
+                };
+            }
+        );
+
+        Func<Task> execute = () =>
+            client.ExecuteWhenAdmittedAsync("session", new SandboxCommand(["echo", "hello"]), () => true);
+        var error = await execute.Should().ThrowAsync<SandboxException>();
+
+        var operationId = GeneratedOperationId(handler);
+        error.Which.Kind.Should().Be(SandboxErrorKind.Protocol);
+        error.Which.OperationId.Should().Be(operationId);
+        error.Which.StatusCode.Should().Be((int)HttpStatusCode.Accepted);
+        const string sessionPath = "/api/v1/sandboxes/session";
+        handler
+            .Requests.Select(r => (r.Method, r.Uri.AbsolutePath))
+            .Should()
+            .Equal(
+                (HttpMethod.Get, sessionPath),
+                (HttpMethod.Post, $"{sessionPath}/operations/{operationId}/stage"),
+                (HttpMethod.Post, $"{sessionPath}/operations/{operationId}/start")
+            );
     }
 
     [Fact]
@@ -378,8 +394,39 @@ public sealed class StagedOperationTests
                 _ => new() { Content = new StringContent("") }
             );
 
+    private static void RegisterGeneratedOperation(
+        FakeGatewayHandler handler,
+        Func<string, HttpResponseMessage> startReply
+    )
+    {
+        handler
+            .On(
+                req =>
+                    req.Method == HttpMethod.Post
+                    && req.RequestUri!.AbsolutePath.EndsWith("/stage", StringComparison.Ordinal),
+                _ =>
+                    JsonResponse(
+                        StageReply.Replace("watch-read", GeneratedOperationId(handler), StringComparison.Ordinal),
+                        HttpStatusCode.Created
+                    )
+            )
+            .On(
+                req =>
+                    req.Method == HttpMethod.Post
+                    && req.RequestUri!.AbsolutePath.EndsWith("/start", StringComparison.Ordinal),
+                _ => startReply(GeneratedOperationId(handler))
+            )
+            .On(req => req.Method == HttpMethod.Delete, _ => new HttpResponseMessage(HttpStatusCode.NoContent));
+        RegisterOutput(handler);
+    }
+
+    private static string GeneratedOperationId(FakeGatewayHandler handler) =>
+        JsonNode.Parse(
+            handler.Requests.Single(r => r.Uri.AbsolutePath.EndsWith("/stage", StringComparison.Ordinal)).Body!
+        )!["operation_id"]!.GetValue<string>();
+
     private static HttpResponseMessage JsonResponse(string body, HttpStatusCode status) =>
-        new(status) { Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json") };
+        new(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
 
     private static bool UnexpectedAuthorization() =>
         throw new InvalidOperationException("Authorization must not be called.");

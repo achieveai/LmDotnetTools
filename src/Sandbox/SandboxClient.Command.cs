@@ -25,7 +25,7 @@ public sealed partial class SandboxClient
     /// </summary>
     private static readonly TimeSpan S_commandPollGrace = TimeSpan.FromSeconds(1);
 
-    /// <summary>Strict UTF-8 (throwing) decoder used for downloaded stdout/stderr artifacts — never the replacement-fallback <see cref="Encoding.UTF8"/>.</summary>
+    /// <summary>Strict UTF-8 decoder for staged Start replies and downloaded stdout/stderr artifacts.</summary>
     private static readonly UTF8Encoding S_strictUtf8 = new(
         encoderShouldEmitUTF8Identifier: false,
         throwOnInvalidBytes: true
@@ -555,7 +555,7 @@ public sealed partial class SandboxClient
                 $"submitting operation '{operationId}'",
                 operationId,
                 ct,
-                requireUniqueOperationId: requestDto.StartToken is not null
+                stagedStart: requestDto.StartToken is not null
             )
             .ConfigureAwait(false);
     }
@@ -646,16 +646,16 @@ public sealed partial class SandboxClient
         string operation,
         string operationId,
         CancellationToken ct,
-        bool requireUniqueOperationId = false
+        bool stagedStart = false
     )
     {
         OperationStatusDto? status;
         try
         {
-            if (requireUniqueOperationId)
+            if (stagedStart)
             {
-                var json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-                using var document = JsonDocument.Parse(json);
+                var bytes = await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+                using var document = JsonDocument.Parse(S_strictUtf8.GetString(bytes));
                 var root = document.RootElement;
                 if (root.ValueKind != JsonValueKind.Object || ReadUniqueStringField(root, "operation_id") is null)
                 {
@@ -671,7 +671,10 @@ public sealed partial class SandboxClient
                     .ConfigureAwait(false);
             }
         }
-        catch (Exception ex) when (ex is JsonException or InvalidOperationException or NotSupportedException)
+        catch (Exception ex)
+            when (ex is JsonException or InvalidOperationException or NotSupportedException
+                || (stagedStart && ex is DecoderFallbackException)
+            )
         {
             ct.ThrowIfCancellationRequested(); // A cancel as the body ends is the caller's, not a malformed reply.
             throw new SandboxException(
