@@ -857,10 +857,35 @@ def set_aside(path, folder, quarantine):
 
 def set_aside_unarchivable(folder, quarantine):
     # Moves each file the archive does not keep out of the folder, and leaves <name>.omitted.json naming what it was
-    # (see fitting_name for a name too long to take that ending).
+    # (see fitting_name for a name too long to take that ending, and write_note for a name already taken).
     def unsafe(name):
         # review_commit refuses a path with a backslash or control character in it (VGbackend #5948720).
         return any(c == '\\' or ord(c) < 32 for c in name)
+
+    def own_note(path, relative):
+        try:
+            return (path.is_file() and not path.is_symlink() and path.stat().st_size <= ARCHIVE_FILE_LIMIT
+                    and json.loads(path.read_text(encoding='utf-8')).get('omitted') == relative)
+        except (OSError, ValueError, AttributeError):
+            return False
+
+    def write_note(directory, name, tag, relative, note):
+        # Never over another entry. A name the folder already holds, file or folder, stays as it is and the note takes
+        # the next number (x.omitted.json, then x.1.omitted.json). Only this file's own note, left by a commit stopped
+        # before the move, is written again, so a retried commit does not add a second one.
+        text, number = json.dumps(note, indent=2) + '\n', 0
+        while True:
+            ending = f'{tag}.{number}.omitted.json' if number else f'{tag}.omitted.json'
+            target = directory / fitting_name(name, ending, relative)
+            try:
+                with open(target, 'x', encoding='utf-8') as stream:
+                    stream.write(text)
+                return
+            except FileExistsError:
+                if own_note(target, relative):
+                    target.write_text(text, encoding='utf-8')
+                    return
+            number += 1
 
     notes = []
     for current, dirs, files in os.walk(folder):
@@ -894,10 +919,10 @@ def set_aside_unarchivable(folder, quarantine):
             # The note goes first, so a commit stopped between the two steps never drops a file without a note. A name
             # the kit refuses gets a note named without those characters, plus a short hash of its path, so its note
             # never takes another file's (a\b beside a_b).
-            clean, ending = ''.join('_' if unsafe(c) else c for c in name), '.omitted.json'
+            clean, tag = ''.join('_' if unsafe(c) else c for c in name), ''
             if clean != name:
-                ending = f'.{hashlib.sha256(os.fsencode(relative)).hexdigest()[:8]}{ending}'
-            (path.parent / fitting_name(clean, ending, relative)).write_text(json.dumps(note, indent=2) + '\n')
+                tag = f'.{hashlib.sha256(os.fsencode(relative)).hexdigest()[:8]}'
+            write_note(path.parent, clean, tag, relative, note)
             set_aside(path, folder, quarantine)
             notes.append(note)
         dirs[:] = [d for d in dirs if (Path(current) / d).is_dir() and not (Path(current) / d).is_symlink()]

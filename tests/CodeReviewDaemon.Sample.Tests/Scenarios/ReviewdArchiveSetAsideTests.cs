@@ -1,6 +1,8 @@
 extern alias Reviewd;
 
 using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json.Nodes;
 using CodeReviewDaemon.Sample.Tests.Infrastructure;
 using Reviewd::Reviewd.Sample;
@@ -731,7 +733,9 @@ public sealed class ReviewdArchiveSetAsideTests
     {
         // A reviewer's copy of the source kept its .gitattributes, and git stored the files beside it with other line
         // endings, so the commit no longer matched the disk (Blackstone #6022740). A name with a backslash, as .NET
-        // writes on Linux, failed the kit's own path check (VGbackend #5948720). The real kit checks the folder here.
+        // writes on Linux, failed the kit's own path check (VGbackend #5948720). A note never takes a name already in
+        // use, and a commit retried after it stopped between a note and its move writes that note again, not a second
+        // one. The real kit checks the folder here.
         var work = Directory.CreateTempSubdirectory("reviewd-set-aside-").FullName;
         var script = Path.Combine(work, "sandbox.py");
         using (
@@ -768,24 +772,49 @@ public sealed class ReviewdArchiveSetAsideTests
                 (copy / 'src').mkdir(parents=True)
                 (copy / '.gitattributes').write_text('* text=auto\n')
                 (copy / 'src' / 'Program.cs').write_bytes(b'class A\r\n{\r\n}\r\n')
+                # The names two notes would take are already used, by a file and by a folder; both stay as they are.
+                (copy / '.gitattributes.omitted.json').write_text('taken\n')
+                (copy / 'src' / 'app.dll').write_bytes(b'MZ\x00dll')
+                (copy / 'src' / 'app.dll.omitted.json').mkdir()
+                (copy / 'src' / 'app.dll.omitted.json' / 'kept.md').write_text('taken\n')
                 (copy / 'obj\\project.assets.txt').write_text('{}\n')
                 (copy / 'bin\\Debug').mkdir()
                 (copy / 'bin\\Debug' / 'out.txt').write_text('out\n')
                 (folder / 'notes\tdraft.md').write_text('draft\n')
-                # Its note's name without the tab is this binary's own note name.
+                (folder / 'notes\\draft.md').write_text('draft\n')
+                # Their notes' names without the tab or the backslash are this binary's own note name.
                 (folder / 'notes_draft.md').write_bytes(b'\x00draft')
                 (folder / 'findings.md').write_text('# findings\n')
+                # A commit stopped after a note and before its move leaves that note; the retry writes it again.
+                set_aside = scope['set_aside']
+                def stopped(path, folder, quarantine):
+                    raise OSError('stopped before the move')
+                scope['set_aside'] = stopped
+                try:
+                    scope['set_aside_unarchivable'](folder, quarantine)
+                except OSError:
+                    pass
+                scope['set_aside'] = set_aside
                 first = scope['set_aside_unarchivable'](folder, quarantine)
                 second = scope['set_aside_unarchivable'](folder, quarantine)
                 git('init', '-q', '--initial-branch=main')
                 kept = sorted(Path(p).relative_to('PRs/x-1').as_posix() for p in inventory(work / 'outer', 'PRs/x-1'))
                 git('add', '--all', '--force', '--', 'PRs/x-1')
                 git('commit', '-q', '-m', 'review')
+
+                def omitted(path):
+                    try:
+                        return json.loads(path.read_text())['omitted']
+                    except ValueError:
+                        return None
+
                 print(json.dumps({
                     'setAside': sorted(n['omitted'] + ':' + n['kind'] for n in first),
                     'again': len(second),
-                    'notes': {p.relative_to(folder).as_posix(): json.loads(p.read_text())['omitted']
-                              for p in folder.rglob('*.omitted.json')},
+                    'notes': {p.relative_to(folder).as_posix(): omitted(p)
+                              for p in folder.rglob('*.omitted.json') if p.is_file() and omitted(p)},
+                    'taken': [(folder / p).read_text() for p in ['scratch-head/.gitattributes.omitted.json',
+                                                                  'scratch-head/src/app.dll.omitted.json/kept.md']],
                     'kept': kept,
                     'changed': [p for p in git('ls-files', '-z', '--', 'PRs/x-1').split('\0')
                                 if p and git('rev-parse', f'HEAD:{p}') != git('hash-object', '--no-filters', '--', p)],
@@ -802,10 +831,12 @@ public sealed class ReviewdArchiveSetAsideTests
                 .Should()
                 .Equal(
                     "notes\tdraft.md:unsafe-name",
+                    "notes\\draft.md:unsafe-name",
                     "notes_draft.md:binary",
                     "scratch-head/.gitattributes:git-attributes",
                     "scratch-head/bin\\Debug:unsafe-name",
-                    "scratch-head/obj\\project.assets.txt:unsafe-name"
+                    "scratch-head/obj\\project.assets.txt:unsafe-name",
+                    "scratch-head/src/app.dll:binary"
                 );
             var notes = result["notes"]!
                 .AsObject()
@@ -816,29 +847,44 @@ public sealed class ReviewdArchiveSetAsideTests
                 .Equal(
                     [
                         "notes\tdraft.md",
+                        "notes\\draft.md",
                         "notes_draft.md",
                         "scratch-head/.gitattributes",
                         "scratch-head/bin\\Debug",
                         "scratch-head/obj\\project.assets.txt",
+                        "scratch-head/src/app.dll",
                     ],
-                    "each file set aside keeps a note of its own; none overwrites another"
+                    "each file set aside keeps one note of its own, a retried commit included; none overwrites another"
                 );
             notes["notes_draft.md.omitted.json"].Should().Be("notes_draft.md", "a safe name keeps its usual note name");
-            notes
-                .Single(note => note.Value == "notes\tdraft.md")
-                .Key.Should()
-                .MatchRegex(@"^notes_draft\.md\.[0-9a-f]{8}\.omitted\.json$", "the note's name drops the tab");
+            foreach (var unsafeName in new[] { "notes\tdraft.md", "notes\\draft.md" })
+            {
+                // Both drop to notes_draft.md; the short hash of each one's own path keeps their notes apart.
+                var hash = Hex(SHA256.HashData(Encoding.UTF8.GetBytes(unsafeName)))[..8];
+                notes[$"notes_draft.md.{hash}.omitted.json"].Should().Be(unsafeName);
+            }
+            notes["scratch-head/.gitattributes.1.omitted.json"].Should().Be("scratch-head/.gitattributes");
+            notes["scratch-head/src/app.dll.1.omitted.json"].Should().Be("scratch-head/src/app.dll");
+            result["taken"]!
+                .AsArray()
+                .Select(node => node!.GetValue<string>())
+                .Should()
+                .Equal(["taken\n", "taken\n"], "a note takes the next free name and leaves what held its own");
             result["kept"]!
                 .AsArray()
                 .Select(node => node!.GetValue<string>())
                 .Should()
                 .BeEquivalentTo(
-                    notes.Keys.Append("findings.md").Append("scratch-head/src/Program.cs"),
-                    "the kit's path check passes: the review's text, the copied source and every note"
+                    notes
+                        .Keys.Append("findings.md")
+                        .Append("scratch-head/src/Program.cs")
+                        .Append("scratch-head/.gitattributes.omitted.json")
+                        .Append("scratch-head/src/app.dll.omitted.json/kept.md"),
+                    "the kit's path check passes: the review's text, the copied source, every note and what held a note's name"
                 );
             result["changed"]!.AsArray().Should().BeEmpty("git stores every kept file exactly as it is on disk");
             result["again"]!.GetValue<int>().Should().Be(0, "a retried commit finds nothing more to set aside");
-            result["quarantined"]!.GetValue<int>().Should().Be(5, "nothing is deleted, only moved out");
+            result["quarantined"]!.GetValue<int>().Should().Be(7, "nothing is deleted, only moved out");
         }
         finally
         {
@@ -851,7 +897,8 @@ public sealed class ReviewdArchiveSetAsideTests
     {
         // The quarantine is under /tmp, another disk from the review folder in the sandbox, so a move there copies.
         // A .NET diagnostics socket in a reviewer's scratch could not be copied and failed every commit of its review
-        // (Experimentation #6016739). A nested repository moved out whole can hold git's own socket the same way.
+        // (Experimentation #6016739). A nested repository moved out whole can hold git's own socket the same way. A
+        // regular file arrives with every byte, and one the copy cannot even look at fails the move, removing nothing.
         Skip.IfNot(OperatingSystem.IsLinux(), "the rule is checked against Linux pipes and sockets, as in the sandbox");
         Skip.IfNot(Directory.Exists("/dev/shm"), "no second disk to hold the quarantine");
         var work = Directory.CreateTempSubdirectory("reviewd-set-aside-").FullName;
@@ -885,14 +932,36 @@ public sealed class ReviewdArchiveSetAsideTests
                 # As the commit phase moves a nested repository out whole, before it sets files aside.
                 moved = scope['set_aside'](clone, folder, quarantine)
                 first = scope['set_aside_unarchivable'](folder, quarantine)
-                print(json.dumps({
+                result = {
                     'sameDisk': False,
                     'setAside': sorted(n['omitted'] + ':' + n['kind'] for n in first),
+                    'notes': {p.relative_to(folder).as_posix(): [json.loads(p.read_text())[key] for key in ('omitted', 'kind')]
+                              for p in folder.rglob('*.omitted.json')},
                     'left': sorted(p.relative_to(folder).as_posix() for p in folder.rglob('*')
                                    if not p.is_dir() and not p.name.endswith('.omitted.json')),
                     'clone': sorted(p.relative_to(moved).as_posix() for p in moved.rglob('*')),
+                    'bytes': [(quarantine / 'scratch__core.123').read_bytes().hex(), (moved / 'README.md').read_bytes().hex()],
                     'quarantined': sorted(p.name for p in quarantine.iterdir()),
-                }))
+                }
+                # A file the copy cannot even look at fails the move, and nothing is removed.
+                other = work / 'PRs' / 'x-2'
+                (other / 'locked').mkdir(parents=True)
+                (other / 'locked' / 'data.bin').write_bytes(b'\x00kept bytes')
+                lstat = os.lstat
+                def refusing(path, *rest, **options):
+                    if os.fspath(path).endswith('data.bin'):
+                        raise PermissionError(13, 'Permission denied', os.fspath(path))
+                    return lstat(path, *rest, **options)
+                os.lstat = refusing
+                try:
+                    scope['set_aside'](other / 'locked', other, quarantine)
+                    result['refused'] = None
+                except OSError as error:
+                    result['refused'] = type(error).__name__
+                finally:
+                    os.lstat = lstat
+                result['kept'] = (other / 'locked' / 'data.bin').read_bytes().hex()
+                print(json.dumps(result))
                 """;
             var (exitCode, stdout, stderr) = await ReviewdAutoSlotTests.RunSandboxRuleAsync(harness, work, quarantine);
 
@@ -904,17 +973,48 @@ public sealed class ReviewdArchiveSetAsideTests
                 .Select(node => node!.GetValue<string>())
                 .Should()
                 .Equal("scratch/core.123:binary", "scratch/tmp/dotnet-diagnostic:special", "scratch/tmp/pipe:special");
+            result["notes"]!
+                .AsObject()
+                .ToDictionary(
+                    note => note.Key,
+                    note => string.Join(':', note.Value!.AsArray().Select(part => part!.GetValue<string>()))
+                )
+                .Should()
+                .BeEquivalentTo(
+                    new Dictionary<string, string>
+                    {
+                        ["scratch/core.123.omitted.json"] = "scratch/core.123:binary",
+                        ["scratch/tmp/dotnet-diagnostic.omitted.json"] = "scratch/tmp/dotnet-diagnostic:special",
+                        ["scratch/tmp/pipe.omitted.json"] = "scratch/tmp/pipe:special",
+                    },
+                    "each note is on disk where its file was, naming it and its kind"
+                );
             result["left"]!.AsArray().Select(node => node!.GetValue<string>()).Should().Equal("findings.md");
             result["clone"]!
                 .AsArray()
                 .Select(node => node!.GetValue<string>())
                 .Should()
                 .Equal([".git", "README.md"], "the clone's files move across; git's socket holds nothing to copy");
+            result["bytes"]!
+                .AsArray()
+                .Select(node => node!.GetValue<string>())
+                .Should()
+                .Equal(
+                    [Hex("\u007fELF\0core"u8), Hex("# a clone of the source\n"u8)],
+                    "a file copied to the other disk keeps every byte"
+                );
             result["quarantined"]!
                 .AsArray()
                 .Select(node => node!.GetValue<string>())
                 .Should()
                 .Equal(["evidence__clone", "scratch__core.123"], "data moves across; a pipe or socket is left out");
+            (result["refused"]?.GetValue<string>())
+                .Should()
+                .NotBeNullOrEmpty("a file the copy cannot look at fails the move");
+            result["kept"]!
+                .GetValue<string>()
+                .Should()
+                .Be(Hex("\0kept bytes"u8), "a failed move removes nothing, so the file is still where it was");
         }
         finally
         {
@@ -923,6 +1023,8 @@ public sealed class ReviewdArchiveSetAsideTests
                 RealGitFixture.ForceDelete(quarantine);
         }
     }
+
+    private static string Hex(ReadOnlySpan<byte> bytes) => Convert.ToHexString(bytes).ToLowerInvariant();
 
     // A native slot prepared for Nova PR <pr> in slot 2, with an empty review folder. The source checkout reads as
     // the prepared merge, and commit_review reports what it would commit instead of committing.
