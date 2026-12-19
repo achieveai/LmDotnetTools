@@ -293,6 +293,73 @@ $REVIEWD_HOME/bin/deploy.sh host <publish dir> <commit>    # then step 2
 - Rollback: `ln -sfn releases/cli/<older commit> $REVIEWD_HOME/cli` (or `host`), then restart.
   A host older than judge read-only egress ignores it: a new judge stops (no acknowledgement), but one
   already in flight resumes with full ADO egress. Do not resume judgments on a rolled-back host.
+  A host rollback across a schema change also needs the backup restored first: see below.
+
+### A host build that changes the database schema
+
+Some host builds move `data/host/conversations.db` to a new schema version: message compression
+(#1072) does. The move is one way. An older host refuses the file when it first uses it, but one
+already running does not check again, so it would misread rows the new build wrote. Ask whoever ships
+the build whether it changes the schema; when in doubt, treat it as one that does.
+
+Only the host opens the database: batches, judges and `auth serve` reach it over HTTP. But a stopped
+host does not stay stopped: `keepalive.sh` (the `reviewd-keepalive` timers) starts it again whenever
+:5000 does not answer, `doctor.py` (the `reviewd-doctor` timer) starts a stopped keep-alive timer
+again, and a supervisor session (`reviewd-supervise`, or one someone runs by hand) might do either. So
+stop every `reviewd-*` timer before the host, ask whoever runs a hand-run supervisor to pause it, and
+start the timers again only once the host you want is running.
+
+Before the first start of such a build:
+
+1. Stop the timers, keeping the list, and any doctor or supervisor run in progress. Both checks
+   must print nothing:
+
+   ```bash
+   systemctl --user list-timers 'reviewd-*' --no-legend | awk '{print $(NF-1)}' > ~/reviewd-timers
+   systemctl --user stop 'reviewd-*.timer' 'reviewd-doctor.service' 'reviewd-supervise.service'
+   systemctl --user list-timers 'reviewd-*' --no-legend
+   pgrep -af 'keepalive.sh|start-host.sh'
+   ```
+
+2. Stop the host (`kill <pid>`, section 2) and anything else that opens the database: ad hoc `sqlite3`
+   or Python sessions. Then confirm nothing holds it; this must print nothing:
+
+   ```bash
+   fuser $REVIEWD_HOME/data/host/conversations.db*
+   ```
+
+   `fuser` sees only the processes of the user who runs it. Run it as the user that runs the host, and
+   with `sudo` if anything that might open the database runs as another user.
+
+3. Back it up while nothing runs, and check the copy. The copy needs as much free disk as the
+   database, and the check reads all of it, so it takes a while on a large file.
+
+   ```bash
+   B=<backup dir>/conversations-pre-upgrade.db
+   python3 -I -c 'import sqlite3,sys; sqlite3.connect(sys.argv[1]).backup(sqlite3.connect(sys.argv[2]))' \
+       $REVIEWD_HOME/data/host/conversations.db $B
+   python3 -I -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); print(c.execute("pragma integrity_check").fetchone()[0], c.execute("pragma user_version").fetchone()[0])' $B
+   ```
+
+   Go on only if it prints `ok` and the old version.
+4. Deploy it with `deploy.sh host` (above), which refuses while any process still holds the database,
+   then start it (section 2). Once it answers, start the timers again:
+   `systemctl --user start $(cat ~/reviewd-timers)`.
+
+To roll back across it:
+
+1. Stop the timers and the host, as for the upgrade, and run the `fuser` check. Leave out the first
+   command and keep `~/reviewd-timers` from the upgrade: if the upgrade stopped before its timers
+   started again, capturing now would save an empty list.
+2. Delete `conversations.db-wal` and `conversations.db-shm` first (SQLite would replay a leftover WAL
+   onto the restored file), then copy the checked backup over `data/host/conversations.db`.
+3. Just before the start, check again: `fuser` prints nothing, and the backup check run on
+   `$REVIEWD_HOME/data/host/conversations.db` prints `ok` and the old version.
+4. Point `host` at the older release, start it (section 2), then start the timers on that list again:
+   `systemctl --user start $(cat ~/reviewd-timers)`.
+
+Conversations written since the upgrade are lost. Never start the older host on the upgraded file:
+it refuses one whose schema version is newer than it knows.
 
 ## Known gaps
 
