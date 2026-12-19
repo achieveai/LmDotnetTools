@@ -304,9 +304,10 @@ the build whether it changes the schema; when in doubt, treat it as one that doe
 
 Only the host opens the database: batches, judges and `auth serve` reach it over HTTP. But a stopped
 host does not stay stopped: `keepalive.sh` (the `reviewd-keepalive` timers) starts it again whenever
-:5000 does not answer, `doctor.py` starts a stopped keep-alive timer again, and a supervisor session
-might do either. So stop every `reviewd-*` timer before the host, and start them again only once the
-host you want is running.
+:5000 does not answer, `doctor.py` (the `reviewd-doctor` timer) starts a stopped keep-alive timer
+again, and a supervisor session (`reviewd-supervise`, or one someone runs by hand) might do either. So
+stop every `reviewd-*` timer before the host, ask whoever runs a hand-run supervisor to pause it, and
+start the timers again only once the host you want is running.
 
 Before the first start of such a build:
 
@@ -327,6 +328,9 @@ Before the first start of such a build:
    fuser $REVIEWD_HOME/data/host/conversations.db*
    ```
 
+   `fuser` sees only the processes of the user who runs it. Run it as the user that runs the host, and
+   with `sudo` if anything that might open the database runs as another user.
+
 3. Back it up while nothing runs, and check the copy. The copy needs as much free disk as the
    database, and the check reads all of it, so it takes a while on a large file.
 
@@ -344,12 +348,15 @@ Before the first start of such a build:
 
 To roll back across it:
 
-1. Stop the timers and the host, as for the upgrade, and run the `fuser` check.
+1. Stop the timers and the host, as for the upgrade, and run the `fuser` check. Leave out the first
+   command and keep `~/reviewd-timers` from the upgrade: if the upgrade stopped before its timers
+   started again, capturing now would save an empty list.
 2. Delete `conversations.db-wal` and `conversations.db-shm` first (SQLite would replay a leftover WAL
    onto the restored file), then copy the checked backup over `data/host/conversations.db`.
 3. Just before the start, check again: `fuser` prints nothing, and the backup check run on
    `$REVIEWD_HOME/data/host/conversations.db` prints `ok` and the old version.
-4. Point `host` at the older release, start it (section 2), then start the timers again.
+4. Point `host` at the older release, start it (section 2), then start the timers on that list again:
+   `systemctl --user start $(cat ~/reviewd-timers)`.
 
 Conversations written since the upgrade are lost. Never start the older host on the upgraded file:
 it refuses one whose schema version is newer than it knows.
