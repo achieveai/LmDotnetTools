@@ -833,6 +833,39 @@ def fitting_name(name, ending, key):
     return f'{hashlib.sha256(os.fsencode(key)).hexdigest()[:16]}-{name[-50:]}{ending}'
 
 
+def note_name(name, tag, key, number):
+    # The names an omission note may take, by number: x.omitted.json, then x.1.omitted.json and on. A note never goes
+    # over another entry, so it takes the first the folder does not hold.
+    return fitting_name(name, f'{tag}.{number}.omitted.json' if number else f'{tag}.omitted.json', key)
+
+
+def read_note(path):
+    # The note at path as set_aside_unarchivable writes one: a plain file, not a link, holding one JSON object.
+    # Anything else at a note's name is not a note.
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > ARCHIVE_FILE_LIMIT:
+            return None
+        note = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return None
+    return note if isinstance(note, dict) else None
+
+
+def find_note(directory, name, relative):
+    # The note an earlier commit try left for relative, or None. The same commit may have gone on to set aside what
+    # held an earlier name, so a gap does not end the search: every number in the folder's note names is looked at.
+    try:
+        entries = set(os.listdir(directory))
+    except OSError:
+        return None
+    numbers = {0} | {int(found[1]) for found in map(re.compile(r'\.(\d+)\.omitted\.json$').search, entries) if found}
+    for number in sorted(numbers):
+        candidate = note_name(name, '', relative, number)
+        note = read_note(directory / candidate) if candidate in entries else None
+        if note is not None and note.get('omitted') == relative:
+            return directory / candidate
+
+
 def set_aside(path, folder, quarantine):
     # Moves one path out of the review folder, never over an earlier one, and returns where it went.
     relative = path.relative_to(folder).as_posix()
@@ -842,21 +875,56 @@ def set_aside(path, folder, quarantine):
         suffix += 1
         target = quarantine / f'{flat}.{suffix}'
     target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(path), str(target))
+
+    def copy_data(source, destination):
+        # When the quarantine is on another disk, the move copies. A pipe or socket holds no data and cannot be copied,
+        # which failed every commit of its review (Experimentation #6016739), so the copy leaves it out. A file it
+        # cannot even look at still fails the move, before anything is removed.
+        import stat
+        if stat.S_ISREG(os.lstat(source).st_mode):
+            shutil.copy2(source, destination)
+
+    shutil.move(str(path), str(target), copy_function=copy_data)
     return target
 
 
 def set_aside_unarchivable(folder, quarantine):
     # Moves each file the archive does not keep out of the folder, and leaves <name>.omitted.json naming what it was
-    # (see fitting_name for a name too long to take that ending).
+    # (see fitting_name for a name too long to take that ending, and write_note for a name already taken).
+    def unsafe(name):
+        # review_commit refuses a path with a backslash or control character in it (VGbackend #5948720).
+        return any(c == '\\' or ord(c) < 32 for c in name)
+
+    def write_note(directory, name, tag, relative, note):
+        # Never over another entry: a name the folder already holds, a different note included, stays as it is and the
+        # note takes the next (see note_name). A commit stopped before the move left this same note, so a retry keeps
+        # it as it is rather than adding a second.
+        data, number = (json.dumps(note, indent=2) + '\n').encode('utf-8'), 0
+        while True:
+            target = directory / note_name(name, tag, relative, number)
+            try:
+                with open(target, 'xb') as stream:
+                    stream.write(data)
+                return
+            except FileExistsError:
+                if read_note(target) == note:
+                    return
+            number += 1
+
     notes = []
     for current, dirs, files in os.walk(folder):
-        for name in [d for d in dirs if (Path(current) / d).is_symlink()] + files:
+        for name in [d for d in dirs if (Path(current) / d).is_symlink() or unsafe(d)] + files:
             path = Path(current) / name
             if path.is_symlink():
                 note = {'kind': 'symlink', 'target': os.readlink(path)}
+            elif unsafe(name):
+                note = {'kind': 'unsafe-name'}
             elif not path.is_file():
                 note = {'kind': 'special'}
+            elif name == '.gitattributes':
+                # A copy of the source brings its attributes, and git then stores the files beside it changed (line
+                # endings), so the commit no longer matches the disk (Blackstone #6022740).
+                note = {'kind': 'git-attributes'}
             else:
                 with path.open('rb') as stream:
                     binary = b'\0' in stream.read(8000)
@@ -870,9 +938,15 @@ def set_aside_unarchivable(folder, quarantine):
                 note = {'kind': 'binary' if binary else 'large', 'bytes': size, 'sha256': digest.hexdigest()}
             relative = path.relative_to(folder).as_posix()
             note = {'omitted': relative, **note,
-                    'reason': 'The review archive keeps what the review wrote; not binary, over 1 MiB, or links.'}
-            # The note goes first, so a commit stopped between the two steps never drops a file without a note.
-            (path.parent / fitting_name(name, '.omitted.json', relative)).write_text(json.dumps(note, indent=2) + '\n')
+                    'reason': 'The review archive keeps what the review wrote; not binary, over 1 MiB, links, special '
+                              'files, unsafe names or git attributes.'}
+            # The note goes first, so a commit stopped between the two steps never drops a file without a note. A name
+            # the kit refuses gets a note named without those characters, plus a short hash of its path, so its note
+            # never takes another file's (a\b beside a_b).
+            clean, tag = ''.join('_' if unsafe(c) else c for c in name), ''
+            if clean != name:
+                tag = f'.{hashlib.sha256(os.fsencode(relative)).hexdigest()[:8]}'
+            write_note(path.parent, clean, tag, relative, note)
             set_aside(path, folder, quarantine)
             notes.append(note)
         dirs[:] = [d for d in dirs if (Path(current) / d).is_dir() and not (Path(current) / d).is_symlink()]
@@ -887,10 +961,10 @@ elif phase == 'inspect':
     print(json.dumps({'headSha': args['head'], 'mergeSha': merge}))
 elif phase == 'inspect-prepared':
     merge = inspect_prepared()
-    # A context prepared before it was written in pieces may have been set aside by an earlier commit try; its note
-    # shows it was there.
-    if not any(safe_path(outer, f'{directory}/{name}').is_file()
-               for name in ('setup-context.json', 'setup-context.json.omitted.json')):
+    # A context prepared before it was written in pieces may have been set aside by an earlier commit try; the note it
+    # left shows it was there (see find_note).
+    if not (safe_path(outer, f'{directory}/setup-context.json').is_file()
+            or find_note(safe_path(outer, directory), 'setup-context.json', 'setup-context.json')):
         raise ReviewError('Retained prepared context is unavailable.')
     print(json.dumps({'headSha': args['head'], 'mergeSha': merge}))
 elif phase == 'prepare':
