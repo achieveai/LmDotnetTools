@@ -41,7 +41,7 @@ public sealed class ReviewdArchiveSetAsideTests
                 import ast, json, os, sys
                 from pathlib import Path
                 script, work = sys.argv[1], Path(sys.argv[2])
-                names = {'set_aside', 'set_aside_unarchivable', 'fitting_name', 'note_names', 'read_note', 'ARCHIVE_FILE_LIMIT'}
+                names = {'set_aside', 'set_aside_unarchivable', 'fitting_name', 'note_name', 'read_note', 'ARCHIVE_FILE_LIMIT'}
                 body = [n for n in ast.parse(Path(script).read_text(encoding='utf-8')).body
                         if (isinstance(n, ast.FunctionDef) and n.name in names)
                         or (isinstance(n, ast.Assign) and any(getattr(t, 'id', None) in names for t in n.targets))]
@@ -140,7 +140,7 @@ public sealed class ReviewdArchiveSetAsideTests
                 import ast, json, sys
                 from pathlib import Path
                 script, work, shape = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
-                names = {'set_aside', 'set_aside_unarchivable', 'fitting_name', 'note_names', 'read_note', 'ARCHIVE_FILE_LIMIT'}
+                names = {'set_aside', 'set_aside_unarchivable', 'fitting_name', 'note_name', 'read_note', 'ARCHIVE_FILE_LIMIT'}
                 body = [n for n in ast.parse(Path(script).read_text(encoding='utf-8')).body
                         if (isinstance(n, ast.FunctionDef) and n.name in names)
                         or (isinstance(n, ast.Assign) and any(getattr(t, 'id', None) in names for t in n.targets))]
@@ -608,6 +608,89 @@ public sealed class ReviewdArchiveSetAsideTests
         }
     }
 
+    [SkippableFact]
+    public async Task A_resumed_attempt_finds_the_numbered_note_after_the_commit_set_aside_what_held_the_first_name()
+    {
+        // The commit's own walk reaches an old oversized context while a binary holds its note's first name, so the
+        // note takes the next; the walk then sets that binary aside too and the first name is empty again. A folder
+        // lists its files in no fixed order, so the walk here is sorted: the order that leaves the gap.
+        Skip.IfNot(OperatingSystem.IsLinux(), "the sandbox script scans /proc, so it runs only on Linux");
+        var python = await ReviewdSummaryReplyTests.FindPythonAsync();
+        Skip.If(python is null, "no Python interpreter on PATH, so the sandbox script cannot be run");
+        var pr = Random.Shared.Next(1_000_000, int.MaxValue);
+        var (root, folder) = await PreparedSlotAsync(pr);
+        var work = Directory.CreateTempSubdirectory("reviewd-set-aside-").FullName;
+        var script = Path.Combine(work, "sandbox.py");
+        using (
+            var resource = typeof(ReviewRunner).Assembly.GetManifestResourceStream(
+                "Reviewd.Sample.ReviewRunnerSandbox.py"
+            )!
+        )
+        using (var file = File.Create(script))
+            await resource.CopyToAsync(file);
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(folder, "setup-context.json"), new string('c', 2 << 20));
+            await File.WriteAllBytesAsync(Path.Combine(folder, "setup-context.json.omitted.json"), [0, 0x68, 0x65]);
+            const string harness = """
+                import ast, json, os, sys
+                from pathlib import Path
+                script, folder, quarantine = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+                names = {'set_aside', 'set_aside_unarchivable', 'fitting_name', 'note_name', 'read_note', 'ARCHIVE_FILE_LIMIT'}
+                body = [n for n in ast.parse(Path(script).read_text(encoding='utf-8')).body
+                        if (isinstance(n, ast.FunctionDef) and n.name in names)
+                        or (isinstance(n, ast.Assign) and any(getattr(t, 'id', None) in names for t in n.targets))]
+                scope = {}
+                exec('import hashlib, json, os, shutil\nfrom pathlib import Path\n', scope)
+                exec(compile(ast.Module(body, []), 'sandbox', 'exec'), scope)
+                walk = os.walk
+                def in_order(top):
+                    for current, dirs, files in walk(top):
+                        dirs.sort()
+                        files.sort()
+                        yield current, dirs, files
+                os.walk = in_order
+                scope['set_aside_unarchivable'](folder, quarantine)
+                print(json.dumps(sorted(p.name for p in folder.iterdir())))
+                """;
+            var start = new ProcessStartInfo(python!) { RedirectStandardOutput = true, RedirectStandardError = true };
+            foreach (var argument in new[] { "-c", harness, script, folder, Path.Combine(work, "quarantine") })
+                start.ArgumentList.Add(argument);
+            using (var process = Process.Start(start)!)
+            {
+                var stdout = process.StandardOutput.ReadToEndAsync();
+                var stderr = process.StandardError.ReadToEndAsync();
+                await process.WaitForExitAsync();
+                process.ExitCode.Should().Be(0, await stderr);
+                JsonNode
+                    .Parse(await stdout)!
+                    .AsArray()
+                    .Select(node => node!.GetValue<string>())
+                    .Should()
+                    .Equal(
+                        ["setup-context.json.1.omitted.json", "setup-context.json.omitted.json.omitted.json"],
+                        "the context's note took the next name, and the binary that held the first was set aside"
+                    );
+            }
+
+            var (exitCode, stdout2, stderr2) = await ReviewdAutoSlotTests.NativePhaseAsync(
+                python!,
+                root,
+                "inspect-prepared",
+                pr,
+                "A"
+            );
+
+            exitCode.Should().Be(0, stderr2);
+            JsonNode.Parse(stdout2)!["mergeSha"]!.GetValue<string>().Should().Be(new string('m', 40));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+            Directory.Delete(work, recursive: true);
+        }
+    }
+
     [SkippableTheory]
     [InlineData("landed")]
     [InlineData("rejected")]
@@ -776,7 +859,7 @@ public sealed class ReviewdArchiveSetAsideTests
                 import ast, json, os, subprocess, sys
                 from pathlib import Path
                 kit, script, work = sys.argv[1], sys.argv[2], Path(sys.argv[3])
-                names = {'set_aside', 'set_aside_unarchivable', 'fitting_name', 'note_names', 'read_note', 'ARCHIVE_FILE_LIMIT'}
+                names = {'set_aside', 'set_aside_unarchivable', 'fitting_name', 'note_name', 'read_note', 'ARCHIVE_FILE_LIMIT'}
                 body = [n for n in ast.parse(Path(script).read_text(encoding='utf-8')).body
                         if (isinstance(n, ast.FunctionDef) and n.name in names)
                         or (isinstance(n, ast.Assign) and any(getattr(t, 'id', None) in names for t in n.targets))]
@@ -831,6 +914,11 @@ public sealed class ReviewdArchiveSetAsideTests
                 scope['set_aside'] = set_aside
                 stop = {'path': asked[0].relative_to(folder).as_posix(), 'there': os.path.lexists(asked[0]),
                         'notes': sorted(notes().values())}
+                # The retry finds that note equal to its own and leaves it as it is: rewritten here on one line, the same
+                # record in other bytes, it comes through the retry unchanged.
+                held = folder / next(iter(notes()))
+                held.write_text(json.dumps(json.loads(held.read_text()), separators=(',', ':')))
+                stop['bytes'] = held.read_text()
                 first = scope['set_aside_unarchivable'](folder, quarantine)
                 second = scope['set_aside_unarchivable'](folder, quarantine)
                 git('init', '-q', '--initial-branch=main')
@@ -842,6 +930,7 @@ public sealed class ReviewdArchiveSetAsideTests
                     'setAside': sorted(n['omitted'] + ':' + n['kind'] for n in first),
                     'again': len(second),
                     'stop': stop,
+                    'held': held.read_text(),
                     'notes': notes(),
                     'taken': [(folder / p).read_text() for p in occupants],
                     'kept': kept,
@@ -912,6 +1001,14 @@ public sealed class ReviewdArchiveSetAsideTests
                     [stop["path"]!.GetValue<string>()],
                     "the note is written before the move, so it is already there"
                 );
+            stop["bytes"]!.GetValue<string>().Should().NotContain("\n", "the note left behind is in other bytes");
+            result["held"]!
+                .GetValue<string>()
+                .Should()
+                .Be(
+                    stop["bytes"]!.GetValue<string>(),
+                    "a retry keeps an equal note as it is and does not write it again"
+                );
             result["kept"]!
                 .AsArray()
                 .Select(node => node!.GetValue<string>())
@@ -951,7 +1048,7 @@ public sealed class ReviewdArchiveSetAsideTests
                 import ast, json, os, socket, sys
                 from pathlib import Path
                 script, work, quarantine = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
-                names = {'set_aside', 'set_aside_unarchivable', 'fitting_name', 'note_names', 'read_note', 'ARCHIVE_FILE_LIMIT'}
+                names = {'set_aside', 'set_aside_unarchivable', 'fitting_name', 'note_name', 'read_note', 'ARCHIVE_FILE_LIMIT'}
                 body = [n for n in ast.parse(Path(script).read_text(encoding='utf-8')).body
                         if (isinstance(n, ast.FunctionDef) and n.name in names)
                         or (isinstance(n, ast.Assign) and any(getattr(t, 'id', None) in names for t in n.targets))]

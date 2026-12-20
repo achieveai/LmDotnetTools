@@ -833,13 +833,10 @@ def fitting_name(name, ending, key):
     return f'{hashlib.sha256(os.fsencode(key)).hexdigest()[:16]}-{name[-50:]}{ending}'
 
 
-def note_names(name, tag, key):
-    # The names an omission note may take, in the order it tries them: x.omitted.json, then x.1.omitted.json and on. A
-    # note never goes over another entry, so it takes the first name the folder does not hold.
-    number = 0
-    while True:
-        yield fitting_name(name, f'{tag}.{number}.omitted.json' if number else f'{tag}.omitted.json', key)
-        number += 1
+def note_name(name, tag, key, number):
+    # The names an omission note may take, by number: x.omitted.json, then x.1.omitted.json and on. A note never goes
+    # over another entry, so it takes the first the folder does not hold.
+    return fitting_name(name, f'{tag}.{number}.omitted.json' if number else f'{tag}.omitted.json', key)
 
 
 def read_note(path):
@@ -855,15 +852,18 @@ def read_note(path):
 
 
 def find_note(directory, name, relative):
-    # The note an earlier commit try left for relative, or None. It looks at the names in the order a note takes them
-    # and stops at the first the folder does not hold, as the note would have gone there.
-    for candidate in note_names(name, '', relative):
-        path = directory / candidate
-        if not (path.exists() or path.is_symlink()):
-            return None
-        note = read_note(path)
+    # The note an earlier commit try left for relative, or None. The same commit may have gone on to set aside what
+    # held an earlier name, so a gap does not end the search: every number in the folder's note names is looked at.
+    try:
+        entries = set(os.listdir(directory))
+    except OSError:
+        return None
+    numbers = {0} | {int(found[1]) for found in map(re.compile(r'\.(\d+)\.omitted\.json$').search, entries) if found}
+    for number in sorted(numbers):
+        candidate = note_name(name, '', relative, number)
+        note = read_note(directory / candidate) if candidate in entries else None
         if note is not None and note.get('omitted') == relative:
-            return path
+            return directory / candidate
 
 
 def set_aside(path, folder, quarantine):
@@ -897,11 +897,11 @@ def set_aside_unarchivable(folder, quarantine):
 
     def write_note(directory, name, tag, relative, note):
         # Never over another entry: a name the folder already holds, a different note included, stays as it is and the
-        # note takes the next (see note_names). A commit stopped before the move left this same note, so a retry keeps
-        # it rather than adding a second.
-        data = (json.dumps(note, indent=2) + '\n').encode('utf-8')
-        for candidate in note_names(name, tag, relative):
-            target = directory / candidate
+        # note takes the next (see note_name). A commit stopped before the move left this same note, so a retry keeps
+        # it as it is rather than adding a second.
+        data, number = (json.dumps(note, indent=2) + '\n').encode('utf-8'), 0
+        while True:
+            target = directory / note_name(name, tag, relative, number)
             try:
                 with open(target, 'xb') as stream:
                     stream.write(data)
@@ -909,6 +909,7 @@ def set_aside_unarchivable(folder, quarantine):
             except FileExistsError:
                 if read_note(target) == note:
                     return
+            number += 1
 
     notes = []
     for current, dirs, files in os.walk(folder):
@@ -961,7 +962,7 @@ elif phase == 'inspect':
 elif phase == 'inspect-prepared':
     merge = inspect_prepared()
     # A context prepared before it was written in pieces may have been set aside by an earlier commit try; the note it
-    # left, under the first of the note's names the folder did not hold, shows it was there.
+    # left shows it was there (see find_note).
     if not (safe_path(outer, f'{directory}/setup-context.json').is_file()
             or find_note(safe_path(outer, directory), 'setup-context.json', 'setup-context.json')):
         raise ReviewError('Retained prepared context is unavailable.')
