@@ -41,7 +41,7 @@ public sealed class ReviewdArchiveSetAsideTests
                 import ast, json, os, sys
                 from pathlib import Path
                 script, work = sys.argv[1], Path(sys.argv[2])
-                names = {'set_aside', 'set_aside_unarchivable', 'fitting_name', 'ARCHIVE_FILE_LIMIT'}
+                names = {'set_aside', 'set_aside_unarchivable', 'fitting_name', 'note_names', 'read_note', 'ARCHIVE_FILE_LIMIT'}
                 body = [n for n in ast.parse(Path(script).read_text(encoding='utf-8')).body
                         if (isinstance(n, ast.FunctionDef) and n.name in names)
                         or (isinstance(n, ast.Assign) and any(getattr(t, 'id', None) in names for t in n.targets))]
@@ -140,7 +140,7 @@ public sealed class ReviewdArchiveSetAsideTests
                 import ast, json, sys
                 from pathlib import Path
                 script, work, shape = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
-                names = {'set_aside', 'set_aside_unarchivable', 'fitting_name', 'ARCHIVE_FILE_LIMIT'}
+                names = {'set_aside', 'set_aside_unarchivable', 'fitting_name', 'note_names', 'read_note', 'ARCHIVE_FILE_LIMIT'}
                 body = [n for n in ast.parse(Path(script).read_text(encoding='utf-8')).body
                         if (isinstance(n, ast.FunctionDef) and n.name in names)
                         or (isinstance(n, ast.Assign) and any(getattr(t, 'id', None) in names for t in n.targets))]
@@ -542,11 +542,19 @@ public sealed class ReviewdArchiveSetAsideTests
     [SkippableTheory]
     // A context prepared before contexts were written in pieces may be over 1 MiB. A commit try that then failed has
     // set it aside and left its note, and the resumed attempt runs inspect-prepared again: the note shows the context
-    // was there. With neither, the slot holds no prepared review.
-    [InlineData("setup-context.json", true)]
-    [InlineData("setup-context.json.omitted.json", true)]
-    [InlineData(null, false)]
-    public async Task A_resumed_attempt_finds_its_prepared_context_or_the_note_left_for_it(string? file, bool found)
+    // was there. The note took the first of its names the folder did not hold, so one held by another file or a folder
+    // moves it to the next. Without the context or its note, the slot holds no prepared review.
+    [InlineData(true, "setup-context.json")]
+    [InlineData(true, "setup-context.json.omitted.json:note")]
+    [InlineData(true, "setup-context.json.omitted.json:other", "setup-context.json.1.omitted.json:note")]
+    [InlineData(true, "setup-context.json.omitted.json/", "setup-context.json.1.omitted.json:note")]
+    [InlineData(false)]
+    [InlineData(false, "setup-context.json.omitted.json:other", "setup-context.json.1.omitted.json:other")]
+    [InlineData(false, "setup-context.json.omitted.json/")]
+    public async Task A_resumed_attempt_finds_its_prepared_context_or_the_note_left_for_it(
+        bool found,
+        params string[] entries
+    )
     {
         Skip.IfNot(OperatingSystem.IsLinux(), "the sandbox script scans /proc, so it runs only on Linux");
         var python = await ReviewdSummaryReplyTests.FindPythonAsync();
@@ -555,8 +563,25 @@ public sealed class ReviewdArchiveSetAsideTests
         var (root, folder) = await PreparedSlotAsync(pr);
         try
         {
-            if (file is not null)
-                await File.WriteAllTextAsync(Path.Combine(folder, file), "{}\n");
+            foreach (var entry in entries)
+            {
+                if (entry.EndsWith('/'))
+                {
+                    Directory.CreateDirectory(Path.Combine(folder, entry));
+                    continue;
+                }
+                var (name, kind) = entry.Split(':') is [var file, var what] ? (file, what) : (entry, "context");
+                var omitted = kind switch
+                {
+                    "note" => "setup-context.json",
+                    "other" => "dump.json",
+                    _ => null,
+                };
+                await File.WriteAllTextAsync(
+                    Path.Combine(folder, name),
+                    omitted is null ? "{}\n" : $$"""{"omitted": "{{omitted}}", "kind": "large"}""" + "\n"
+                );
+            }
 
             var (exitCode, stdout, stderr) = await ReviewdAutoSlotTests.NativePhaseAsync(
                 python!,
@@ -734,8 +759,8 @@ public sealed class ReviewdArchiveSetAsideTests
         // A reviewer's copy of the source kept its .gitattributes, and git stored the files beside it with other line
         // endings, so the commit no longer matched the disk (Blackstone #6022740). A name with a backslash, as .NET
         // writes on Linux, failed the kit's own path check (VGbackend #5948720). A note never takes a name already in
-        // use, and a commit retried after it stopped between a note and its move writes that note again, not a second
-        // one. The real kit checks the folder here.
+        // use, even by a note naming the same file. A commit stopped between a note and its move leaves the note beside
+        // the file, and the retry keeps that note rather than adding a second. The real kit checks the folder here.
         var work = Directory.CreateTempSubdirectory("reviewd-set-aside-").FullName;
         var script = Path.Combine(work, "sandbox.py");
         using (
@@ -748,10 +773,10 @@ public sealed class ReviewdArchiveSetAsideTests
         try
         {
             const string harness = """
-                import ast, json, subprocess, sys
+                import ast, json, os, subprocess, sys
                 from pathlib import Path
                 kit, script, work = sys.argv[1], sys.argv[2], Path(sys.argv[3])
-                names = {'set_aside', 'set_aside_unarchivable', 'fitting_name', 'ARCHIVE_FILE_LIMIT'}
+                names = {'set_aside', 'set_aside_unarchivable', 'fitting_name', 'note_names', 'read_note', 'ARCHIVE_FILE_LIMIT'}
                 body = [n for n in ast.parse(Path(script).read_text(encoding='utf-8')).body
                         if (isinstance(n, ast.FunctionDef) and n.name in names)
                         or (isinstance(n, ast.Assign) and any(getattr(t, 'id', None) in names for t in n.targets))]
@@ -772,8 +797,9 @@ public sealed class ReviewdArchiveSetAsideTests
                 (copy / 'src').mkdir(parents=True)
                 (copy / '.gitattributes').write_text('* text=auto\n')
                 (copy / 'src' / 'Program.cs').write_bytes(b'class A\r\n{\r\n}\r\n')
-                # The names two notes would take are already used, by a file and by a folder; both stay as they are.
-                (copy / '.gitattributes.omitted.json').write_text('taken\n')
+                # The names two notes would take are already used: by a note of other contents naming the same file, and
+                # by a folder. Both stay as they are.
+                (copy / '.gitattributes.omitted.json').write_text('{"omitted": "scratch-head/.gitattributes", "kind": "mine"}\n')
                 (copy / 'src' / 'app.dll').write_bytes(b'MZ\x00dll')
                 (copy / 'src' / 'app.dll.omitted.json').mkdir()
                 (copy / 'src' / 'app.dll.omitted.json' / 'kept.md').write_text('taken\n')
@@ -785,9 +811,17 @@ public sealed class ReviewdArchiveSetAsideTests
                 # Their notes' names without the tab or the backslash are this binary's own note name.
                 (folder / 'notes_draft.md').write_bytes(b'\x00draft')
                 (folder / 'findings.md').write_text('# findings\n')
-                # A commit stopped after a note and before its move leaves that note; the retry writes it again.
-                set_aside = scope['set_aside']
+                occupants = ['scratch-head/.gitattributes.omitted.json', 'scratch-head/src/app.dll.omitted.json/kept.md']
+
+                def notes():
+                    return {p.relative_to(folder).as_posix(): json.loads(p.read_text())['omitted']
+                            for p in folder.rglob('*.omitted.json')
+                            if p.is_file() and p.relative_to(folder).as_posix() not in occupants}
+
+                # A commit stopped after a note and before its move leaves that note beside the file; the retry keeps it.
+                set_aside, asked = scope['set_aside'], []
                 def stopped(path, folder, quarantine):
+                    asked.append(path)
                     raise OSError('stopped before the move')
                 scope['set_aside'] = stopped
                 try:
@@ -795,6 +829,8 @@ public sealed class ReviewdArchiveSetAsideTests
                 except OSError:
                     pass
                 scope['set_aside'] = set_aside
+                stop = {'path': asked[0].relative_to(folder).as_posix(), 'there': os.path.lexists(asked[0]),
+                        'notes': sorted(notes().values())}
                 first = scope['set_aside_unarchivable'](folder, quarantine)
                 second = scope['set_aside_unarchivable'](folder, quarantine)
                 git('init', '-q', '--initial-branch=main')
@@ -802,19 +838,12 @@ public sealed class ReviewdArchiveSetAsideTests
                 git('add', '--all', '--force', '--', 'PRs/x-1')
                 git('commit', '-q', '-m', 'review')
 
-                def omitted(path):
-                    try:
-                        return json.loads(path.read_text())['omitted']
-                    except ValueError:
-                        return None
-
                 print(json.dumps({
                     'setAside': sorted(n['omitted'] + ':' + n['kind'] for n in first),
                     'again': len(second),
-                    'notes': {p.relative_to(folder).as_posix(): omitted(p)
-                              for p in folder.rglob('*.omitted.json') if p.is_file() and omitted(p)},
-                    'taken': [(folder / p).read_text() for p in ['scratch-head/.gitattributes.omitted.json',
-                                                                  'scratch-head/src/app.dll.omitted.json/kept.md']],
+                    'stop': stop,
+                    'notes': notes(),
+                    'taken': [(folder / p).read_text() for p in occupants],
                     'kept': kept,
                     'changed': [p for p in git('ls-files', '-z', '--', 'PRs/x-1').split('\0')
                                 if p and git('rev-parse', f'HEAD:{p}') != git('hash-object', '--no-filters', '--', p)],
@@ -869,7 +898,20 @@ public sealed class ReviewdArchiveSetAsideTests
                 .AsArray()
                 .Select(node => node!.GetValue<string>())
                 .Should()
-                .Equal(["taken\n", "taken\n"], "a note takes the next free name and leaves what held its own");
+                .Equal(
+                    ["{\"omitted\": \"scratch-head/.gitattributes\", \"kind\": \"mine\"}\n", "taken\n"],
+                    "a note takes the next free name and leaves what held its own, byte for byte"
+                );
+            var stop = result["stop"]!;
+            stop["there"]!.GetValue<bool>().Should().BeTrue("a move that did not happen removes nothing");
+            stop["notes"]!
+                .AsArray()
+                .Select(node => node!.GetValue<string>())
+                .Should()
+                .Equal(
+                    [stop["path"]!.GetValue<string>()],
+                    "the note is written before the move, so it is already there"
+                );
             result["kept"]!
                 .AsArray()
                 .Select(node => node!.GetValue<string>())
@@ -909,7 +951,7 @@ public sealed class ReviewdArchiveSetAsideTests
                 import ast, json, os, socket, sys
                 from pathlib import Path
                 script, work, quarantine = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
-                names = {'set_aside', 'set_aside_unarchivable', 'fitting_name', 'ARCHIVE_FILE_LIMIT'}
+                names = {'set_aside', 'set_aside_unarchivable', 'fitting_name', 'note_names', 'read_note', 'ARCHIVE_FILE_LIMIT'}
                 body = [n for n in ast.parse(Path(script).read_text(encoding='utf-8')).body
                         if (isinstance(n, ast.FunctionDef) and n.name in names)
                         or (isinstance(n, ast.Assign) and any(getattr(t, 'id', None) in names for t in n.targets))]
