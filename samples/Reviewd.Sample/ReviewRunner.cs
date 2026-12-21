@@ -84,6 +84,38 @@ internal static class ReviewRunner
         $"{TitlePrefix(shadow)}{repoName}-{pr}";
 
     /// <summary>
+    ///     The publication_receipts.json example the review prompt gives: the prepared revision and one comment entry
+    ///     keyed the way the provider's verify reads it, commentType on GitHub and threadId on Azure DevOps.
+    /// </summary>
+    internal static string PublicationSchema(bool github, string pr, string head, string merge)
+    {
+        object exampleComment = github
+            ? new
+            {
+                commentType = "issue_comment|review|review_comment",
+                commentId = 1,
+                kind = "summary|inline|reply",
+                content = "exact posted text",
+            }
+            : new
+            {
+                threadId = 123,
+                commentId = 1,
+                kind = "summary|inline|reply",
+                content = "exact posted text",
+            };
+        return JsonSerializer.Serialize(
+            new
+            {
+                prId = pr,
+                headSha = head,
+                mergeSha = merge,
+                comments = new[] { exampleComment },
+            }
+        );
+    }
+
+    /// <summary>
     ///     True for a live review conversation of this PR: titled "{repo}-{pr}", or "{repo}-{pr}-{head8}" as rounds
     ///     were titled before the head left the title; such a conversation is continued and takes the current title
     ///     on its next round. Only exactly eight hex digits may follow, so "Nova-17" never matches PR 170's
@@ -1723,29 +1755,11 @@ internal static class ReviewRunner
             var contextPath = "/workspace/" + setup["contextPath"]!.GetValue<string>();
             var directory = "/workspace/" + setup["reviewDirectory"]!.GetValue<string>();
             var github = repo.Provider == "github";
-            object exampleComment = github
-                ? new
-                {
-                    commentType = "issue_comment|review|review_comment",
-                    commentId = 1,
-                    kind = "summary|inline|reply",
-                    content = "exact posted text",
-                }
-                : new
-                {
-                    threadId = 123,
-                    commentId = 1,
-                    kind = "summary|inline|reply",
-                    content = "exact posted text",
-                };
-            var publicationSchema = JsonSerializer.Serialize(
-                new
-                {
-                    prId = pr,
-                    headSha = args["head"]!.GetValue<string>(),
-                    mergeSha = args["merge"]!.GetValue<string>(),
-                    comments = new[] { exampleComment },
-                }
+            var publicationSchema = PublicationSchema(
+                github,
+                pr,
+                args["head"]!.GetValue<string>(),
+                args["merge"]!.GetValue<string>()
             );
             var publishing = github
                 ? $"Publish to GitHub through the sandbox egress proxy, an approved route and not a bypass: python3 /marketplaces/sandbox-plugins/sandbox-auth/scripts/sandbox-auth-fetch.py --url https://api.github.com/repos/{repo.OrgOrOwner}/{repo.RepoName}/... --method POST --header Content-Type:application/json --header Accept:application/vnd.github+json --data-file <body.json>. Post the summary as a PR conversation comment (issues/{pr}/comments, commentType issue_comment); post inline findings as a review (pulls/{pr}/reviews with event COMMENT and commit_id {args["head"]}) and record the review (commentType review) and each of its inline comments (commentType review_comment, ids from pulls/{pr}/reviews/<id>/comments); reply to an existing inline thread with pulls/{pr}/comments/<id>/replies (commentType review_comment). Never approve or request changes. The proxy adds credentials; never send an Authorization header. Give any publisher sub-agent Bash and Read."

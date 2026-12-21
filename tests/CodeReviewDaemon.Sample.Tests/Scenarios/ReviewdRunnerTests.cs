@@ -6987,7 +6987,8 @@ public sealed class ReviewdRunnerTests
 
     // A publisher that declined once ended a run asking which publisher to use, and a reused conversation copied an
     // earlier round's comments into the receipt; verify rejected both, so every review prompt carries these lines.
-    private static void AssertPublicationPolicy(string prompt) =>
+    private static void AssertPublicationPolicy(string prompt)
+    {
         prompt
             .Should()
             .Contain("post the same text yourself with the route above")
@@ -6995,6 +6996,18 @@ public sealed class ReviewdRunnerTests
             .And.Contain("Record every comment/reply this run posts, and only those")
             .And.Contain("Use exactly these key names and one flat comments entry per posted comment")
             .And.Contain("(publication_receipts-<that head>-recovered.json), never in publication_receipts.json");
+        // The schema the prompt carries is the one this provider's verify reads: threadId on Azure DevOps, commentType
+        // on GitHub. The sentence above passes either way, so the example itself is read back.
+        var github = prompt.Contains("Publish to GitHub through the sandbox egress proxy", StringComparison.Ordinal);
+        var schema = JsonNode.Parse(prompt.Split("with this schema:")[1].TrimStart().Split('\n')[0])!;
+        schema["comments"]!
+            .AsArray()
+            .Single()!
+            .AsObject()
+            .Select(field => field.Key)
+            .Should()
+            .Equal(github ? "commentType" : "threadId", "commentId", "kind", "content");
+    }
 
     [Fact]
     public async Task Runner_prepares_before_sending_reuses_thread_and_preserves_success_on_publication_failure()

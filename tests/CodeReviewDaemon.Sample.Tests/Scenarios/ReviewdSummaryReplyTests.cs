@@ -527,10 +527,12 @@ public sealed class ReviewdSummaryReplyTests : IDisposable
             "github_reply_wrapper",
             "same_text",
             "github_verify",
+            "receipt_part",
+            "receipt_schema",
             "read_receipt",
             "stamp_receipt",
         ];
-        var stamp = $"stamp_receipt(c['files'].__getitem__, 17, '{head}', '{merge}')";
+        var stamp = $"stamp_receipt(c['files'].__getitem__, 17, '{head}', '{merge}', True)";
         var verify = $"github_verify({stamp}['comments'], c['live'].get, c['baseline'])";
 
         var verified = await RunAsync(
@@ -563,6 +565,7 @@ public sealed class ReviewdSummaryReplyTests : IDisposable
         "github_reply_wrapper",
         "same_text",
         "github_verify",
+        "receipt_part",
         "read_receipt",
         "stamp_receipt",
         "RECEIPT_ALIASES",
@@ -571,17 +574,17 @@ public sealed class ReviewdSummaryReplyTests : IDisposable
         "receipt_comments",
     ];
 
-    private static JsonObject ReceiptFile(params JsonObject[] comments) =>
-        new()
+    private static string ReceiptText(params JsonObject[] comments) =>
+        new JsonObject
         {
-            ["publication_receipts.json"] = new JsonObject
-            {
-                ["prId"] = "17",
-                ["headSha"] = new string('h', 40),
-                ["mergeSha"] = new string('m', 40),
-                ["comments"] = new JsonArray([.. comments]),
-            }.ToJsonString(),
-        };
+            ["prId"] = "17",
+            ["headSha"] = new string('h', 40),
+            ["mergeSha"] = new string('m', 40),
+            ["comments"] = new JsonArray([.. comments]),
+        }.ToJsonString();
+
+    private static JsonObject ReceiptFile(params JsonObject[] comments) =>
+        new() { ["publication_receipts.json"] = ReceiptText(comments) };
 
     [SkippableFact]
     public async Task Verify_reads_a_github_receipt_written_with_type_id_and_body()
@@ -598,6 +601,19 @@ public sealed class ReviewdSummaryReplyTests : IDisposable
                 ["kind"] = kind,
                 ["body"] = body,
             };
+        static JsonObject Canonical(string kind, string content) =>
+            new()
+            {
+                ["commentType"] = "issue_comment",
+                ["commentId"] = 1,
+                ["kind"] = kind,
+                ["content"] = content,
+            };
+        static JsonObject With(JsonObject entry, string key, JsonNode value)
+        {
+            entry[key] = value;
+            return entry;
+        }
         var live = new JsonObject
         {
             ["issues/comments/1"] = new JsonObject
@@ -637,26 +653,20 @@ public sealed class ReviewdSummaryReplyTests : IDisposable
             Case(ReceiptFile(Aliased("issue_comment", 1, "summary", "a summary GitHub does not hold")), null),
             // And an aliased comment that was on the PR before this round is still refused.
             Case(ReceiptFile(Aliased("issue_comment", 1, "summary", "summary")), null, 1),
-            // An alias never overrides the key it stands for: commentId 1 is read, not id 99.
-            Case(
-                ReceiptFile(
-                    new JsonObject
-                    {
-                        ["commentType"] = "issue_comment",
-                        ["commentId"] = 1,
-                        ["id"] = 99,
-                        ["kind"] = "summary",
-                        ["body"] = "summary",
-                    }
-                ),
-                [1]
-            )
+            // An alias never overrides the key it stands for: commentId 1 is read, not id 99,
+            Case(ReceiptFile(With(With(Canonical("summary", "summary"), "id", 99), "body", "other")), [1]),
+            // commentType issue_comment, not type review,
+            Case(ReceiptFile(With(Canonical("summary", "summary"), "type", "review")), [1]),
+            // and an empty content stays empty, so it is refused, even with the posted text as body.
+            Case(ReceiptFile(With(Canonical("summary", ""), "body", "summary")), null),
+            // A comment recorded once by its keys and again by its aliases is the same comment twice.
+            Case(ReceiptFile(Canonical("summary", "summary"), Aliased("issue_comment", 1, "summary", "summary")), null)
         );
         var head = new string('h', 40);
         var merge = new string('m', 40);
         var verify =
-            $"github_verify(receipt_comments(stamp_receipt(c['files'].__getitem__, 17, '{head}', '{merge}'), True), "
-            + "c['live'].get, c['baseline'])";
+            $"github_verify(receipt_comments(stamp_receipt(c['files'].__getitem__, 17, '{head}', '{merge}', True), "
+            + "True), c['live'].get, c['baseline'])";
 
         var results = await RunAsync(
             python!,
@@ -667,23 +677,37 @@ public sealed class ReviewdSummaryReplyTests : IDisposable
 
         results
             .Should()
-            .Equal([true, false, false, true], "aliases are read as the keys they stand for, and only that");
+            .Equal(
+                [true, false, false, true, true, false, false],
+                "aliases are read as the keys they stand for, and only where those keys are absent"
+            );
     }
 
     [SkippableFact]
     public async Task Verify_names_the_receipt_schema_when_a_receipt_has_another_shape()
     {
         // SandboxedOstoolsMcpServer #436 nested its receipt (review, summary, summary_reply, inline_comments) with no
-        // comments list, and verify said only that it had no posted summary. A refusal now says what to write.
+        // comments list, and verify said only that it had no posted summary. A refusal now says what to write, for
+        // each file of the receipt, before anything is taken from it.
         var python = await FindPythonAsync();
         Skip.If(python is null, "no Python interpreter on PATH, so the sandbox's verify rule cannot be run");
-        static JsonObject Case(JsonObject receipt, bool github, params string[] says) =>
+        static JsonObject Case(JsonObject files, bool github, params string[] says) =>
             new()
             {
-                ["receipt"] = receipt,
+                ["files"] = files,
                 ["github"] = github,
+                ["live"] = new JsonObject
+                {
+                    ["issues/comments/1"] = new JsonObject
+                    {
+                        ["id"] = 1,
+                        ["body"] = "summary",
+                        ["issue_url"] = "https://api.github.com/repos/o/r/issues/17",
+                    },
+                },
                 ["says"] = new JsonArray([.. says.Select(text => (JsonNode)text)]),
             };
+        static JsonObject Primary(string text) => new() { ["publication_receipts.json"] = text };
         var nested = new JsonObject
         {
             ["prId"] = "17",
@@ -693,38 +717,78 @@ public sealed class ReviewdSummaryReplyTests : IDisposable
             ["summary"] = new JsonObject { ["id"] = 1, ["body"] = "summary" },
             ["summary_reply"] = new JsonObject { ["id"] = 2, ["body"] = "reply" },
             ["inline_comments"] = new JsonArray(new JsonObject { ["id"] = 600, ["body"] = "finding" }),
+        }.ToJsonString();
+        var summary = new JsonObject
+        {
+            ["commentType"] = "issue_comment",
+            ["commentId"] = 1,
+            ["kind"] = "summary",
+            ["content"] = "summary",
         };
-        static JsonObject Flat(params JsonObject[] comments) => new() { ["comments"] = new JsonArray([.. comments]) };
+        JsonObject Summary() => summary.DeepClone().AsObject();
+        JsonObject Linked(string continuation)
+        {
+            var first = JsonNode.Parse(ReceiptText(Summary()))!.AsObject();
+            first["continued_in"] = new JsonArray("publication_receipts-2.json");
+            return new JsonObject
+            {
+                ["publication_receipts.json"] = first.ToJsonString(),
+                ["publication_receipts-2.json"] = continuation,
+            };
+        }
+        const string GitHubEntry =
+            "\"comments\": [{\"commentType\": \"issue_comment|review|review_comment\", \"commentId\": <int>";
         var cases = new JsonArray(
             // The #436 receipt names the keys it has and the schema to write instead.
             Case(
-                nested.DeepClone().AsObject(),
+                Primary(nested),
                 true,
                 "publication_receipts.json has no comments list",
                 "headSha, inline_comments, mergeSha, prId, review, summary, summary_reply",
-                "\"comments\": [{\"commentType\": \"issue_comment|review|review_comment\", \"commentId\": <int>"
+                GitHubEntry
             ),
             // On Azure DevOps the schema names threadId.
-            Case(nested.DeepClone().AsObject(), false, "has no comments list", "\"comments\": [{\"threadId\": <int>"),
+            Case(Primary(nested), false, "has no comments list", "\"comments\": [{\"threadId\": <int>"),
+            // A file that is not a JSON object, or not JSON at all, is named the same way.
+            Case(Primary("[]"), true, "publication_receipts.json has no comments list (it is not a JSON object)"),
+            Case(Primary("{\"comments\": ["), true, "publication_receipts.json is not JSON.", GitHubEntry),
+            // So is a file the receipt continues in, before its comments are added to the first file's.
+            Case(Linked(nested), true, "publication_receipts-2.json has no comments list (it has headSha", GitHubEntry),
+            Case(Linked("null"), true, "publication_receipts-2.json has no comments list (it is not a JSON object)"),
+            // A list of files to continue in must be a list.
+            Case(
+                new JsonObject
+                {
+                    ["publication_receipts.json"] =
+                        "{\"comments\": [], \"continued_in\": \"publication_receipts-2.json\"}",
+                },
+                true,
+                "Publication receipt continues in an unexpected file."
+            ),
             // A flat entry without a key verify reads is named, by its place and the key, instead of as invalid IDs.
             Case(
-                Flat(
-                    new JsonObject
-                    {
-                        ["commentType"] = "issue_comment",
-                        ["commentId"] = 1,
-                        ["kind"] = "summary",
-                        ["content"] = "summary",
-                    },
-                    new JsonObject { ["id"] = 600, ["body"] = "finding" }
-                ),
+                ReceiptFile(Summary(), new JsonObject { ["id"] = 600, ["body"] = "finding" }),
                 true,
                 "publication_receipts.json comment 2 has no commentType.",
                 "\"commentType\": \"issue_comment|review|review_comment\""
             ),
+            // A type that is not a string is named, not a Python error.
+            Case(
+                ReceiptFile(
+                    new JsonObject
+                    {
+                        ["type"] = new JsonObject { ["name"] = "issue_comment" },
+                        ["id"] = 1,
+                        ["kind"] = "summary",
+                        ["body"] = "summary",
+                    }
+                ),
+                true,
+                "publication_receipts.json comment 1 has a commentType that is not a string."
+            ),
             // GitHub's names are not read on Azure DevOps, where id could be a thread's or a comment's.
             Case(
-                Flat(
+                ReceiptFile(
                     new JsonObject
                     {
                         ["threadId"] = 3,
@@ -735,19 +799,56 @@ public sealed class ReviewdSummaryReplyTests : IDisposable
                 false,
                 "comment 1 has no commentId, content."
             ),
+            // A summary recorded without its kind reads back as posted; the refusal then names kind.
+            Case(
+                ReceiptFile(
+                    new JsonObject
+                    {
+                        ["commentType"] = "issue_comment",
+                        ["commentId"] = 1,
+                        ["content"] = "summary",
+                    }
+                ),
+                true,
+                "must include a posted summary: an issue_comment or review entry with \"kind\": \"summary\"",
+                "entries without a kind: 1."
+            ),
             // An empty list still means nothing was posted.
-            Case(Flat(), true, "Publication receipt must include a posted summary.")
+            Case(ReceiptFile(), true, "Publication receipt must include a posted summary.")
         );
+        const string Stamp = "stamp_receipt(c['files'].__getitem__, 17, 'h', 'm', c['github'])";
 
         var results = await RunAsync(
             python!,
             ReceiptRules,
-            "says(lambda: receipt_comments(stamp_receipt(lambda name: json.dumps(c['receipt']), 17, 'h', 'm'), "
-                + "c['github']), c['says'])",
+            $"says(lambda: github_verify(receipt_comments({Stamp}, True), c['live'].get, []) if c['github'] "
+                + $"else receipt_comments({Stamp}, False), c['says'])",
             cases.ToJsonString()
         );
 
         results.Should().AllBeEquivalentTo(true, "each refusal says what to fix");
+    }
+
+    [Theory]
+    [InlineData(true, "commentType")]
+    [InlineData(false, "threadId")]
+    public void The_prompts_receipt_schema_keys_each_comment_as_its_providers_verify_reads_it(bool github, string id)
+    {
+        // The review prompt shows this example as the receipt to write, and verify reads only these keys: GitHub's
+        // commentType example sent on Azure DevOps (or the reverse) would teach the publisher a receipt verify refuses.
+        var schema = JsonNode.Parse(ReviewRunner.PublicationSchema(github, "17", "head", "merge"))!.AsObject();
+
+        schema.Select(field => field.Key).Should().Equal("prId", "headSha", "mergeSha", "comments");
+        ((string?)schema["prId"], (string?)schema["headSha"], (string?)schema["mergeSha"])
+            .Should()
+            .Be(("17", "head", "merge"));
+        schema["comments"]!
+            .AsArray()
+            .Single()!
+            .AsObject()
+            .Select(field => field.Key)
+            .Should()
+            .Equal(id, "commentId", "kind", "content");
     }
 
     public void Dispose()
