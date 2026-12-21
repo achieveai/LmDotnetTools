@@ -109,7 +109,22 @@ public class SqliteEncodeBudgetTests : IAsyncLifetime
         List<Task<object>> encodes;
         try
         {
-            encodes = [.. Enumerable.Range(0, 3).Select(_ => Task.Run(() => budget.EncodeAsync("row", default)))];
+            // An encode holds its thread until release, so each starts on a dedicated (LongRunning) thread. On the
+            // pool, a busy test run can queue them behind other work for longer than the deadline.
+            encodes =
+            [
+                .. Enumerable
+                    .Range(0, 3)
+                    .Select(_ =>
+                        Task.Factory.StartNew(
+                                () => budget.EncodeAsync("row", default),
+                                CancellationToken.None,
+                                TaskCreationOptions.LongRunning,
+                                TaskScheduler.Default
+                            )
+                            .Unwrap()
+                    ),
+            ];
 
             await WaitUntilAsync(() => Volatile.Read(ref entered) == 2);
             await Task.Delay(100);
