@@ -723,10 +723,14 @@ internal sealed class CompactionRuntime
         }
     }
 
-    /// <summary>The provider's count of one sent request, and the shape of the view it counted.</summary>
+    /// <summary>
+    ///     The provider's count of one sent request, and the shape of the view it counted. <c>ToolTokens</c> is the tool
+    ///     definitions that request carried, as its setup check counted them.
+    /// </summary>
     private sealed record Measurement(
         long MeasuredTokens,
         long MessageTokens,
+        long ToolTokens,
         int Count,
         string? CheckpointId,
         long ClearedThroughSeq,
@@ -1221,17 +1225,22 @@ internal sealed class CompactionRuntime
         ToolResultTightening? tightened
     ) => EstimateRequestTokens(request, ephemeral, tightened, out _);
 
-    /// <summary>As above; <paramref name="characterEstimate"/> is <see cref="CharacterEstimate"/> from the same sweep.</summary>
+    /// <summary>
+    ///     As above; <paramref name="characterEstimate"/> is <see cref="CharacterEstimate"/> from the same sweep. With
+    ///     <paramref name="checkedTools"/>, a setup check's count of the tool definitions stands in for the ones either
+    ///     branch counted: the cached estimate, or the tools the measured request carried.
+    /// </summary>
     private long EstimateRequestTokens(
         IReadOnlyList<IMessage> request,
         IReadOnlyList<IMessage>? ephemeral,
         ToolResultTightening? tightened,
-        out long characterEstimate
+        out long characterEstimate,
+        long? checkedTools = null
     )
     {
         var messages = Estimate(request) + (ephemeral is null ? 0 : Estimate(ephemeral));
         characterEstimate = messages + _host.ToolSchemaTokens();
-        var estimate = characterEstimate;
+        var estimate = checkedTools is { } tools ? messages + tools : characterEstimate;
         var count = request.Count + (ephemeral?.Count ?? 0);
         if (
             Volatile.Read(ref _measurement) is { } measured
@@ -1241,7 +1250,10 @@ internal sealed class CompactionRuntime
             && count >= measured.Count
         )
         {
-            estimate = Math.Max(estimate, measured.MeasuredTokens + Math.Max(0, messages - measured.MessageTokens));
+            var measuredTokens = checkedTools is { } now
+                ? measured.MeasuredTokens - measured.ToolTokens + now
+                : measured.MeasuredTokens;
+            estimate = Math.Max(estimate, measuredTokens + Math.Max(0, messages - measured.MessageTokens));
         }
 
         return estimate;
@@ -1282,6 +1294,7 @@ internal sealed class CompactionRuntime
             new Measurement(
                 measuredTokens,
                 Estimate(sent),
+                _checkedToolTokens,
                 sent.Count,
                 Active?.CheckpointId,
                 _clearedThroughSeq,
@@ -1363,16 +1376,7 @@ internal sealed class CompactionRuntime
         // opt-in (CompactionOptions.RefuseOversizedSetup).
         if (CheckSetup(MayRefuseSetup) is { } setupRefusal)
         {
-            return await RefuseSetupAsync(
-                    runId,
-                    generationId,
-                    ordinal,
-                    tokens,
-                    view.Count,
-                    replacement,
-                    setupRefusal,
-                    ct
-                )
+            return await RefuseSetupAsync(runId, generationId, ordinal, view, ephemeral, replacement, setupRefusal, ct)
                 .ConfigureAwait(false);
         }
 
@@ -1533,8 +1537,8 @@ internal sealed class CompactionRuntime
                     runId,
                     generationId,
                     ordinal,
-                    sentTokens,
-                    (replacement ?? view).Count,
+                    replacement ?? view,
+                    ephemeral,
                     replacement,
                     grownSetup,
                     ct
@@ -1626,8 +1630,8 @@ internal sealed class CompactionRuntime
                         runId,
                         generationId,
                         ordinal,
-                        sentTokens,
-                        (replacement ?? view).Count,
+                        replacement ?? view,
+                        ephemeral,
                         replacement,
                         recutSetup,
                         ct
@@ -1700,21 +1704,25 @@ internal sealed class CompactionRuntime
         return new CompactionPass(decision, replacement, refusal);
     }
 
-    /// <summary>Records and publishes a <see cref="CompactionReasons.SetupExceedsWindow" /> refusal for this generation.</summary>
+    /// <summary>
+    ///     Records and publishes a <see cref="CompactionReasons.SetupExceedsWindow" /> refusal of <paramref name="sent" />
+    ///     for this generation.
+    /// </summary>
     private async Task<CompactionPass> RefuseSetupAsync(
         string runId,
         string generationId,
         long ordinal,
-        long tokens,
-        int messageCount,
+        IReadOnlyList<IMessage> sent,
+        IReadOnlyList<IMessage>? ephemeral,
         IReadOnlyList<IMessage>? replacement,
         ContextOverflowException setupRefusal,
         CancellationToken ct
     )
     {
-        // The request estimate counts the tool definitions as last cached, without the request options' own. The check
-        // counted all of them afresh, so its count stands in for the cached one: setup is counted once, as checked.
-        tokens += _checkedToolTokens - _host.ToolSchemaTokens();
+        // The request estimate counts the tool definitions as last cached, without the request options' own, and a
+        // provider's measurement counts the tools its request carried. The check counted all of them afresh, so its count
+        // stands in for either: setup is counted once, as checked.
+        var tokens = EstimateRequestTokens(sent, ephemeral, _tightened, out _, _checkedToolTokens);
         var refused = new CompactionDecision
         {
             Decision = CompactionDecisionKinds.Failed,
@@ -1728,7 +1736,7 @@ internal sealed class CompactionRuntime
                 Reserve = ReserveTokens,
             },
         };
-        await RecordObservationAsync(runId, generationId, ordinal, tokens, messageCount, refused, ct)
+        await RecordObservationAsync(runId, generationId, ordinal, tokens, sent.Count, refused, ct)
             .ConfigureAwait(false);
         await PublishAsync(LifecycleEventTypes.CompactionFailed, runId, generationId, refused, null, ct)
             .ConfigureAwait(false);

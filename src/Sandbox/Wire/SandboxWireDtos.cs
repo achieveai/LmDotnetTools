@@ -352,7 +352,11 @@ internal sealed record CreateOperationRequestDto(
     [property: JsonPropertyName("cwd")] OperationCwdDto? Cwd,
     [property: JsonPropertyName("timeout_secs")] long? TimeoutSecs,
     [property: JsonPropertyName("max_output_bytes")] long? MaxOutputBytes
-);
+)
+{
+    [JsonPropertyName("start_token")]
+    public Guid? StartToken { get; init; }
+}
 
 /// Workspace mount-relative references to an operation's captured stdout/stderr, downloadable through
 /// the files API once the operation is terminal.

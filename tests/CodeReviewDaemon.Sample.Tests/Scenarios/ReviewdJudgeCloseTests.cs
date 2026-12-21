@@ -348,6 +348,135 @@ public sealed class ReviewdJudgeCloseTests
             );
     }
 
+    // Main's KnowledgeBase/ folders as the two live stores hold them: a repo's folder in its own case or lowercase, and
+    // MCQdbDEV beside mcqdbdev, which collide in a Windows checkout.
+    private static readonly string[] CaseScopes =
+    [
+        "LmDotnetTools",
+        "MCQdbDEV",
+        "agentworkbench",
+        "developers",
+        "mcqdbdev",
+        "system",
+    ];
+
+    // The judge names a scope in its repo's own case (AgentWorkBench, MCQdbDEV). Close files it into main's folder of
+    // exactly that name, else main's folder of that name in another case (the slug one of case variants), and a scope
+    // main lacks lowercased.
+    [Theory]
+    [InlineData("KnowledgeBase/AgentWorkBench/new.md", "KnowledgeBase/agentworkbench/new.md")]
+    [InlineData("KnowledgeBase/lmdotnettools/new.md", "KnowledgeBase/LmDotnetTools/new.md")]
+    [InlineData("KnowledgeBase/LmDotnetTools/new.md", "KnowledgeBase/LmDotnetTools/new.md")]
+    [InlineData("KnowledgeBase/MCQdbDEV/new.md", "KnowledgeBase/MCQdbDEV/new.md")]
+    [InlineData("KnowledgeBase/mcqdbdev/new.md", "KnowledgeBase/mcqdbdev/new.md")]
+    [InlineData("KnowledgeBase/McqDbDev/new.md", "KnowledgeBase/mcqdbdev/new.md")]
+    [InlineData("KnowledgeBase/NewRepo/new.md", "KnowledgeBase/newrepo/new.md")]
+    [InlineData("KnowledgeBase/developers/new.md", null)]
+    [InlineData("KnowledgeBase/Developers/new.md", null)]
+    [InlineData("KnowledgeBase/DEVELOPERS/new.md", null)]
+    [InlineData("KnowledgeBase/New_Repo/new.md", null)]
+    [InlineData("KnowledgeBase/../new.md", null)]
+    [InlineData("KnowledgeBase/AgentWorkBench/x/new.md", null)]
+    [InlineData("KnowledgeBase/AgentWorkBench/New.md", null)]
+    [InlineData("KnowledgeBase/AgentWorkBench/new.txt", null)]
+    public void Close_compose_files_a_scope_into_mains_folder_of_that_name_whatever_its_case(
+        string target,
+        string? filed
+    )
+    {
+        var judgment = Judgment([Lesson("nova-5776213-case", "write-now", target, op: "create")], []);
+
+        var plan = JudgeClose.Compose(
+            judgment,
+            "Nova",
+            "5776213",
+            "2026-12-16",
+            _ => null,
+            knowledgeScopes: CaseScopes
+        );
+
+        if (filed is null)
+        {
+            plan.Writes.Should().BeEmpty();
+            plan.NotFiled.Should().Equal($"nova-5776213-case: bad target {target}");
+            return;
+        }
+        plan.NotFiled.Should().BeEmpty();
+        plan.Writes.Keys.Should().BeEquivalentTo(["KnowledgeBase/_toc.md", filed]);
+        plan.Writes["KnowledgeBase/_toc.md"]
+            .Should()
+            .Contain($"## {filed.Split('/')[1]}\n\n- [Title nova-5776213-case]({filed["KnowledgeBase/".Length..]})");
+    }
+
+    // An update names main's entry in the judge's case: it appends to the entry, never creates a second one beside it.
+    [Fact]
+    public void Close_compose_appends_an_update_named_in_another_case_to_mains_entry()
+    {
+        const string Entry = "KnowledgeBase/agentworkbench/runner-cwd.md";
+        var onMain = new Dictionary<string, string>
+        {
+            [Entry] =
+                "---\ntitle: Runner cwd\ntags: [awb]\nscope: AgentWorkBench\nsourcePrs: [12]\nupdated: 2026-01-01\n---\n\nOld body.\n",
+        };
+        var judgment = Judgment(
+            [Lesson("agentworkbench-77-cwd", "write-now", "KnowledgeBase/AgentWorkBench/runner-cwd.md")],
+            []
+        );
+
+        var plan = JudgeClose.Compose(
+            judgment,
+            "AgentWorkBench",
+            "77",
+            "2026-12-16",
+            onMain.GetValueOrDefault,
+            knowledgeScopes: CaseScopes
+        );
+
+        plan.NotFiled.Should().BeEmpty();
+        plan.Writes.Keys.Should().Equal([Entry], "an appended entry keeps its toc link");
+        plan.Writes[Entry]
+            .Should()
+            .StartWith("---\ntitle: Runner cwd\n")
+            .And.Contain("\nsourcePrs: [12, 77]\n")
+            .And.Contain("Old body.")
+            .And.Contain("<!-- judge-lesson agentworkbench-77-cwd -->");
+        plan.Added.Should().ContainSingle().Which.Text.Should().EndWith($"appended {Entry}");
+    }
+
+    // Main holds MCQdbDEV beside mcqdbdev. An update naming MCQdbDEV/runner-cwd.md exactly appends to that entry, with
+    // or without a lowercase entry of the same name, which stays as it is.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Close_compose_appends_an_exact_update_to_the_folder_it_names_beside_a_case_variant(bool lowercaseTwin)
+    {
+        const string Upper = "KnowledgeBase/MCQdbDEV/runner-cwd.md";
+        const string Lower = "KnowledgeBase/mcqdbdev/runner-cwd.md";
+        static string Entry(string body) =>
+            $"---\ntitle: Runner cwd\ntags: [mcq]\nscope: MCQdbDEV\nsourcePrs: [12]\nupdated: 2026-01-01\n---\n\n{body}\n";
+        var onMain = new Dictionary<string, string> { [Upper] = Entry("Upper body.") };
+        if (lowercaseTwin)
+            onMain[Lower] = Entry("Lower body.");
+        var judgment = Judgment([Lesson("mcqdbdev-77-cwd", "write-now", Upper)], []);
+
+        var plan = JudgeClose.Compose(
+            judgment,
+            "MCQdbDEV",
+            "77",
+            "2026-12-16",
+            onMain.GetValueOrDefault,
+            knowledgeScopes: CaseScopes
+        );
+
+        plan.NotFiled.Should().BeEmpty();
+        plan.Writes.Keys.Should().Equal([Upper], "the entry it names exists, so nothing else is created or listed");
+        plan.Writes[Upper]
+            .Should()
+            .Contain("Upper body.")
+            .And.NotContain("Lower body.")
+            .And.Contain("<!-- judge-lesson mcqdbdev-77-cwd -->");
+    }
+
     private static JsonObject Habit(string kind, string plain = "Closed the null-check thread with no reply.") =>
         new()
         {
@@ -863,6 +992,13 @@ public sealed class ReviewdJudgeCloseTests
         matched.Skip(secrets.Length).Should().AllBeEquivalentTo(false, "these are not secrets");
     }
 
+    // Stands in for a private key's material: base64 enough to count (40+), not a key.
+    private const string KeyBody = "MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgO";
+
+    // A test of bad key input, as MCQdbDEV !11529 has: a PEM header whose body is too short to be a key.
+    private const string FakeKeyFixture =
+        "TempFile(\"-----BEGIN RSA PRIVATE KEY-----\\nnot base64!\\n-----END RSA PRIVATE KEY-----\\n\");";
+
     // Every credential shape the README lists.
     private static readonly string[] ListedSecretShapes =
     [
@@ -875,7 +1011,7 @@ public sealed class ReviewdJudgeCloseTests
         "SharedAccessSignature=sv=2022",
         "sig=abcdefghijklmnopqrstuvwxyz",
         "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
-        "-----BEGIN RSA PRIVATE KEY-----",
+        "-----BEGIN RSA PRIVATE KEY-----\n" + KeyBody,
         "the app secret Xyz7Q~abcdefghijklmnopqrstuvwxyz012345 leaked",
         "password = \"Sup3rS3cret99\"",
         "\"password\": \"Sup3rS3cret99\"",
@@ -907,6 +1043,8 @@ public sealed class ReviewdJudgeCloseTests
             "Authorization: Basic <base64 of user:pat>",
             "Authorization: Bearer $TOKEN",
             "Authorization: Basic authentication is disabled",
+            FakeKeyFixture,
+            "-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----",
             "Authorization: <redacted>",
             "Authorization: $AUTH_HEADER",
             "\"authorization\": \"required\"",
@@ -1020,7 +1158,9 @@ public sealed class ReviewdJudgeCloseTests
 
         var refusals = await ReviewdJudgeTests.SandboxAsync(
             python!,
-            "[sandbox.redact_file('a.md', '-----BEGIN RSA PRIVATE KEY-----', '')[2],"
+            "[sandbox.redact_file('a.md', '-----BEGIN RSA PRIVATE KEY-----\\n"
+                + KeyBody
+                + "', '')[2],"
                 + " sandbox.redact_file('a.md', 'Authorization: Bearer\\nabcdefghijklmnopqrstuvwxyz0123', '')[2],"
                 + " sandbox.redact_file('a.json', '{\"p\": \"password=Sup3rS3cret99\"}', '')[2],"
                 + " setattr(sandbox, 'redact_secrets', lambda *a, **k: ('{', 1)),"
@@ -1037,6 +1177,57 @@ public sealed class ReviewdJudgeCloseTests
                 "[\"a.md holds a private key\",\"a.md matches a credential pattern across lines\",null,null,"
                     + "\"a.json would not stay valid JSON once redacted\",null,"
                     + "\"notes.md would not stay valid JSON once redacted\"]"
+            );
+    }
+
+    // A private key's PEM header whose text up to its END marker is too short to hold a key (a test of bad key input, a
+    // placeholder) is no secret: close files it as written, and the judge-input scan passes it once JSON-serialized.
+    // Everything else with a header still refuses the close and trips that scan: a header with no END, a body on the
+    // next line, wrapped into short lines, built from Environment.NewLine pieces, beside a diff's removed placeholder,
+    // an OpenSSH or encrypted key, and a header added above a body main already has.
+    [SkippableFact]
+    public async Task Redact_file_files_a_private_key_header_too_short_to_be_a_key()
+    {
+        var python = await ReviewdSummaryReplyTests.FindPythonAsync();
+        Skip.If(python is null, "no python3 on PATH");
+        const string Header = "-----BEGIN PRIVATE KEY-----";
+        const string End = "-----END PRIVATE KEY-----";
+        string[] fake = ["+    " + FakeKeyFixture + "\n", Header + "\n...\n" + End + "\n"];
+        string[] real =
+        [
+            Header,
+            "+" + Header + "\n+" + KeyBody + "\n+" + End + "\n",
+            Header + "\n" + string.Join("\n", KeyBody.Chunk(8).Select(c => new string(c))) + "\n" + End + "\n",
+            "\"" + Header + "\" + Environment.NewLine + \"" + KeyBody + "\" + Environment.NewLine + \"" + End + "\"",
+            " " + Header + "\n-...\n+" + KeyBody + "\n " + End + "\n",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB\n",
+            "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n",
+        ];
+        // Main already has the body; this close adds only the header above it.
+        string mainBody = KeyBody + "\n" + End + "\n";
+
+        var results = await ReviewdJudgeTests.SandboxAsync(
+            python!,
+            "[[list(sandbox.redact_file('t.cs', s, '')), bool(sandbox.SECRET_PATTERN.search(json.dumps({'k': s})))]"
+                + " for s in data[:-1]] + [list(sandbox.redact_file('k.pem', '"
+                + Header
+                + "\\n' + data[-1], data[-1]))]",
+            new JsonArray([.. fake.Concat(real).Append(mainBody).Select(s => (JsonNode)s)])
+        );
+
+        results
+            .AsArray()
+            .Select(r => r!.ToJsonString())
+            .Should()
+            .Equal(
+                [
+                    .. fake.Select(s => new JsonArray(new JsonArray(s, 0, null), false).ToJsonString()),
+                    .. real.Select(_ =>
+                        new JsonArray(new JsonArray(null, 0, "t.cs holds a private key"), true).ToJsonString()
+                    ),
+                    new JsonArray(null, 0, "k.pem holds a private key").ToJsonString(),
+                ],
+                "a short fixture is filed and passes the input scan; a key, or a header over main's body, is refused"
             );
     }
 
@@ -1166,9 +1357,7 @@ public sealed class ReviewdJudgeCloseTests
 
         var prepared = await phase("close-prepare", universe.PrepareArgs(3), default);
         var args = universe.CommitArgs(prepared, push: true);
-        var scratch = prepared["scratch"]!.GetValue<string>();
-        File.AppendAllText(Path.Combine(universe.Store, scratch, "tree", Entry), "\n- FAKE1234567890\n");
-        args["files"]!.AsArray().Add(new JsonObject { ["path"] = Entry, ["source"] = $"{scratch}/tree/{Entry}" });
+        universe.AppendOnMain(prepared, args, Entry, "\n- FAKE1234567890\n");
         var closed = await phase("close-commit", args, default);
 
         closed["status"]!.GetValue<string>().Should().Be("closed");
@@ -1177,6 +1366,34 @@ public sealed class ReviewdJudgeCloseTests
             .Git(universe.Origin, "show", $"main:{Entry}")
             .Should()
             .Be("The connection string ends with AccountKey=\n- **REDACTED**");
+        universe.AssertClean(pushed: closed["commit"]!.GetValue<string>());
+    }
+
+    // Close writes each file to a numbered scratch file, never one named like its git path, so it must hash it with
+    // that path's attributes, as git add would: a store marking *.md as text files a CRLF ledger with an LF line
+    // appended as LF only. core.autocrlf is off, as in the live stores, so only the attribute converts.
+    [SkippableFact]
+    public async Task Close_commit_hashes_a_written_file_with_its_git_paths_attributes()
+    {
+        Skip.If(await ReviewdSummaryReplyTests.FindPythonAsync() is not "python3", "no python3 on PATH");
+        using var universe = Universe.Create();
+        const string Ledger = "Improvements/nova/process.md";
+        universe.CommitOnMainInIndexOnly((Ledger, "# Ledger\r\n\r\n- old line\r\n"));
+        universe.Git(universe.Store, "config", "core.autocrlf", "false");
+        File.WriteAllText(Path.Combine(universe.Store, ".git", "info", "attributes"), "*.md text\n");
+        universe.Rebaseline();
+        var phase = JudgeClose.Local(universe.Store);
+
+        var prepared = await phase("close-prepare", universe.PrepareArgs(3), default);
+        var args = universe.CommitArgs(prepared, push: true);
+        universe.AppendOnMain(prepared, args, Ledger, "- new line\n");
+        var closed = await phase("close-commit", args, default);
+
+        closed["status"]!.GetValue<string>().Should().Be("closed");
+        universe
+            .Git(universe.Origin, "show", $"main:{Ledger}")
+            .Should()
+            .Be("# Ledger\n\n- old line\n- new line", "the ledger's blob is LF only");
         universe.AssertClean(pushed: closed["commit"]!.GetValue<string>());
     }
 
@@ -1343,7 +1560,7 @@ public sealed class ReviewdJudgeCloseTests
         Skip.If(await ReviewdSummaryReplyTests.FindPythonAsync() is not "python3", "no python3 on PATH");
         using var universe = Universe.Create();
         // Git for Windows' defaults, and a store that marks files as text: close composes against main's bytes, so the
-        // scratch tree must not get CRLF.
+        // files prepare hands over must not get CRLF.
         universe.Git(universe.Store, "config", "core.autocrlf", "true");
         universe.Git(universe.Store, "config", "core.eol", "crlf");
         File.WriteAllText(Path.Combine(universe.Store, ".git", "info", "attributes"), "* text\n");
@@ -1354,8 +1571,7 @@ public sealed class ReviewdJudgeCloseTests
         prepared["status"]!.GetValue<string>().Should().Be("ready");
         prepared["main"]!.GetValue<string>().Should().Be(universe.Main);
         prepared["overridden"]!.AsArray().Select(p => p!.GetValue<string>()).Should().Equal("PRs/x/review.md");
-        var scratch = Path.Combine(universe.Store, prepared["scratch"]!.GetValue<string>());
-        File.ReadAllText(Path.Combine(scratch, "tree/KnowledgeBase/system/a.md")).Should().Be("main entry\n");
+        JudgeClose.OnMain(universe.Store, prepared).Read("KnowledgeBase/system/a.md").Should().Be("main entry\n");
         var closed = await phase("close-commit", universe.CommitArgs(prepared, push: true), default);
 
         closed["status"]!.GetValue<string>().Should().Be("closed");
@@ -1583,7 +1799,7 @@ public sealed class ReviewdJudgeCloseTests
     }
 
     // A second close of one author's PR appends to the habits file an earlier close left on main: prepare puts main's
-    // DeveloperLearnings in the scratch tree compose reads, or the write would replace the file and drop the earlier
+    // DeveloperLearnings in the files compose reads, or the write would replace the file and drop the earlier
     // PR's sections.
     [SkippableFact]
     public async Task Close_prepare_lets_a_second_close_append_to_the_authors_habits_on_main()
@@ -1601,13 +1817,12 @@ public sealed class ReviewdJudgeCloseTests
         var phase = JudgeClose.Local(universe.Store);
 
         var prepared = await phase("close-prepare", universe.PrepareArgs(3), default);
-        var tree = Path.Combine(universe.Store, prepared["scratch"]!.GetValue<string>(), "tree");
         var plan = JudgeClose.Compose(
             judgment,
             "Nova",
             "5776213",
             "2026-10-28",
-            p => File.Exists(Path.Combine(tree, p)) ? File.ReadAllText(Path.Combine(tree, p)) : null,
+            JudgeClose.OnMain(universe.Store, prepared).Read,
             "jane.doe@contoso.com"
         );
 
@@ -2094,9 +2309,7 @@ public sealed class ReviewdJudgeCloseTests
 
         var prepared = await phase("close-prepare", universe.PrepareArgs(3), default);
         var args = universe.CommitArgs(prepared, push: false);
-        var scratch = prepared["scratch"]!.GetValue<string>();
-        File.AppendAllText(Path.Combine(universe.Store, scratch, "tree", Entry), "\n\nA clean appended lesson.\n");
-        args["files"]!.AsArray().Add(new JsonObject { ["path"] = Entry, ["source"] = $"{scratch}/tree/{Entry}" });
+        universe.AppendOnMain(prepared, args, Entry, "\n\nA clean appended lesson.\n");
         var planned = await phase("close-commit", args, default);
 
         planned["status"]!.GetValue<string>().Should().Be("planned", "the token-like text was already on main");
@@ -2204,12 +2417,31 @@ public sealed class ReviewdJudgeCloseTests
         universe.AssertClean(pushed: closed["commit"]!.GetValue<string>());
     }
 
+    // A round file holding a test of bad key input (a PEM header over "not base64!", as MCQdbDEV !11529's diff has) is
+    // filed byte for byte with nothing redacted: the close is not refused.
+    [SkippableFact]
+    public async Task Close_commit_files_a_fake_private_key_fixture_unchanged()
+    {
+        Skip.If(await ReviewdSummaryReplyTests.FindPythonAsync() is not "python3", "no python3 on PATH");
+        using var universe = Universe.Create();
+        universe.AddToRound2("PRs/x/fixture.patch", "+    " + FakeKeyFixture);
+        var phase = JudgeClose.Local(universe.Store);
+
+        var prepared = await phase("close-prepare", universe.PrepareArgs(3), default);
+        var closed = await phase("close-commit", universe.CommitArgs(prepared, push: true), default);
+
+        closed["status"]!.GetValue<string>().Should().Be("closed");
+        closed["redacted"].Should().BeNull("a header too short to hold a key is no credential");
+        universe.Git(universe.Origin, "show", "main:PRs/x/fixture.patch").Should().Be("+    " + FakeKeyFixture);
+        universe.AssertClean(pushed: closed["commit"]!.GetValue<string>());
+    }
+
     // A private key is not redacted: close never files one, so the whole close is refused, and so is a match that
     // spans two lines, which no single line holds. A private key on the line after a marker is still refused.
     [SkippableTheory]
-    [InlineData("-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n", "holds a private key")]
+    [InlineData("-----BEGIN RSA PRIVATE KEY-----\n" + KeyBody + "\n", "holds a private key")]
     [InlineData("Authorization: Bearer\nabcdefghijklmnopqrstuvwxyz0123\n", "matches a credential pattern across lines")]
-    [InlineData("AccountKey=\n-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n", "holds a private key")]
+    [InlineData("AccountKey=\n-----BEGIN RSA PRIVATE KEY-----\n" + KeyBody + "\n", "holds a private key")]
     public async Task Close_commit_refuses_a_credential_it_cannot_redact(string text, string why)
     {
         Skip.If(await ReviewdSummaryReplyTests.FindPythonAsync() is not "python3", "no python3 on PATH");
@@ -2494,6 +2726,40 @@ public sealed class ReviewdJudgeCloseTests
         public void CommitOnMain(string path, string message)
         {
             Commit(path, message, message);
+            Git(Seed, "push", "-q", Origin, "main");
+        }
+
+        /// <summary>
+        /// Files main's <paramref name="path" /> with <paramref name="added" /> appended, as close does: the new text
+        /// goes in a numbered file in prepare's scratch, and <paramref name="args" /> lists it.
+        /// </summary>
+        public void AppendOnMain(JsonObject prepared, JsonObject args, string path, string added)
+        {
+            var scratch = prepared["scratch"]!.GetValue<string>();
+            var files = args["files"]!.AsArray();
+            var source = $"{scratch}/out/{files.Count}";
+            Directory.CreateDirectory(Path.Combine(Store, scratch, "out"));
+            File.WriteAllText(Path.Combine(Store, source), JudgeClose.OnMain(Store, prepared).Read(path) + added);
+            files.Add(new JsonObject { ["path"] = path, ["source"] = source });
+        }
+
+        /// <summary>
+        /// Commits <paramref name="files" /> on main through the seed's index alone and pushes it: folders that differ
+        /// only in case (MCQdbDEV and mcqdbdev) cannot share a Windows working tree. They are marked skip-worktree, so a
+        /// later commit's add -A keeps them. Each blob holds <paramref name="files" />' bytes as given (no filters), so
+        /// a CRLF file stays CRLF on main.
+        /// </summary>
+        public void CommitOnMainInIndexOnly(params (string Path, string Content)[] files)
+        {
+            var blob = Path.Combine(_root, "blob");
+            foreach (var (path, content) in files)
+            {
+                File.WriteAllText(blob, content);
+                var id = Git(Seed, "hash-object", "-w", "--no-filters", blob);
+                Git(Seed, "-c", "core.ignorecase=false", "update-index", "--add", "--cacheinfo", $"100644,{id},{path}");
+                Git(Seed, "-c", "core.ignorecase=false", "update-index", "--skip-worktree", "--", path);
+            }
+            Git(Seed, "commit", "-q", "-m", "case variants");
             Git(Seed, "push", "-q", Origin, "main");
         }
 

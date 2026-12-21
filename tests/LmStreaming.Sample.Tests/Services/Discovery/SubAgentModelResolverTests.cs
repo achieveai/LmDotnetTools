@@ -413,7 +413,7 @@ public sealed class SubAgentModelResolverTests
     }
 
     [Theory]
-    [InlineData(0, "mai-code-2-flash", ReasoningEffort.High)]
+    [InlineData(0, "mai-code-2-flash", ReasoningEffort.Xhigh)]
     [InlineData(1, "mai-code-2", ReasoningEffort.High)]
     [InlineData(2, "mai-code-2", ReasoningEffort.Xhigh)]
     [InlineData(3, "gpt-6.2-sol", ReasoningEffort.High)]

@@ -614,9 +614,11 @@ public sealed class CapabilityTiers : IDisposable, IAsyncDisposable
         stage.View = loaded.View;
         stage.Seeded = loaded.Seeded;
         stage.LiveViewAtStage = root.View;
+        stage.LiveAppliedRevisionAtStage = root.AppliedRevision;
         // The host lists Skill after this returns, so a successful PATCH is all the build needs to be current.
         stage.Applied = await ApplyAsync(root, _rootThreadId, rootId, loaded.View, catalog, gateway, ct)
             .ConfigureAwait(false);
+        stage.RootWritesAtStage = root.Writes;
     }
 
     /// <summary>Makes <paramref name="stage"/> the conversation's tiers; see <see cref="Stage.CommitAsync"/>.</summary>
@@ -770,6 +772,57 @@ public sealed class CapabilityTiers : IDisposable, IAsyncDisposable
         {
             _logger.LogInformation(
                 "Capabilities build discarded {RootThreadId}: the live tiers are unchanged",
+                _rootThreadId
+            );
+        }
+
+        // Gateway set = the stage tried its PATCH, so the gateway may hold the candidate tiers.
+        if (stage.Gateway is not null && !_disposed)
+        {
+            stage.Restored = RestoreLiveTiersAsync(stage);
+        }
+    }
+
+    /// <summary>
+    /// A discarded stage's PATCH left the gateway on its candidate tiers while the live <c>Skill</c> still describes the
+    /// live view: PATCHes the live view back, unless the root's gateway agent was written after the stage (a later
+    /// stage, a commit or a rotation), which is newer. Never throws; a failure is logged and the next rotation retries,
+    /// since the stage's attempt already dropped <c>AppliedRevision</c> to 0.
+    /// </summary>
+    private async Task RestoreLiveTiersAsync(Stage stage)
+    {
+        var root = RootState();
+        try
+        {
+            using var bounded = new CancellationTokenSource(ConfigureBudget);
+            await root.Gate.WaitAsync(bounded.Token).ConfigureAwait(false);
+            try
+            {
+                if (
+                    root.Writes == stage.RootWritesAtStage
+                    && _active
+                    && root.View is { } live
+                    && _gateway is { } gateway
+                    && _catalog is { } catalog
+                    && _rootGatewayAgentId is { } rootId
+                    && await ApplyAsync(root, _rootThreadId, rootId, live, catalog, gateway, bounded.Token)
+                        .ConfigureAwait(false)
+                )
+                {
+                    // Back where the stage found it: the served Skill matches the gateway only if it did then.
+                    root.AppliedRevision = stage.LiveAppliedRevisionAtStage;
+                }
+            }
+            finally
+            {
+                _ = root.Gate.Release();
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "Capabilities discarded build could not restore the live tiers {ThreadId}",
                 _rootThreadId
             );
         }
@@ -1616,6 +1669,7 @@ public sealed class CapabilityTiers : IDisposable, IAsyncDisposable
     )
     {
         agent.AppliedRevision = 0;
+        agent.Writes++;
         try
         {
             // An empty or invalid id would reach the DEFAULT agent, shared by every conversation.
@@ -2893,6 +2947,9 @@ public sealed class CapabilityTiers : IDisposable, IAsyncDisposable
         /// <summary>The view revision the gateway and the served contract both match; 0 = none yet.</summary>
         public int AppliedRevision { get; set; }
 
+        /// <summary>PATCHes attempted for this agent, under its gate; a discarded stage restores only while unchanged.</summary>
+        public int Writes { get; set; }
+
         /// <summary>The agent's <c>Skill</c> tool, once the host attached it for this build.</summary>
         public SkillSlot? Skill { get; set; }
 
@@ -3241,6 +3298,15 @@ public sealed class CapabilityTiers : IDisposable, IAsyncDisposable
 
         /// <summary>The root's live view when this stage read the store; another one at commit means a rotation ran.</summary>
         internal AgentView? LiveViewAtStage { get; set; }
+
+        /// <summary>The root's <c>AppliedRevision</c> before this stage's PATCH reset it; a discard restores it.</summary>
+        internal int LiveAppliedRevisionAtStage { get; set; }
+
+        /// <summary>The root's <see cref="AgentState.Writes"/> after this stage's PATCH.</summary>
+        internal int RootWritesAtStage { get; set; }
+
+        /// <summary>The discard's restore of the live tiers on the gateway; completed when there was none.</summary>
+        internal Task Restored { get; set; } = Task.CompletedTask;
 
         internal SkillSlot? Skill { get; private set; }
 

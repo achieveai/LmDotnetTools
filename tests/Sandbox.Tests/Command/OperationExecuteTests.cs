@@ -112,7 +112,9 @@ public sealed class OperationExecuteTests
             }
         );
         var submit = handler.Requests.Single(r => r.Method == HttpMethod.Post);
+        submit.Uri.AbsolutePath.Should().Be("/api/v1/sandboxes/session/operations");
         using var body = JsonDocument.Parse(submit.Body!);
+        body.RootElement.TryGetProperty("start_token", out _).Should().BeFalse();
         body.RootElement.GetProperty("env").GetProperty("PATH").GetString().Should().Be("/usr/local/bin");
         body.RootElement.GetProperty("max_output_bytes").GetInt64().Should().Be(11_188_908);
         body.RootElement.GetProperty("timeout_secs").GetInt64().Should().Be(15);

@@ -119,6 +119,52 @@ public sealed class ReviewdJudgeCloseRunTests : IDisposable
         phases.Calls.Should().BeEmpty();
     }
 
+    // A receipt written before judge-outputs listed only the judgment's two files can name a note the judge left in
+    // its dir: close checks and files judgment.json and judgment.md, never the note.
+    [Fact]
+    public async Task Close_files_only_the_judgments_own_two_files()
+    {
+        var receipt = Judged(Store, ReviewDir, 4);
+        File.WriteAllText(Path.Combine(Store, ReviewDir, "judgment-4", "notes.md"), "scratch");
+        receipt["outputs"]!.AsArray().Add(new JsonObject { ["path"] = "notes.md", ["sha256"] = Sha("scratch") });
+        Save((4, receipt));
+        var phases = new Phases(Store);
+
+        var (exit, _, _) = await Close(phases);
+
+        exit.Should().Be(0);
+        phases.CommitPaths.Should().Contain($"{ReviewDir}/judgment-4/judgment.json");
+        phases.CommitPaths.Should().Contain($"{ReviewDir}/judgment-4/judgment.md");
+        phases.CommitPaths.Should().NotContain($"{ReviewDir}/judgment-4/notes.md");
+    }
+
+    // A judgment.md that is a link would file its target (any workspace file) into the review store, even with the
+    // receipt's hash, since the hash was read through the link: close refuses it before anything runs.
+    [SkippableFact]
+    public async Task Close_refuses_a_judge_output_that_is_a_link()
+    {
+        var receipt = Judged(Store, ReviewDir, 4);
+        var md = Path.Combine(Store, ReviewDir, "judgment-4", "judgment.md");
+        var target = Path.Combine(Store, "elsewhere.md");
+        File.Move(md, target);
+        try
+        {
+            File.CreateSymbolicLink(md, target);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Skip.If(true, $"this account cannot create a symbolic link: {e.Message}");
+        }
+        Save((4, receipt));
+        var phases = new Phases(Store);
+
+        var (exit, _, err) = await Close(phases);
+
+        exit.Should().Be(1);
+        err.Should().Contain($"refused: {ReviewDir}/judgment-4/judgment.md is a link, not a regular file.");
+        phases.Calls.Should().BeEmpty();
+    }
+
     [Fact]
     public async Task The_files_prepare_kept_off_main_are_listed_by_round_in_the_CLOSING_md_close_commits()
     {
@@ -672,6 +718,93 @@ public sealed class ReviewdJudgeCloseRunTests : IDisposable
                 .Equal(universe.Main, universe.Round1, universe.Round2);
     }
 
+    // The judge names scopes in its repos' own case. Main holds MCQdbDEV beside mcqdbdev, as the ADO store does (they go
+    // in through the index: no Windows checkout holds both), and LmDotnetTools. Through the CLI, a real prepare and a
+    // push, each lesson lands at one exact git path: close reads main's entries by git path, never through a checkout
+    // of main's paths, where an uppercase-only entry answers for its lowercase name and the two twins are one file.
+    [SkippableFact]
+    public async Task Close_files_each_lesson_at_mains_exact_git_path_beside_case_variant_folders()
+    {
+        Skip.If(await ReviewdSummaryReplyTests.FindPythonAsync() is not "python3", "no python3 on PATH");
+        using var universe = ReviewdJudgeCloseTests.Universe.Create();
+        static string Entry(string body) =>
+            $"---\ntitle: E\ntags: [mcq]\nscope: X\nsourcePrs: [1]\nupdated: 2026-01-01\n---\n\n{body}\n";
+        universe.CommitOnMainInIndexOnly(
+            ("KnowledgeBase/LmDotnetTools/c.md", Entry("Mixed.")),
+            ("KnowledgeBase/MCQdbDEV/upper-only.md", Entry("Upper only.")),
+            ("KnowledgeBase/MCQdbDEV/twin.md", Entry("Upper twin.")),
+            ("KnowledgeBase/mcqdbdev/twin.md", Entry("Lower twin."))
+        );
+        Dictionary<string, string> Blobs() =>
+            universe
+                .Git(universe.Origin, "ls-tree", "-r", "main", "KnowledgeBase/")
+                .Split('\n')
+                .Select(l => l.Split('\t'))
+                .ToDictionary(e => e[1], e => e[0].Split(' ')[2], StringComparer.Ordinal);
+        string OnMain(string path) => universe.Git(universe.Origin, "show", $"main:{path}");
+        var before = Blobs();
+        var rounds = new JsonArray(
+            new JsonObject { ["branch"] = "review/x", ["tip"] = universe.Round1 },
+            new JsonObject { ["branch"] = "review/x-2e69ca4b", ["tip"] = universe.Round2 }
+        );
+        var knowledge = new JsonArray(
+            ReviewdJudgeCloseTests.Lesson("x-1-mixed", "write-now", "KnowledgeBase/lmdotnettools/new.md", op: "create"),
+            ReviewdJudgeCloseTests.Lesson("x-1-upper", "write-now", "KnowledgeBase/McqDbDev/upper-only.md"),
+            ReviewdJudgeCloseTests.Lesson("x-1-twin", "write-now", "KnowledgeBase/MCQdbDEV/twin.md")
+        );
+        Save("Org/Proj/X", "1", (3, Judged(universe.Store, "PRs/x", 3, rounds, pr: "1", knowledge: knowledge)));
+        universe.Rebaseline();
+        string[] args =
+        [
+            "judge",
+            "close",
+            "--repo",
+            "Org/Proj/X",
+            "--pr",
+            "1",
+            "--db",
+            Db,
+            "--store",
+            universe.Store,
+            "--remote",
+            universe.Origin,
+            "--judgment",
+            "3",
+            "--execute",
+        ];
+
+        var (exit, output, err) = await Captured(() => JudgeClose.RunAsync(CliOptions.Parse(args), default, null));
+
+        exit.Should().Be(0, err);
+        output.Should().Contain("\"notFiled\":[]");
+        var after = Blobs();
+        after
+            .Keys.Except(before.Keys)
+            .Should()
+            .BeEquivalentTo(
+                ["KnowledgeBase/LmDotnetTools/new.md", "KnowledgeBase/_toc.md", "KnowledgeBase/mcqdbdev/upper-only.md"],
+                "no lowercase lmdotnettools/ is started"
+            );
+        foreach (var kept in new[] { "KnowledgeBase/MCQdbDEV/upper-only.md", "KnowledgeBase/mcqdbdev/twin.md" })
+            after[kept].Should().Be(before[kept], $"{kept} is not the path any lesson names");
+        OnMain("KnowledgeBase/LmDotnetTools/new.md").Should().Contain("<!-- judge-lesson x-1-mixed -->");
+        OnMain("KnowledgeBase/mcqdbdev/upper-only.md")
+            .Should()
+            .Contain("<!-- judge-lesson x-1-upper -->")
+            .And.NotContain("Upper only.", "main has no mcqdbdev/upper-only.md to append to");
+        OnMain("KnowledgeBase/MCQdbDEV/twin.md")
+            .Should()
+            .Contain("Upper twin.")
+            .And.NotContain("Lower twin.")
+            .And.Contain("<!-- judge-lesson x-1-twin -->");
+        OnMain("KnowledgeBase/_toc.md")
+            .Should()
+            .Contain("## mcqdbdev\n\n- [Title x-1-upper](mcqdbdev/upper-only.md)")
+            .And.Contain("## LmDotnetTools\n\n- [Title x-1-mixed](LmDotnetTools/new.md)")
+            .And.NotContain("twin.md", "an appended entry gets no new link");
+        universe.AssertClean(pushed: universe.Git(universe.Origin, "rev-parse", "main"), pruned: true);
+    }
+
     // ---- fixture
 
     /// <summary>Writes judgment <paramref name="n" />'s files under <paramref name="store" /> and returns its receipt.</summary>
@@ -813,6 +946,9 @@ public sealed class ReviewdJudgeCloseRunTests : IDisposable
         /// <summary>The CLOSING.md close handed to the last close-commit.</summary>
         public string? Closing { get; private set; }
 
+        /// <summary>The paths close handed to the last close-commit to file.</summary>
+        public List<string>? CommitPaths { get; private set; }
+
         /// <summary>The user's Ctrl+C: "ready-then-cancelled" and the cancel commits fire it.</summary>
         public CancellationTokenSource? Cancel { get; init; }
 
@@ -822,6 +958,8 @@ public sealed class ReviewdJudgeCloseRunTests : IDisposable
             var main = new string('m', 40);
             if (name == "close-commit" && args["fromStore"] is JsonArray fromStore)
                 CommitFromStore = [.. fromStore.Select(b => b!.GetValue<string>())];
+            if (name == "close-commit" && args["files"] is JsonArray listed)
+                CommitPaths = [.. listed.Select(f => f!["path"]!.GetValue<string>())];
             if (name == "close-commit" && args["files"] is JsonArray files)
                 Closing = File.ReadAllText(
                     Path.Combine(
@@ -942,12 +1080,13 @@ public sealed class ReviewdJudgeCloseRunTests : IDisposable
                     ? new JsonObject { ["status"] = "refused", ["reason"] = "the fake refused" }
                     : new JsonObject { ["status"] = Prepare, ["main"] = main };
             var scratch = $".scratch/reviewd-close/{args["nonce"]}";
-            Directory.CreateDirectory(Path.Combine(store, scratch, "tree"));
+            Directory.CreateDirectory(Path.Combine(store, scratch, "main"));
             var ready = new JsonObject
             {
                 ["status"] = "ready",
                 ["main"] = main,
                 ["scratch"] = scratch,
+                ["onMain"] = new JsonObject(),
                 ["overridden"] = new JsonArray(),
                 ["keptOnBranch"] = KeptOnBranch.DeepClone(),
                 ["fromStore"] = FromStore.DeepClone(),

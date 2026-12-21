@@ -423,9 +423,14 @@ public class CompactionLoopTests
         public IReadOnlyList<CompactionPayload> Decisions =>
             Publisher.Payloads<CompactionPayload>(LifecycleEventTypes.CompactionDecided);
 
-        public async Task<RunCompletedMessage> RunAsync(string text)
+        public async Task<RunCompletedMessage> RunAsync(string text) =>
+            (await RunStreamAsync(text)).OfType<RunCompletedMessage>().LastOrDefault()
+            ?? throw new InvalidOperationException("run never completed");
+
+        /// <summary>Every message <c>ExecuteRunAsync</c> delivers for the run, in order.</summary>
+        public async Task<IReadOnlyList<IMessage>> RunStreamAsync(string text)
         {
-            RunCompletedMessage? completed = null;
+            List<IMessage> delivered = [];
             await foreach (
                 var message in Loop.ExecuteRunAsync(
                     new UserInput([new TextMessage { Text = text, Role = Role.User }]),
@@ -433,13 +438,10 @@ public class CompactionLoopTests
                 )
             )
             {
-                if (message is RunCompletedMessage done)
-                {
-                    completed = done;
-                }
+                delivered.Add(message);
             }
 
-            return completed ?? throw new InvalidOperationException("run never completed");
+            return delivered;
         }
 
         public async Task<IReadOnlyList<IMessage>> StoredRowsAsync() =>
@@ -4974,6 +4976,60 @@ public class CompactionLoopTests
     }
 
     [Fact]
+    public async Task AfterAMeasuredTurn_ASetupRefusal_CountsTheOptionToolsOnce()
+    {
+        // The provider counts the first request at its setup plus 20k tokens the character estimate misses, so the next
+        // request's estimate is that measurement plus what was appended since. The measurement already holds the options'
+        // Planner; the refusal counts setup as its check did, so Planner is not added again on top.
+        const long Surplus = 20_000;
+        var logger = new CapturingLogger<MultiTurnAgentLoop>();
+        var skill = new MutableToolProvider("Skill") { Description = "" };
+        await using var h = SetupGuardHarness(
+            0,
+            CompactionMode.Compact,
+            refuseOversizedSetup: true,
+            logger,
+            script: _ =>
+            {
+                var measured = checked((int)(LoggedTokens(SetupLines(logger)[^1], "SetupTokens") + Surplus));
+                return
+                [
+                    new TextMessage { Text = "done", Role = Role.Assistant },
+                    new UsageMessage
+                    {
+                        Usage = new Usage
+                        {
+                            PromptTokens = measured,
+                            CompletionTokens = 1,
+                            TotalTokens = measured + 1,
+                        },
+                    },
+                ];
+            },
+            skill: skill,
+            optionFunctions: [OptionTool("Planner", 200_000)]
+        );
+        (await h.RunAsync("hi")).IsError.Should().BeFalse();
+
+        skill.Description = new string('s', 600_000);
+        var completed = await h.RunAsync("Build the Meta Pre-PG report");
+
+        completed.ErrorCode.Should().Be(CompactionReasons.SetupExceedsWindow, Describe(h, completed));
+        h.Agent.Requests.Should().ContainSingle("only the measured run was sent");
+        var lines = SetupLines(logger);
+        lines.Should().HaveCount(2);
+        var setup = LoggedTokens(lines[1], "SetupTokens");
+        var refused = h
+            .Publisher.Payloads<CompactionPayload>(LifecycleEventTypes.CompactionFailed)
+            .Should()
+            .ContainSingle()
+            .Subject;
+        // The refused request is its setup, the measured surplus and the two short messages appended since.
+        refused.Tokens.Should().BeInRange(setup + Surplus, setup + Surplus + 100, "setup is counted once");
+        (await h.ObservationsAsync())[^1].EstimatedInputTokens.Should().Be(refused.Tokens);
+    }
+
+    [Fact]
     public async Task ASystemPrompt_CanPushSetupOverTheLimit_OnItsOwn()
     {
         // Setup is the tool definitions and the system prompt: a small tool list does not help a prompt that fills the window.
@@ -5172,20 +5228,47 @@ public class CompactionLoopTests
     public async Task FitCheckReCut_WhoseCheckpointHookGrowsSetupOverTheLimit_KeepsTheCheckpoint_ButTheRequestIsNotSent()
     {
         // The run allows one policy cut, so its second activation is the fit check's re-cut (as in the re-cut tests
-        // below). That hook grows a tool after the setup check that follows the policy has passed.
-        var skill = new MutableToolProvider("Skill");
+        // below). That hook grows a tool after the setup check that follows the policy has passed, just past the setup
+        // limit. An 8,000-token window holds the tools: the policy cuts generation 1, generations 2 and 3 then overflow
+        // the 7,900 usable, and the re-cut leaves generation 3, small enough that the request still fits with the grown
+        // setup. Only the setup check stops it; the fit check would let it through.
+        const long WindowTokens = 8_000;
+        const long FitCeiling = WindowTokens - 100;
+        static IReadOnlyList<IMessage> Echoes(int call, params int[] sizes) =>
+            [
+                .. sizes.Select(
+                    (size, i) =>
+                        new ToolCallMessage
+                        {
+                            ToolCallId = $"fit-{call}-{i}",
+                            FunctionName = "Echo",
+                            FunctionArgs = $$"""{"size":{{size}}}""",
+                            Role = Role.Assistant,
+                        }
+                ),
+            ];
+        var logger = new CapturingLogger<MultiTurnAgentLoop>();
+        var skill = new MutableToolProvider("Skill") { Description = "" };
         var activations = 0;
         string? recutCheckpoint = null;
         var (requests, summaries) = (-1, -1);
         Harness h = null!;
         await using var _ = h = new Harness(
-            call => call <= 8 ? WideEcho(call) : EchoThenDone(0)(call),
+            call =>
+                call switch
+                {
+                    1 => Echoes(call, 6_000, 6_000, 6_000),
+                    2 => Echoes(call, 6_000, 6_000, 6_000, 6_000),
+                    3 => Echoes(call, 6_000, 2_000),
+                    _ => EchoThenDone(0)(call),
+                },
             ReCutOptions() with
             {
                 RefuseOversizedSetup = true,
             },
-            _ => 8_000,
+            _ => WindowTokens - (h?.Loop?.ToolSchemaTokens ?? 0),
             echo: SizedEcho,
+            logger: logger,
             extraProvider: skill,
             onCheckpointActivated: (activation, _) =>
             {
@@ -5196,7 +5279,9 @@ public class CompactionLoopTests
 
                 recutCheckpoint = activation.CheckpointId;
                 (requests, summaries) = (h.Agent.Requests.Count, h.Summarizer.Requests.Count);
-                skill.Description = new string('s', 200_000);
+                var line = SetupLines(logger)[^1];
+                var over = LoggedTokens(line, "SetupLimitTokens") - LoggedTokens(line, "SetupTokens") + 1;
+                skill.Description = new string('s', checked((int)(4 * over)));
                 return ValueTask.FromResult(true);
             }
         );
@@ -5205,6 +5290,13 @@ public class CompactionLoopTests
 
         completed.ErrorCode.Should().Be(CompactionReasons.SetupExceedsWindow, Describe(h, completed));
         activations.Should().Be(2);
+        var grown = SetupLines(logger)[^1];
+        LoggedTokens(grown, "SetupTokens").Should().BeGreaterThan(LoggedTokens(grown, "SetupLimitTokens"));
+        h.Publisher.Payloads<CompactionPayload>(LifecycleEventTypes.CompactionFailed)
+            .Should()
+            .ContainSingle()
+            .Which.Tokens.Should()
+            .BeLessThanOrEqualTo(FitCeiling, "the re-cut's request, grown setup included, fits the pass's ceiling");
         (await h.StateAsync())!
             .ActiveCheckpointId.Should()
             .Be(recutCheckpoint, "the re-cut's checkpoint stays applied");
@@ -5239,19 +5331,27 @@ public class CompactionLoopTests
             }
         );
 
-        var completed = await h.RunAsync("hi");
+        const string Fallback =
+            "This run reached its maximum number of tool-use turns and was stopped before the task was fully "
+            + "completed. Some work may be unfinished — please review the steps above and continue if needed.";
 
+        var delivered = (await h.RunStreamAsync("hi")).ToList();
+
+        var completedAt = delivered.FindIndex(m => m is RunCompletedMessage);
+        completedAt.Should().BeGreaterThanOrEqualTo(0, "the run completes");
+        var completed = (RunCompletedMessage)delivered[completedAt];
         executions.Should().Be(2, Describe(h, completed));
         h.Agent.Requests.Should().HaveCount(2, "the wrap-up request is not sent");
         completed.IsError.Should().BeFalse("the wrap-up falls back to its status message and the run ends normally");
+        delivered
+            .FindIndex(m => m is TextMessage { Role: Role.Assistant } text && text.Text == Fallback)
+            .Should()
+            .BeInRange(0, completedAt - 1, "the run's stream delivers the fallback before the run completes");
         (await h.StoredRowsAsync())
             .OfType<TextMessage>()
             .Last(m => m.Role == Role.Assistant)
             .Text.Should()
-            .Be(
-                "This run reached its maximum number of tool-use turns and was stopped before the task was fully "
-                    + "completed. Some work may be unfinished — please review the steps above and continue if needed."
-            );
+            .Be(Fallback);
         h.Summarizer.Requests.Should().BeEmpty();
         h.Publisher.Payloads<CompactionPayload>(LifecycleEventTypes.CompactionApplied).Should().BeEmpty();
         logger

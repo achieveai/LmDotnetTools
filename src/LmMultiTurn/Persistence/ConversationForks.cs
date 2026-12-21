@@ -425,7 +425,9 @@ public static class ConversationForks
         }
         catch (System.Text.Json.JsonException)
         {
-            return false;
+            // A result row that cannot be read (a damaged one, say) may still wait for its delayed result, and
+            // resolving it later would change a row the fork shares. Nothing else records that it settled.
+            return true;
         }
     }
 }

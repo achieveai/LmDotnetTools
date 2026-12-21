@@ -36,7 +36,18 @@ internal static class JudgeRunner
 
     // Appended to the template for a shadow review, whose comments were never posted (section 12 of the prompt).
     private const string WouldPostResource = "Reviewd.Sample.Prompts.merged-judge-would-post.md";
+
+    // Appended to the template for a GitHub PR, whose inputs and evidence are not ADO's (section 13 of the prompt).
+    private const string GithubResource = "Reviewd.Sample.Prompts.merged-judge-github.md";
     internal const string ScriptResource = "Reviewd.Sample.JudgeSandbox.py";
+
+    /// <summary>
+    ///     The <c>-c</c> program that runs a packed JudgeSandbox.py as <c>__main__</c>: it takes the packed script
+    ///     out of <c>sys.argv</c>, so the script reads its own arguments from <c>sys.argv[1:]</c> as before.
+    /// </summary>
+    internal const string ScriptLoader =
+        "import base64,sys,zlib;exec(compile(zlib.decompress(base64.b64decode(sys.argv.pop(1))),"
+        + "'JudgeSandbox.py','exec'),{'__name__':'__main__'})";
 
     // Linux limits each argv string to 128 KiB; the gateway passes argv through unchanged.
     internal const int ArgvLimitBytes = 120 * 1024;
@@ -186,8 +197,7 @@ internal static class JudgeRunner
     )
     {
         var repo = PrCommands.ParseRepo(options.Required("repo"));
-        if (repo.Provider == "github")
-            throw new ArgumentException("judge run supports Azure DevOps repositories only.");
+        var github = repo.Provider == "github";
         var pr = options.Required("pr");
         var database = options.Required("db");
         var workspace = options.Required("workspace");
@@ -247,9 +257,18 @@ internal static class JudgeRunner
                         + $"--session {session} is not one."
                 );
             }
+            if (github)
+            {
+                throw new InvalidOperationException(
+                    "Review receipt is a shadow review of a GitHub PR; judge run judges none."
+                );
+            }
             wouldPostPrompt = await ReadResourceAsync(WouldPostResource, ct);
         }
-        var judgeTemplate = wouldPostPrompt is null ? template : template.TrimEnd() + "\n\n" + wouldPostPrompt;
+        // A GitHub PR's section overrides the ADO-only parts of the template. Like the would-post section it is
+        // identified on its own, so the base template, and every ADO judgment's identity, stays the same.
+        var githubPrompt = github ? await ReadResourceAsync(GithubResource, ct) : null;
+        var judgeTemplate = JudgeTemplate(template, wouldPostPrompt, githubPrompt);
         if (
             review["repository"]?.GetValue<string>()?.Equals(repo.DisplayName, StringComparison.OrdinalIgnoreCase)
                 != true
@@ -293,6 +312,10 @@ internal static class JudgeRunner
         if (wouldPostPrompt is not null)
         {
             identity["wouldPostPromptSha256"] = Sha256Hex(wouldPostPrompt);
+        }
+        if (githubPrompt is not null)
+        {
+            identity["githubPromptSha256"] = Sha256Hex(githubPrompt);
         }
 
         // ---- what an execute does now (the resume table)
@@ -739,10 +762,13 @@ internal static class JudgeRunner
                 "judge-snapshot",
                 new JsonObject
                 {
+                    ["provider"] = repo.Provider,
                     ["org"] = repo.OrgOrOwner,
+                    ["repo"] = repo.RepoName,
                     ["pr"] = pr,
-                    ["projectId"] = ado["projectId"]!.DeepClone(),
-                    ["repositoryId"] = ado["repositoryId"]!.DeepClone(),
+                    // GitHub has neither id: its post-check reads the PR by owner, repo and number.
+                    ["projectId"] = ado["projectId"]?.DeepClone(),
+                    ["repositoryId"] = ado["repositoryId"]?.DeepClone(),
                     ["beforePath"] = ado["beforePath"]!.DeepClone(),
                     ["beforeSha256"] = ado["beforeSha256"]!.DeepClone(),
                     ["judgmentRel"] = receipt["judgmentDir"]!.DeepClone(),
@@ -1006,6 +1032,7 @@ internal static class JudgeRunner
             );
             var inputs = new JsonObject
             {
+                ["provider"] = repo.Provider,
                 ["org"] = repo.OrgOrOwner,
                 ["project"] = repo.Project,
                 ["repo"] = repo.RepoName,
@@ -1231,7 +1258,7 @@ internal static class JudgeRunner
             ),
             "ado-changed" => (
                 Action.Refuse,
-                $"judgment {n} ended ado-changed: ADO threads changed while the judge ran. Inspect ADO by hand; "
+                $"judgment {n} ended ado-changed: the PR's comments or threads changed while the judge ran. Inspect the PR by hand; "
                     + "add --rejudge only after that."
             ),
             "failed" or "failed-no-output" or "capped" => (
@@ -1242,6 +1269,25 @@ internal static class JudgeRunner
             "failed-precondition" => (Action.New, $"judgment {n} ended failed-precondition (no judge thread); {next}"),
             _ => (Action.Refuse, $"judgment {n} has unknown stage {latestStage}; inspect its receipt."),
         };
+    }
+
+    /// <summary>
+    ///     The base template with each section (would-post, GitHub) that applies appended. A blank base is refused
+    ///     first: once a section is appended the composed text is not blank, so preflight alone would start a paid
+    ///     judge with no base instructions.
+    /// </summary>
+    internal static string JudgeTemplate(string template, params string?[] sections)
+    {
+        if (string.IsNullOrWhiteSpace(template))
+            throw new InvalidOperationException("The judge prompt template is empty; nothing was started.");
+        foreach (var section in sections)
+        {
+            if (section is not null)
+            {
+                template = template.TrimEnd() + "\n\n" + section;
+            }
+        }
+        return template;
     }
 
     /// <summary>
@@ -1369,9 +1415,22 @@ internal static class JudgeRunner
     ///     retried many times carries a long attempt history) goes as <c>--args-parts=&lt;k&gt;</c> and k pieces, each
     ///     within the limit, which the script joins. Throws, before anything runs, when the argv is still too long.
     /// </summary>
+    private static string Pack(string script)
+    {
+        using var packed = new MemoryStream();
+        using (
+            var zlib = new System.IO.Compression.ZLibStream(packed, System.IO.Compression.CompressionLevel.SmallestSize)
+        )
+            zlib.Write(Encoding.UTF8.GetBytes(script));
+        return Convert.ToBase64String(packed.ToArray());
+    }
+
     internal static List<string> ScriptArgv(string script, string phase, string json, string? promptTemplate)
     {
-        List<string> argv = ["python3", "-B", "-c", script, phase];
+        // -I: the store root is the working directory and the judge can write there, so neither it (sys.path[0] for
+        // -c) nor the user's site-packages, nor a PYTHON* variable, may supply a module a phase imports. The script
+        // goes packed (zlib, base64) after ScriptLoader: as text it outgrew the one-argument limit.
+        List<string> argv = ["python3", "-I", "-B", "-c", ScriptLoader, Pack(script), phase];
         if (Encoding.UTF8.GetByteCount(json) <= ArgvLimitBytes)
             argv.Add(json);
         else
@@ -1533,6 +1592,9 @@ internal static class JudgeRunner
     internal static async Task<string> EmbeddedWouldPostPromptSha256Async(CancellationToken ct) =>
         Sha256Hex(await ReadResourceAsync(WouldPostResource, ct));
 
+    internal static async Task<string> EmbeddedGithubPromptSha256Async(CancellationToken ct) =>
+        Sha256Hex(await ReadResourceAsync(GithubResource, ct));
+
     private static void PrintOutcome(JsonObject receipt)
     {
         var compare = receipt["ado"]?["compare"];
@@ -1555,8 +1617,12 @@ internal static class JudgeRunner
         );
         if (receipt["stage"]?.GetValue<string>() == "ado-changed")
             Console.Error.WriteLine(
-                "ADO CHANGED DURING THE JUDGE RUN. Possible ADO write. Inspect the PR's threads by hand now: "
-                    + compare?.ToJsonString()
+                (
+                    receipt["repository"]?.GetValue<string>() is { } repository
+                    && PrCommands.ParseRepo(repository).Provider == "github"
+                        ? "GITHUB CHANGED DURING THE JUDGE RUN. Possible GitHub write. Inspect the PR's comments, reviews and threads by hand now: "
+                        : "ADO CHANGED DURING THE JUDGE RUN. Possible ADO write. Inspect the PR's threads by hand now: "
+                ) + compare?.ToJsonString()
             );
     }
 

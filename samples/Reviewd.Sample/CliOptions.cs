@@ -569,7 +569,7 @@ internal sealed class CliOptions
           0    completed, completed-draft, skip, or preview done
           1    failed, failed-precondition, failed-no-output, capped, refused, or still running (rerun to resume)
           2    usage error
-          3    ADO threads changed while the judge ran (inspect the PR by hand)
+          3    the PR's threads or comments changed while the judge ran (inspect the PR by hand)
           4    PR is not completed yet (nothing to judge; no judgment written)
           130  Ctrl+C (remote work may continue)
 
@@ -615,11 +615,11 @@ internal sealed class CliOptions
         --execute also pushes, never forced. It runs on the host (git through a local python3 in --store); the host's
         git credential helper does the push. It refuses a judgment whose files or inputs/packet.json changed since the
         judge. A credential-like value in the text it adds is filed as **REDACTED** (it prints the path and a count,
-        not the text); a private key is refused. It first removes its own private refs and scratch left by a close
-        that ended over an hour ago, and prints what it removed. When main moves between the fetch and the push, it
-        fetches the new main and composes again, 3 tries in all. Once main holds every round (closed now or before), it
-        deletes each round's review branch on the remote, with a lease on the round's tip: a branch that moved keeps its
-        new work. A preview only lists the branches it would delete.
+        not the text); a private key (a PEM header whose body is long enough for one) is refused. It first removes its
+        own private refs and scratch left by a close that ended over an hour ago, and prints what it removed. When main
+        moves between the fetch and the push, it fetches the new main and composes again, 3 tries in all. Once main
+        holds every round (closed now or before), it deletes each round's review branch on the remote, with a lease on
+        the round's tip: a branch that moved keeps its new work. A preview only lists the branches it would delete.
 
         judge close exit codes:
           0    preview done, closed, or already closed (main has this judgment's CLOSING.md and every round), and no
