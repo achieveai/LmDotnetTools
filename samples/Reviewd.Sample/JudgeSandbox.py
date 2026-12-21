@@ -589,6 +589,13 @@ def size_tier(files, lines):
     return "TINY"
 
 
+def round_touch(store_git, sha, review_dir):
+    """The last commit at or before sha that touches review_dir/, as [commit, ISO time]; None when none does: a review
+    branch created and never committed (live: ADO !11452, left at a store main commit), which crashed judge-inputs."""
+    touch = git(store_git, "log", "-1", "--format=%H\t%cI", sha, "--", f"{review_dir}/").stdout.strip()
+    return touch.split("\t") if touch else None
+
+
 def round_size(sg, rd):
     """A reviewed round's size from the local source store, or UNKNOWN when git cannot measure it."""
     m = rd["mergeSha"]
@@ -1096,7 +1103,10 @@ def judge_inputs():
     for name, sha, canonical in branches:
         files = [f[len(review_dir) + 1:] for f in git(store_git, "ls-tree", "-r", "--name-only", sha, "--", f"{review_dir}/").stdout.splitlines()]
         base = [os.path.basename(f) for f in files]
-        last_touch = git(store_git, "log", "-1", "--format=%H\t%cI", sha, "--", f"{review_dir}/").stdout.strip().split("\t")
+        last_touch = round_touch(store_git, sha, review_dir)
+        if last_touch is None:
+            limitations.append(f"{name}: no commit touches {review_dir}/ (a review branch never committed); not a round")
+            continue
         rd = {"branch": name, "tip": sha, "artifactCommit": last_touch[0], "artifactCommitTime": last_touch[1],
               "headSha": None, "mergeSha": None, "receiptFiles": [], "fileCount": len(files),
               "files": files[:400], "filesTruncated": len(files) > 400,

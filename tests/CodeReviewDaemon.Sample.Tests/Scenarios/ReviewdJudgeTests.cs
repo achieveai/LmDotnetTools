@@ -1619,6 +1619,26 @@ public sealed class ReviewdJudgeTests
             .Be($$"""{"round":"review/x-3","status":"UNKNOWN","reason":"merge {{missing}} not in source store"}""");
     }
 
+    // ADO !11452: a review branch left at a store main commit had no commit in its PR folder, and reading that empty
+    // log's time crashed judge-inputs (IndexError) on every tick. Such a branch is no round; the others still are.
+    [SkippableFact]
+    public async Task A_review_branch_with_no_commit_in_its_folder_is_not_a_round()
+    {
+        var python = await ReviewdSummaryReplyTests.FindPythonAsync();
+        Skip.If(python is null, "no python3 on PATH");
+        using var universe = ReviewdJudgeCloseTests.Universe.Create();
+
+        var touches = await SandboxAsync(
+            python!,
+            "[sandbox.round_touch([f'--git-dir={data[0]}'], sha, 'PRs/x') for sha in data[1]]",
+            new JsonArray(universe.Origin, new JsonArray(universe.Round1, universe.Main))
+        );
+
+        touches[0]![0]!.GetValue<string>().Should().Be(universe.Round1, "round 1's tip is its last commit in PRs/x");
+        touches[0]![1]!.GetValue<string>().Should().NotBeNullOrEmpty("the commit time orders the rounds");
+        touches[1].Should().BeNull("main never touched PRs/x, as the stray !11452 branch never did");
+    }
+
     // #1006: the archived receipt keeps the head and merge the review copied into it, and AWB#188 copied an earlier
     // round's merge. The judge measures each round's diff from its merge and finds its iteration from its head, so a
     // round takes both from the attempt record that committed it; a round no record committed keeps the receipt's.
