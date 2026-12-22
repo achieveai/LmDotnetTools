@@ -713,9 +713,12 @@ def read_receipt(read, github, revision):
         return {**receipt_part(name, read(name), github), **revision}
 
     receipt = part('publication_receipts.json')
-    continued = receipt.pop('continued_in', None) or []
+    # Only an absent field means no other files. The judge drops a receipt whose continued_in is present but not a list
+    # (JudgeSandbox primary_receipt_names), so passing a null here would archive a receipt without its comment ids.
+    continued = receipt.pop('continued_in', [])
     if not isinstance(continued, list):
-        raise ReviewError('Publication receipt continues in an unexpected file.')
+        raise ReviewError('publication_receipts.json has a continued_in that is not a list. Leave it out, or list the '
+                          'publication_receipts-<n>.json files the receipt continues in.')
     for name in continued:
         if not re.fullmatch(r'publication_receipts-\d+\.json', str(name)):
             raise ReviewError('Publication receipt continues in an unexpected file.')

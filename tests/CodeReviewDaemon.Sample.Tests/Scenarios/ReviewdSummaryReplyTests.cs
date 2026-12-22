@@ -755,16 +755,6 @@ public sealed class ReviewdSummaryReplyTests : IDisposable
             // So is a file the receipt continues in, before its comments are added to the first file's.
             Case(Linked(nested), true, "publication_receipts-2.json has no comments list (it has headSha", GitHubEntry),
             Case(Linked("null"), true, "publication_receipts-2.json has no comments list (it is not a JSON object)"),
-            // A list of files to continue in must be a list.
-            Case(
-                new JsonObject
-                {
-                    ["publication_receipts.json"] =
-                        "{\"comments\": [], \"continued_in\": \"publication_receipts-2.json\"}",
-                },
-                true,
-                "Publication receipt continues in an unexpected file."
-            ),
             // A flat entry without a key verify reads is named, by its place and the key, instead of as invalid IDs.
             Case(
                 ReceiptFile(Summary(), new JsonObject { ["id"] = 600, ["body"] = "finding" }),
@@ -816,6 +806,16 @@ public sealed class ReviewdSummaryReplyTests : IDisposable
             // An empty list still means nothing was posted.
             Case(ReceiptFile(), true, "Publication receipt must include a posted summary.")
         );
+        // The files to continue in must be a list whenever the field is there. The receipt would otherwise verify: the
+        // judge drops one whose continued_in is not a list, so a null passed here lost the archived comment ids.
+        foreach (var value in new[] { "null", "false", "0", "\"\"", "{}", "\"publication_receipts-2.json\"" })
+        {
+            var receipt = JsonNode.Parse(ReceiptText(Summary()))!.AsObject();
+            receipt["continued_in"] = JsonNode.Parse(value);
+            cases.Add(
+                Case(Primary(receipt.ToJsonString()), true, "has a continued_in that is not a list. Leave it out")
+            );
+        }
         const string Stamp = "stamp_receipt(c['files'].__getitem__, 17, 'h', 'm', c['github'])";
 
         var results = await RunAsync(
