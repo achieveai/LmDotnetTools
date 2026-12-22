@@ -787,7 +787,7 @@ public sealed class ReviewdJudgeCloseTests
             .Contain(
                 [
                     "- The review branches are deleted once main holds them; each round stays in main's history.",
-                    "- Kept off main (it keeps text files up to 1 MiB), in their round's commit: 2 files",
+                    "- Kept off main (it keeps text files up to 1 MiB, with no credential it cannot redact), in their round's commit: 2 files",
                     "  - setup-context.json (2.1 MiB, round 1 at bbbbbbbbb)",
                     "  - shot.png (binary, round 2 at ccccccccc)",
                 ],
@@ -1178,6 +1178,23 @@ public sealed class ReviewdJudgeCloseTests
                     + "\"a.json would not stay valid JSON once redacted\",null,"
                     + "\"notes.md would not stay valid JSON once redacted\"]"
             );
+    }
+
+    // JSON nested deeper than Python's stack (a close crashed on one) is filed as text: redacted, not a crash.
+    [SkippableFact]
+    public async Task Redact_file_files_JSON_nested_too_deep_to_parse_as_text()
+    {
+        var python = await ReviewdSummaryReplyTests.FindPythonAsync();
+        Skip.If(python is null, "no python3 on PATH");
+
+        var filed = await ReviewdJudgeTests.SandboxAsync(
+            python!,
+            "[(r := sandbox.redact_file('deep.json', '[' * 100000 + '\"password=Sup3rS3cret99\"' + ']' * 100000, ''))[1],"
+                + " r[2], 'Sup3rS3cret99' in r[0], len(r[0])]",
+            new JsonArray()
+        );
+
+        filed.ToJsonString().Should().Be($"[1,null,false,{200000 + "\"password=**REDACTED**\"".Length}]");
     }
 
     // A private key's PEM header whose text up to its END marker is too short to hold a key (a test of bad key input, a
@@ -2436,13 +2453,15 @@ public sealed class ReviewdJudgeCloseTests
         universe.AssertClean(pushed: closed["commit"]!.GetValue<string>());
     }
 
-    // A private key is not redacted: close never files one, so the whole close is refused, and so is a match that
-    // spans two lines, which no single line holds. A private key on the line after a marker is still refused.
+    // A private key is not redacted: close never files one, and no single line holds a match that spans two. A round
+    // file with either stays off main in its round's commit, as a large one does, and the rest closes: in December 14
+    // closes were refused whole for a test fixture's key or a vendored file in a review's scratch copy of the source.
+    // A private key on the line after a marker is still one.
     [SkippableTheory]
     [InlineData("-----BEGIN RSA PRIVATE KEY-----\n" + KeyBody + "\n", "holds a private key")]
     [InlineData("Authorization: Bearer\nabcdefghijklmnopqrstuvwxyz0123\n", "matches a credential pattern across lines")]
     [InlineData("AccountKey=\n-----BEGIN RSA PRIVATE KEY-----\n" + KeyBody + "\n", "holds a private key")]
-    public async Task Close_commit_refuses_a_credential_it_cannot_redact(string text, string why)
+    public async Task Close_leaves_a_round_file_with_a_credential_it_cannot_redact_off_main(string text, string why)
     {
         Skip.If(await ReviewdSummaryReplyTests.FindPythonAsync() is not "python3", "no python3 on PATH");
         using var universe = Universe.Create();
@@ -2450,10 +2469,43 @@ public sealed class ReviewdJudgeCloseTests
         var phase = JudgeClose.Local(universe.Store);
 
         var prepared = await phase("close-prepare", universe.PrepareArgs(3), default);
-        var refused = await phase("close-commit", universe.CommitArgs(prepared, push: true), default);
+
+        prepared["keptOnBranch"]!
+            .AsArray()
+            .Select(f => $"{f!["path"]} {f["kind"]} {f["branch"]}")
+            .Should()
+            .Equal($"PRs/x/leak.md {why} review/x-2e69ca4b");
+        var closed = await phase("close-commit", universe.CommitArgs(prepared, push: true), default);
+
+        closed["status"]!.GetValue<string>().Should().Be("closed");
+        var commit = closed["commit"]!.GetValue<string>();
+        universe
+            .Git(universe.Origin, "ls-tree", "--name-only", $"{commit}:PRs/x")
+            .Split('\n')
+            .Should()
+            .Equal("CLOSING.md", "r1.md", "r2.md", "review.md");
+        universe.AssertClean(pushed: commit);
+    }
+
+    // The judge's own files are filed whole or not at all: one close cannot redact refuses the close.
+    [SkippableFact]
+    public async Task Close_commit_refuses_a_judge_written_file_with_a_credential_it_cannot_redact()
+    {
+        Skip.If(await ReviewdSummaryReplyTests.FindPythonAsync() is not "python3", "no python3 on PATH");
+        using var universe = Universe.Create();
+        const string Written = "PRs/x/judgment-3/judgment.md";
+        Directory.CreateDirectory(Path.Combine(universe.Store, "PRs/x/judgment-3"));
+        File.WriteAllText(Path.Combine(universe.Store, Written), "-----BEGIN RSA PRIVATE KEY-----\n" + KeyBody + "\n");
+        universe.Rebaseline();
+        var phase = JudgeClose.Local(universe.Store);
+
+        var prepared = await phase("close-prepare", universe.PrepareArgs(3), default);
+        var args = universe.CommitArgs(prepared, push: true);
+        args["files"]!.AsArray().Add(new JsonObject { ["path"] = Written, ["source"] = Written });
+        var refused = await phase("close-commit", args, default);
 
         refused["status"]!.GetValue<string>().Should().Be("refused");
-        refused["reason"]!.GetValue<string>().Should().Be($"PRs/x/leak.md {why}; nothing was committed");
+        refused["reason"]!.GetValue<string>().Should().Be($"{Written} holds a private key; nothing was committed");
         universe.Git(universe.Origin, "rev-parse", "main").Should().Be(universe.Main);
         universe.AssertClean();
     }

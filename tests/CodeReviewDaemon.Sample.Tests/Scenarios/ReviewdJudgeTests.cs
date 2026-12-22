@@ -1575,6 +1575,70 @@ public sealed class ReviewdJudgeTests
         return (digests["threads"]!.GetValue<string>(), digests["summary"]!.GetValue<string>());
     }
 
+    // Close checks each round's tip against the remote. Four PRs whose remote branches were rewritten on 10-26 were
+    // judged from the stale local ones, which close refused as moved. A local branch that lacks its remote copy gives way
+    // to it; one that holds it has work not yet pushed. Each round comes with the ref the judge reads its files at, which
+    // resolves to its tip in the store, and its name on the remote.
+    [SkippableFact]
+    public async Task Review_rounds_resolve_to_their_tip_and_a_stale_local_branch_gives_way()
+    {
+        var python = await ReviewdSummaryReplyTests.FindPythonAsync();
+        Skip.If(python is null, "no python3 on PATH");
+        using var universe = ReviewdJudgeCloseTests.Universe.Create();
+        const string Rounds = "sandbox.review_branches(['-C', data], 'x')";
+
+        var remoteOnly = await SandboxAsync(python!, Rounds, universe.Store);
+        universe.Git(universe.Store, "branch", "review/x", universe.Main);
+        var ahead = universe.Git(
+            universe.Store,
+            "commit-tree",
+            $"{universe.Round2}^{{tree}}",
+            "-p",
+            universe.Round2,
+            "-m",
+            "unpushed"
+        );
+        universe.Git(universe.Store, "branch", "review/x-2e69ca4b", ahead);
+        var withLocal = await SandboxAsync(python!, Rounds, universe.Store);
+
+        remoteOnly[0]!
+            .ToJsonString()
+            .Should()
+            .Be(
+                $"[[\"origin/review/x\",\"{universe.Round1}\",\"review/x\"],[\"origin/review/x-2e69ca4b\",\"{universe.Round2}\",\"review/x-2e69ca4b\"]]"
+            );
+        remoteOnly[1]!
+            .AsArray()
+            .Select(l => l!.GetValue<string>())
+            .Should()
+            .Equal(
+                "review/x: no local branch; used remote-tracking origin/review/x",
+                "review/x-2e69ca4b: no local branch; used remote-tracking origin/review/x-2e69ca4b"
+            );
+        withLocal[0]!
+            .ToJsonString()
+            .Should()
+            .Be(
+                $"[[\"origin/review/x\",\"{universe.Round1}\",\"review/x\"],[\"review/x-2e69ca4b\",\"{ahead}\",\"review/x-2e69ca4b\"]]"
+            );
+        foreach (var round in remoteOnly[0]!.AsArray().Concat(withLocal[0]!.AsArray()))
+        {
+            var (read, tip) = (round![0]!.GetValue<string>(), round[1]!.GetValue<string>());
+            universe
+                .Git(universe.Store, "rev-parse", "--verify", $"{read}^{{commit}}")
+                .Should()
+                .Be(tip, "the judge reads {0} at its tip", read);
+        }
+        withLocal[1]!
+            .AsArray()
+            .Select(l => l!.GetValue<string>())
+            .Should()
+            .Equal(
+                $"review/x: the local branch ({universe.Main[..9]}) lacks remote-tracking origin/review/x ({universe.Round1[..9]}); the remote copy used",
+                "review/x-2e69ca4b: remote copies ['origin/review/x-2e69ca4b'] differ from the local branch; local used"
+            );
+    }
+
     // VivaSkills !5797647 changed two JSON files of about 300 MB. Counting their lines took git 2.4 GB, the sandbox
     // killed it at 2 GB, and judge-inputs failed on every tick. A round git cannot diff now has an UNKNOWN size, as a
     // round missing from the source store has; here a deleted blob makes the diff fail.
