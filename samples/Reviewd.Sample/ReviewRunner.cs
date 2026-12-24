@@ -2273,8 +2273,11 @@ internal static class ReviewRunner
             await SlotRelease.AssertCurrentAsync(connection, ownerKey, claimToken, ct);
             // A committed review's record is posted, verified and archived; what is left in the PR source checkout is
             // reviewer scratch (most often build output), so cleanup resets it instead of refusing and holding the
-            // slot. Before the commit, local data there may still be wanted, and cleanup keeps refusing.
-            args["reviewCommitted"] = receipt["stage"]?.GetValue<string>() == "completed-verified";
+            // slot. Before the commit, local data there may still be wanted, and cleanup keeps refusing. A legacy
+            // adoption has no native marker of this claim, so its slot may hold a newer preparation: it stays
+            // clean-only (the sandbox script also trusts the flag only under this claim's own marker).
+            args["reviewCommitted"] =
+                receipt["stage"]?.GetValue<string>() == "completed-verified" && args["adopt"]?.GetValue<bool>() != true;
             receipt["cleanupState"] = "pending";
             var operation = Guid.NewGuid().ToString("N");
             receipt["cleanupOperationId"] = operation;

@@ -4190,6 +4190,8 @@ public sealed class ReviewdRunnerTests
                 phases.Add(phase);
                 phase.Should().Be("cleanup");
                 args["head"]!.GetValue<string>().Should().Be(new string('a', 40));
+                // A review that failed before committing never lets cleanup reset a source checkout it left files in.
+                args["reviewCommitted"]!.GetValue<bool>().Should().BeFalse();
                 if (scenario == "cleanup-failure")
                 {
                     throw new InvalidOperationException("Native reset refused");

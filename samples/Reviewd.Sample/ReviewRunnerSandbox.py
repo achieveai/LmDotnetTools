@@ -537,7 +537,15 @@ def cleanup_source_decision(left, review_committed):
         return None
     if not review_committed:
         raise ReviewError('Source checkout has local data; no automatic destructive cleanup allowed.')
-    return {'count': len(left), 'paths': left[:SOURCE_DROP_SAMPLE]}
+    return {'count': len(left), 'paths': [json_safe_path(path) for path in left[:SOURCE_DROP_SAMPLE]]}
+
+
+def json_safe_path(path):
+    # Git output is decoded with surrogateescape, so a file name with a byte that is not UTF-8 arrives holding a lone
+    # surrogate. json.dumps writes that as a \udcXX escape, which .NET reads but cannot serialize again: the receipt
+    # save after the native release would throw and roll the release back. Name such a byte as \xXX instead, and
+    # double a real backslash first so the escaped name still maps back to exactly one file.
+    return path.replace('\\', '\\\\').encode('utf-8', 'surrogateescape').decode('utf-8', 'backslashreplace')
 
 
 def clear_stale_index_locks():
@@ -1065,6 +1073,12 @@ elif phase == 'cleanup':
         previous = json.loads(marker.read_text()) if marker.exists() else None
         if superseded(previous, args):
             raise ReviewError('Native slot was reset and admitted again since this claim; no cleanup allowed.')
+        # A committed review may reset a source checkout it left files in, but only when this very claim already holds
+        # the native marker, so the prepared checkout is this attempt's own. An adopted slot (legacy, failed attempt,
+        # forced) may hold a newer preparation of the same PR whose local work is still wanted, so it stays clean-only.
+        review_committed = bool(args.get('reviewCommitted') and previous is not None
+                                and previous.get('claimToken') == args['claimToken'] and previous.get('pr') == pr
+                                and previous.get('state') == 'owned')
         if previous is None and args.get('adopt'):
             prepared_path = state.prepared_slot_path(pool.repo_key, slot)
             if prepared_path.exists():
@@ -1106,7 +1120,7 @@ elif phase == 'cleanup':
         discard = bool(args.get('discard'))
         left_in_source = [] if discard else source_local_data(
             git_status(source, read_only=True), git_ignored_paths(source, read_only=True))
-        dropped_from_source = cleanup_source_decision(left_in_source, bool(args.get('reviewCommitted')))
+        dropped_from_source = cleanup_source_decision(left_in_source, review_committed)
         # Preserve all outside-source attempt artifacts with native hash/fsync verification before reset.
         # A discard reset (a dead conversation its owner has frozen, being thrown away to reclaim the slot)
         # keeps nothing: skip preservation and the clean-source guard, exactly like the post-checkout reset.
