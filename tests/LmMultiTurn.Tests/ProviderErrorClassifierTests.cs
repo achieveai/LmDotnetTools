@@ -43,6 +43,18 @@ public class ProviderErrorClassifierTests
             .Be(ContextOverflowVerdict.NotOverflow);
     }
 
+    [Theory]
+    [InlineData("""{"code":"server_error","message":"failed while computing the context window"}""")]
+    [InlineData("""{"code":"rate_limit_exceeded","message":"too many tokens per minute"}""")]
+    [InlineData("""{"type":"server_error","code":null,"message":"failed while computing the context window"}""")]
+    public void FailureReportedInsideTheStream_ThatNamesAnotherFault_IsNotOverflow_WhateverItsTextMentions(string error)
+    {
+        ProviderErrorClassifier
+            .ClassifyContextOverflow(ResponseFailed(error), estimatedTokens: Large)
+            .Should()
+            .Be(ContextOverflowVerdict.NotOverflow);
+    }
+
     private static ProviderResponseFailedException ResponseFailed(string error) =>
         new(JsonSerializer.Deserialize<JsonElement>($$"""{"error":{{error}}}"""));
 

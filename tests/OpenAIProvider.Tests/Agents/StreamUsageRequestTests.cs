@@ -53,8 +53,10 @@ public sealed class StreamUsageRequestTests
         }
     }
 
-    [Fact]
-    public async Task Request_that_is_not_streamed_never_carries_stream_options()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Request_that_is_not_streamed_never_carries_stream_options(bool callerSetThem)
     {
         // OpenAI and DeepSeek answer 400 to stream_options without stream: true.
         using var httpClient = new HttpClient(
@@ -68,19 +70,24 @@ public sealed class StreamUsageRequestTests
             StreamUsage = StreamUsageRequest.Always,
         };
 
-        _ = await client.CreateChatCompletionsAsync(Request());
+        var request = Request();
+        _ = await client.CreateChatCompletionsAsync(
+            callerSetThem ? request with { StreamOptions = new StreamOptions { IncludeUsage = true } } : request
+        );
 
         Assert.DoesNotContain("stream_options", captured.RequestBody);
     }
 
-    [Fact]
-    public async Task Callers_own_stream_options_win()
+    [Theory]
+    [InlineData(StreamUsageRequest.Always, false)]
+    [InlineData(StreamUsageRequest.Never, true)]
+    public async Task Callers_own_stream_options_win(StreamUsageRequest streamUsage, bool includeUsage)
     {
-        var request = Request() with { StreamOptions = new StreamOptions { IncludeUsage = false } };
+        var request = Request() with { StreamOptions = new StreamOptions { IncludeUsage = includeUsage } };
 
-        var body = await SendStreamedAsync("https://api.openai.com/v1", StreamUsageRequest.Always, request);
+        var body = await SendStreamedAsync("https://api.openai.com/v1", streamUsage, request);
 
-        Assert.Equal("""{"include_usage":false}""", body.GetProperty("stream_options").GetRawText());
+        Assert.Equal(includeUsage, body.GetProperty("stream_options").GetProperty("include_usage").GetBoolean());
     }
 
     [Fact]

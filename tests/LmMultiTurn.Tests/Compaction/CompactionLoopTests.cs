@@ -2,8 +2,10 @@ using System.Globalization;
 using System.Net;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Text.Json;
 using AchieveAi.LmDotnetTools.LmCore.Agents;
 using AchieveAi.LmDotnetTools.LmCore.Core;
+using AchieveAi.LmDotnetTools.LmCore.Http;
 using AchieveAi.LmDotnetTools.LmCore.Messages;
 using AchieveAi.LmDotnetTools.LmCore.Middleware;
 using AchieveAi.LmDotnetTools.LmCore.Models;
@@ -175,6 +177,9 @@ public class CompactionLoopTests
     {
         public List<IReadOnlyList<IMessage>> Requests { get; } = [];
 
+        /// <summary>The failure that ends a call's stream after its scripted messages, by call number.</summary>
+        public Func<int, Exception?> FailStreamWith { get; set; } = _ => null;
+
         /// <summary>The tool names offered on each call, in call order.</summary>
         public List<IReadOnlyList<string>> FunctionNames { get; } = [];
 
@@ -192,7 +197,7 @@ public class CompactionLoopTests
             FunctionNames.Add([.. (options?.Functions ?? []).Select(f => f.Name)]);
             ToolsWire.Add(string.Join('\n', (options?.Functions ?? []).Select(f => $"{f.Name}|{f.Description}")));
             var reply = script(Requests.Count).Select(m => m.WithIds(options)).ToList();
-            return Task.FromResult(Stream(reply));
+            return Task.FromResult(Stream(reply, FailStreamWith(Requests.Count)));
         }
 
         /// <summary>The requests made off the streaming path: the summary pass calls the agent directly.</summary>
@@ -212,6 +217,7 @@ public class CompactionLoopTests
 
         private static async IAsyncEnumerable<IMessage> Stream(
             IEnumerable<IMessage> messages,
+            Exception? failure,
             [EnumeratorCancellation] CancellationToken ct = default
         )
         {
@@ -220,6 +226,11 @@ public class CompactionLoopTests
                 ct.ThrowIfCancellationRequested();
                 yield return message;
                 await Task.Yield();
+            }
+
+            if (failure is not null)
+            {
+                throw failure;
             }
         }
     }
@@ -1164,6 +1175,65 @@ public class CompactionLoopTests
             .Single()
             .Trigger.Should()
             .Be(CompactionTrigger.Reactive);
+    }
+
+    [Fact]
+    public async Task ReactiveOverflow_ReportedInsideTheStream_CountsItsUsageOnce_AbandonsItsGeneration_ThenRetries()
+    {
+        // The Responses API can accept a request (HTTP 200), stream part of an answer, then fail it as too large.
+        await using var h = new Harness(
+            call =>
+                call == 7
+                    ?
+                    [
+                        new TextUpdateMessage { Text = "Half an answer", Role = Role.Assistant },
+                        new UsageMessage
+                        {
+                            Usage = new Usage
+                            {
+                                PromptTokens = 120,
+                                CompletionTokens = 30,
+                                TotalTokens = 150,
+                            },
+                            Role = Role.Assistant,
+                        },
+                    ]
+                    : EchoThenDone(6)(call),
+            Options(CompactionMode.Compact),
+            window: null
+        );
+        h.Agent.FailStreamWith = call =>
+            call == 7
+                ? new ProviderResponseFailedException(
+                    JsonSerializer.Deserialize<JsonElement>("""{"error":{"code":"context_length_exceeded"}}""")
+                )
+                : null;
+
+        var delivered = await h.RunStreamAsync("start");
+
+        delivered.OfType<RunCompletedMessage>().Should().ContainSingle().Which.IsError.Should().BeFalse();
+        h.Agent.Requests.Should().HaveCount(8, "seven raw requests, one retry on the view");
+        HasEnvelope(h.Agent.Requests[7]).Should().BeTrue();
+        h.Publisher.Payloads<CompactionPayload>(LifecycleEventTypes.CompactionApplied)
+            .Should()
+            .ContainSingle()
+            .Which.Trigger.Should()
+            .Be("reactive");
+
+        var turns = h.Publisher.Payloads<TurnCompletedPayload>(LifecycleEventTypes.TurnCompleted);
+        var charged = turns.Should().ContainSingle(t => t.Usage != null).Subject;
+        charged.Outcome.Should().Be(LifecycleTurnOutcomes.Interrupted);
+        charged.Usage!.TotalTokens.Should().Be(150);
+        delivered
+            .OfType<GenerationAbandonedMessage>()
+            .Should()
+            .ContainSingle()
+            .Which.GenerationId.Should()
+            .Be(charged.GenerationId, "the client drops the half answer of the refused generation");
+        (await h.StoredRowsAsync())
+            .OfType<TextMessage>()
+            .Should()
+            .NotContain(m => m.Text.Contains("Half an answer"), "a refused generation finished no message");
     }
 
     [Fact]

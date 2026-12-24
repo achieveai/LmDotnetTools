@@ -421,6 +421,12 @@ public sealed class OpenAiResponsesAgent : IStreamingAgent, IDisposable
                     when fnDone.Type == ResponseEventTypes.OutputItemDone
                         && TryReadString(fnDone.Item, "type", out var fnDoneType)
                         && fnDoneType == "function_call":
+                    // The provider closes a call it cut mid-arguments with this status, before response.incomplete.
+                    if (TryReadString(fnDone.Item, "status", out var fnDoneStatus) && fnDoneStatus == "incomplete")
+                    {
+                        break;
+                    }
+
                     var doneCallId =
                         TryReadString(fnDone.Item, "call_id", out var doneCid) ? doneCid
                         : TryReadString(fnDone.Item, "id", out var doneIid) ? doneIid
@@ -468,7 +474,7 @@ public sealed class OpenAiResponsesAgent : IStreamingAgent, IDisposable
                     break;
 
                 case ResponseLifecycleEvent failed when failed.Type == ResponseEventTypes.ResponseFailed:
-                    var failedUsage = ReadUsageOfFailure(failed.Response, logger);
+                    var failedUsage = ReadUsageOfUnfinished(failed.Response, logger);
                     if (failedUsage is not null)
                     {
                         yield return new UsageMessage
@@ -508,7 +514,7 @@ public sealed class OpenAiResponsesAgent : IStreamingAgent, IDisposable
                     var cutReason =
                         ProviderErrorIdentity.ReadIdentifier(ReadObject(cut.Response, "incomplete_details"), "reason")
                         ?? "unknown";
-                    if (TryExtractUsage(cut.Response, out var cutUsage))
+                    if (ReadUsageOfUnfinished(cut.Response, logger) is { } cutUsage)
                     {
                         yield return new UsageMessage
                         {
@@ -522,7 +528,7 @@ public sealed class OpenAiResponsesAgent : IStreamingAgent, IDisposable
                     {
                         // The mark travels on the usage, and a made-up zero usage would read as a free call.
                         logger.LogWarning(
-                            "The provider cut the response short ({IncompleteReason}) and reported no usage",
+                            "The provider cut the response short ({IncompleteReason}) and reported no readable usage",
                             cutReason
                         );
                     }
@@ -605,8 +611,8 @@ public sealed class OpenAiResponsesAgent : IStreamingAgent, IDisposable
         return false;
     }
 
-    /// <summary>The failed response's usage, or null when it has none or it is unreadable.</summary>
-    private static Usage? ReadUsageOfFailure(JsonElement response, ILogger logger)
+    /// <summary>The usage of a failed or cut response, or null when it has none or it is unreadable.</summary>
+    private static Usage? ReadUsageOfUnfinished(JsonElement response, ILogger logger)
     {
         try
         {
@@ -614,8 +620,8 @@ public sealed class OpenAiResponsesAgent : IStreamingAgent, IDisposable
         }
         catch (Exception ex) when (ex is JsonException or FormatException)
         {
-            // The provider's own error is what the caller needs, not a complaint about its token counts.
-            logger.LogWarning(ex, "The failed response's usage could not be read");
+            // The provider's error or the cut answer is what the caller needs, not a complaint about token counts.
+            logger.LogWarning(ex, "The unfinished response's usage could not be read");
             return null;
         }
     }

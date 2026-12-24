@@ -157,7 +157,12 @@ public class OpenClient : BaseHttpService, IOpenClient
 
         try
         {
-            chatCompletionRequest = chatCompletionRequest with { Stream = false };
+            // OpenAI and DeepSeek answer 400 to stream_options on a request that is not streamed.
+            chatCompletionRequest = chatCompletionRequest with
+            {
+                Stream = false,
+                StreamOptions = null,
+            };
 
             var response = await ExecuteHttpWithRetryAsync(
                 async () =>

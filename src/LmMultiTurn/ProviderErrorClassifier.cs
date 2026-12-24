@@ -78,6 +78,9 @@ internal static partial class ProviderErrorClassifier
         "request_too_large",
     ];
 
+    // Failures reported inside a 200 stream have no HTTP status, so these play its part: what a 500 and a 429 say.
+    private static readonly string[] s_notOverflowIdentities = ["server_error", "rate_limit_exceeded"];
+
     // The transport abort a huge request usually dies with instead of a clean 400.
     private static readonly string[] s_transportAbortSignatures =
     [
@@ -115,7 +118,8 @@ internal static partial class ProviderErrorClassifier
 
     /// <summary>
     /// The provider told us: an overflow status, or an overflow error body. A known status other than
-    /// 400 or 413 is never an overflow, whatever its body mentions (a tokens-per-minute 429, a 500). Nor is a body
+    /// 400 or 413 is never an overflow, whatever its body mentions (a tokens-per-minute 429, a 500), and neither is
+    /// the same failure reported without a status, by its code (or its type when it has no code). Nor is a body
     /// whose output reservation is at least its input: a smaller conversation cannot make that request fit.
     /// </summary>
     private static bool IsProviderOverflow(Exception candidate) =>
@@ -125,6 +129,8 @@ internal static partial class ProviderErrorClassifier
             // for an oversized payload) — reduce-scope advice applies whatever the body says.
             HttpRequestException { StatusCode: HttpStatusCode.RequestEntityTooLarge } => true,
             HttpRequestException { StatusCode: { } status } when status != HttpStatusCode.BadRequest => false,
+            ProviderResponseFailedException failed
+                when s_notOverflowIdentities.Contains(failed.ErrorCode ?? failed.ErrorType) => false,
             _ => TextOf(candidate) is var text && ContainsAny(text, s_overflowSignatures) && !IsOutputDominated(text),
         };
 

@@ -1,6 +1,8 @@
 using System.Runtime.CompilerServices;
+using System.Text.Json;
 using AchieveAi.LmDotnetTools.LmCore.Agents;
 using AchieveAi.LmDotnetTools.LmCore.Core;
+using AchieveAi.LmDotnetTools.LmCore.Http;
 using AchieveAi.LmDotnetTools.LmCore.Messages;
 using AchieveAi.LmDotnetTools.LmCore.Middleware;
 using AchieveAi.LmDotnetTools.LmCore.Models;
@@ -177,6 +179,50 @@ public class StreamInterruptionRecoveryTests
         // form, so read both shapes rather than assuming one.
         ToolResultIds(_requests[1]).Should().Contain("call_recovered");
         messages.OfType<RunCompletedMessage>().Should().ContainSingle().Which.IsError.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task ResponseFailedAfterACompletedToolCall_RecordsTheToolsResult_ThenFailsTheRunWithoutARetry()
+    {
+        var toolCall = new ToolCallMessage
+        {
+            FunctionName = "get_weather",
+            FunctionArgs = "{\"location\":\"Seattle\"}",
+            ToolCallId = "call_of_failed_response",
+            Role = Role.Assistant,
+        };
+        ScriptProvider(
+            (_, ct) =>
+                Emit(
+                    [toolCall],
+                    new ProviderResponseFailedException(
+                        JsonSerializer.Deserialize<JsonElement>("""{"error":{"code":"server_error"}}""")
+                    ),
+                    ct
+                )
+        );
+        // Slower than the failure: a run that does not wait for the tool completes before its result.
+        var registry = new FunctionRegistry().AddFunction(
+            WeatherContract(),
+            async (_, _, ct) =>
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(200), ct);
+                return ToolHandlerResult.FromText("{\"temperature\":\"72F\"}");
+            }
+        );
+
+        var messages = await RunAsync("failed-response-tool-thread", registry);
+
+        messages
+            .OfType<ToolCallResultMessage>()
+            .Should()
+            .ContainSingle("the tool ran, so its result belongs to the run")
+            .Which.ToolCallId.Should()
+            .Be("call_of_failed_response");
+        var completed = messages[^1].Should().BeOfType<RunCompletedMessage>("nothing follows the run's end").Subject;
+        completed.IsError.Should().BeTrue();
+        completed.ErrorMessage.Should().Contain("server_error");
+        _requests.Should().ContainSingle("the provider ended the response itself");
     }
 
     [Fact]

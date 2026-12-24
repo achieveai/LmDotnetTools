@@ -13,12 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `ProviderResponseFailedException`, after the usage the event carries. `response.incomplete` ends the stream
     normally with the text so far, and its `UsageMessage` names the reason under
     `Usage.IncompleteReasonExtraProperty` (`incomplete_reason`, for example `max_output_tokens`); a tool call that was
-    cut is dropped. An incomplete response without usage logs a warning. The Copilot WebSocket client ends its turn on
-    `response.incomplete` and `error` too, instead of waiting for more events. A failed response is not retried.
+    cut is dropped. An incomplete response without readable usage logs a warning. The Copilot WebSocket client ends its
+    turn on `response.incomplete` and `error` too, instead of waiting for more events, and opens a new socket after an
+    `error`. `MultiTurnAgentLoop` does not retry a failed response, except a context overflow under compaction. It waits
+    for the tools the response had already asked for, then fails the run.
   - *Chat Completions.* A streamed request now sends `stream_options: {"include_usage": true}` to OpenAI, Groq,
     Cerebras and DeepSeek, matched by host. Set `OpenClient.StreamUsage` to `Always` for a proxy that supports it, or
-    `Never` to leave it out; a request's own `ChatCompletionRequest.StreamOptions` wins. OpenRouter is unchanged. The
-    usage chunk that follows, which has no choices, becomes one `UsageMessage`.
+    `Never` to leave it out; a streamed request's own `ChatCompletionRequest.StreamOptions` wins. OpenRouter is
+    unchanged. The usage chunk that follows, which has no choices, becomes one `UsageMessage`.
   - *Error text.* `HttpRetryHelper` throws `ProviderHttpException`, a subclass of `HttpRequestException`, for a failed
     status. Its message holds the status and the provider's error code and type, **no longer the response body**,
     because a body can quote the prompt. Both exceptions implement `IProviderError` (`ErrorCode`, `ErrorType`,

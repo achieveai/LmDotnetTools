@@ -133,6 +133,14 @@ public sealed class CopilotResponsesWebSocketClient : IOpenAiResponsesClient, IA
                 }
 
                 var ev = ResponseEventParser.Parse(text);
+                if (ev.Type == ResponseEventTypes.Error)
+                {
+                    // The server may still send response.failed after an error. The next turn must not read it
+                    // as its own, so it gets a new socket. Closing this one waits for the server's answer, and
+                    // the caller needs the error now, so nothing waits for the close.
+                    _socket = null;
+                    _ = DisposeSocketSafelyAsync(socket);
+                }
 
                 yield return ev;
 
@@ -148,7 +156,7 @@ public sealed class CopilotResponsesWebSocketClient : IOpenAiResponsesClient, IA
         }
     }
 
-    /// <summary>Whether the server sends nothing more for this turn, so waiting longer would hang.</summary>
+    /// <summary>Whether this event ends the turn, so waiting for another one could hang.</summary>
     private static bool IsTerminal(ResponseEvent ev) =>
         ev.Type
             is ResponseEventTypes.ResponseCompleted
