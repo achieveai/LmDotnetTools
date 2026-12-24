@@ -519,6 +519,27 @@ def inspect_prepared():
     return merge
 
 
+SOURCE_DROP_SAMPLE = 50
+
+
+def source_local_data(status, ignored):
+    # Every path in the PR source checkout that a reset would delete: changed, untracked and git-ignored files.
+    return sorted({path for _, path in status} | set(ignored))
+
+
+def cleanup_source_decision(left, review_committed):
+    # Nothing inside the source checkout is ever preserved: it is a checkout of the PR, not the review's record. Before
+    # a review is committed, local data there may still be wanted, so cleanup refuses and keeps the slot. Once the
+    # review is committed (posted, verified, archived), what is left there is the reviewer's scratch, most often build
+    # output: refusing then only fails a finished run and holds its slot until the lapsed-owner reaper wipes it anyway.
+    # The reset goes ahead, and the result names what it dropped.
+    if not left:
+        return None
+    if not review_committed:
+        raise ReviewError('Source checkout has local data; no automatic destructive cleanup allowed.')
+    return {'count': len(left), 'paths': left[:SOURCE_DROP_SAMPLE]}
+
+
 def clear_stale_index_locks():
     # A canceled agent command can kill Git mid-refresh (a `git status` did) and leave index.lock behind. Git then
     # refuses every later commit or reset in this slot, so the slot never frees. Call only while this attempt owns
@@ -1083,8 +1104,9 @@ elif phase == 'cleanup':
         if not force and prepared_path.exists() and json.loads(prepared_path.read_text()).get('pr') != pr:
             raise ReviewError('Native prepared owner changed; no reset allowed.')
         discard = bool(args.get('discard'))
-        if not discard and (git_status(source, read_only=True) or git_ignored_paths(source, read_only=True)):
-            raise ReviewError('Source checkout has local data; no automatic destructive cleanup allowed.')
+        left_in_source = [] if discard else source_local_data(
+            git_status(source, read_only=True), git_ignored_paths(source, read_only=True))
+        dropped_from_source = cleanup_source_decision(left_in_source, bool(args.get('reviewCommitted')))
         # Preserve all outside-source attempt artifacts with native hash/fsync verification before reset.
         # A discard reset (a dead conversation its owner has frozen, being thrown away to reclaim the slot)
         # keeps nothing: skip preservation and the clean-source guard, exactly like the post-checkout reset.
@@ -1134,7 +1156,7 @@ elif phase == 'cleanup':
             atomic_json(marker, previous)
             print(json.dumps({'claimToken': args['claimToken'], 'cleanBaselineVerified': True,
                               'evidencePreserved': preserved is not None, 'preservation': preserved, 'reset': result,
-                              'forced': overrides}))
+                              'forced': overrides, 'droppedFromSource': dropped_from_source}))
 elif phase == 'verify' and args.get('shadow'):
     # A shadow review posts nothing (its conversation had read-only egress), so there is nothing on the PR to verify.
     # Its record is would_post.json: check it names the prepared revision and holds well-formed would-post comments.
