@@ -35,7 +35,7 @@
          `review-actions` fence directly, so it declares this explicitly rather than relying on the
          transitive reference LmSampleShared already brings in. Pinned to the version used everywhere
          else in the repo (src/LmCore, samples/LmSampleShared, samples/LmStreaming.Sample). -->
-    <PackageReference Include="YamlDotNet" Version="16.3.0" />
+    <PackageReference Include="YamlDotNet" Version="18.1.2" />
   </ItemGroup>
   <ItemGroup>
     <!-- All reusable agent/sandbox/OAuth/webhook machinery lives in LmAgentInfra (shared with

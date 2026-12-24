@@ -3,9 +3,11 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using AchieveAi.LmDotnetTools.LmCore.Http;
 using AchieveAi.LmDotnetTools.LmEmbeddings.Core;
 using AchieveAi.LmDotnetTools.LmEmbeddings.Models;
 using AchieveAi.LmDotnetTools.LmTestUtils;
+using AchieveAi.LmDotnetTools.LmTestUtils.Logging;
 using Microsoft.Extensions.Logging;
 using Xunit;
 
@@ -534,9 +536,13 @@ public class RerankingServiceTests
         using var service = CreateRerankingService(fakeHandler);
 
         // Act & Assert
-        var ex = await Assert.ThrowsAsync<HttpRequestException>(() => service.RerankAsync("test", documentsArray0));
+        var ex = await Assert.ThrowsAnyAsync<HttpRequestException>(() => service.RerankAsync("test", documentsArray0));
         Assert.Equal(HttpStatusCode.BadRequest, ex.StatusCode);
-        Assert.Contains("maximum context length", ex.Message);
+        Assert.DoesNotContain("maximum context length", ex.Message);
+        Assert.Contains(
+            "maximum context length",
+            Assert.IsType<ProviderHttpException>(ex, exactMatch: false).GetProviderText()
+        );
         Assert.Equal(1, requestCount);
     }
 
@@ -555,9 +561,40 @@ public class RerankingServiceTests
         var documentsList = Enumerable.Range(0, 25).Select(i => $"short document {i}").ToList();
 
         // Act & Assert - 25 -> 12 -> 6 -> 3 -> 1
-        var ex = await Assert.ThrowsAsync<HttpRequestException>(() => service.RerankAsync("test", documentsList));
+        var ex = await Assert.ThrowsAnyAsync<HttpRequestException>(() => service.RerankAsync("test", documentsList));
         Assert.Equal(HttpStatusCode.BadRequest, ex.StatusCode);
         Assert.Equal(5, requestCount);
+    }
+
+    [Theory]
+    [InlineData(
+        """{"results":[{"index":0,"relevance_score":0.5,"document":"my secret document"}""",
+        "Failed to deserialize a rerank response"
+    )]
+    [InlineData("""{"results":null,"id":"my secret document"}""", "no results")]
+    public async Task RerankAsync_WhenTheResponseCannotBeUsed_LogsItsLengthAndNeverItsText(
+        string response,
+        string diagnostic
+    )
+    {
+        var logger = new CapturingLogger<RerankingService>();
+        using var service = CreateRerankingService(
+            FakeHttpMessageHandler.CreateSimpleJsonHandler(response),
+            logger: logger
+        );
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => service.RerankAsync("test", itemArray1));
+
+        Assert.DoesNotContain("my secret document", ex.ToString());
+        Assert.Contains(
+            logger.MessagesAtLevel(LogLevel.Error),
+            line => line.Contains(diagnostic) && line.Contains($"{response.Length} characters")
+        );
+        foreach (var level in Enum.GetValues<LogLevel>())
+        {
+            Assert.Equal(0, logger.CountAtLevel(level, "my secret document"));
+            Assert.Equal(0, logger.CountAtLevelWithExceptionText(level, "my secret document"));
+        }
     }
 
     // Helper Methods
@@ -565,7 +602,8 @@ public class RerankingServiceTests
         FakeHttpMessageHandler httpHandler,
         string endpoint = "https://api.test.com",
         string model = "rerank-v3.5",
-        string apiKey = "test-key"
+        string apiKey = "test-key",
+        ILogger<RerankingService>? logger = null
     )
     {
         var httpClient = new HttpClient(httpHandler);
@@ -576,7 +614,7 @@ public class RerankingServiceTests
                 DefaultModel = model,
                 ApiKey = apiKey,
             },
-            _logger,
+            logger ?? _logger,
             httpClient
         );
         return service;

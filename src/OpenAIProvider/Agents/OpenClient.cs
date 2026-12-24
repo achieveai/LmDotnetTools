@@ -18,6 +18,16 @@ public class OpenClient : BaseHttpService, IOpenClient
 {
     private const string ProviderName = "OpenAI";
 
+    // Providers whose documentation or SDK lists stream_options.include_usage and which send no usage without
+    // it. OpenRouter, Fireworks and DeepInfra always send it. Any other may answer an unknown field with a 400.
+    private static readonly string[] s_usageOnRequestHosts =
+    [
+        "api.openai.com",
+        "api.groq.com",
+        "api.cerebras.ai",
+        "api.deepseek.com",
+    ];
+
     public static readonly JsonSerializerOptions S_jsonSerializerOptions =
         OpenAIJsonSerializerOptionsFactory.CreateForProduction();
 
@@ -109,6 +119,13 @@ public class OpenClient : BaseHttpService, IOpenClient
         );
     }
 
+    /// <summary>
+    ///     When a streamed request asks the provider to report its token usage. Set <see cref="StreamUsageRequest.Always" />
+    ///     for a provider this client does not know but that supports <c>stream_options.include_usage</c>, such as
+    ///     a proxy in front of OpenAI. A request's own <see cref="ChatCompletionRequest.StreamOptions" /> wins.
+    /// </summary>
+    public StreamUsageRequest StreamUsage { get; init; } = StreamUsageRequest.ByProvider;
+
     public async Task<ChatCompletionResponse> CreateChatCompletionsAsync(
         ChatCompletionRequest chatCompletionRequest,
         CancellationToken cancellationToken = default
@@ -140,7 +157,12 @@ public class OpenClient : BaseHttpService, IOpenClient
 
         try
         {
-            chatCompletionRequest = chatCompletionRequest with { Stream = false };
+            // OpenAI and DeepSeek answer 400 to stream_options on a request that is not streamed.
+            chatCompletionRequest = chatCompletionRequest with
+            {
+                Stream = false,
+                StreamOptions = null,
+            };
 
             var response = await ExecuteHttpWithRetryAsync(
                 async () =>
@@ -273,7 +295,7 @@ public class OpenClient : BaseHttpService, IOpenClient
 
         var metrics = RequestMetrics.StartNew(ProviderName, chatCompletionRequest.Model, "StreamingChatCompletion");
 
-        chatCompletionRequest = chatCompletionRequest with { Stream = true };
+        chatCompletionRequest = AskForUsage(chatCompletionRequest with { Stream = true });
 
         // Setup the HTTP request and get the stream
         var streamEnumerable = await SetupStreamingRequestAsync(
@@ -289,6 +311,35 @@ public class OpenClient : BaseHttpService, IOpenClient
             yield return response;
         }
     }
+
+    /// <summary>
+    ///     Adds <c>stream_options.include_usage</c> when <see cref="StreamUsage" /> says so. For a streamed request
+    ///     only: providers refuse the field without <c>stream: true</c>.
+    /// </summary>
+    private ChatCompletionRequest AskForUsage(ChatCompletionRequest request)
+    {
+        var ask = StreamUsage switch
+        {
+            StreamUsageRequest.Always => true,
+            StreamUsageRequest.Never => false,
+            _ => ReportsUsageOnRequest(_baseUrl),
+        };
+
+        return ask && request.StreamOptions is null
+            ? request with
+            {
+                StreamOptions = new StreamOptions { IncludeUsage = true },
+            }
+            : request;
+    }
+
+    /// <summary>Compares the host itself, regional ones included, so a proxy with the name in its path is not matched.</summary>
+    private static bool ReportsUsageOnRequest(string baseUrl) =>
+        Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri)
+        && s_usageOnRequestHosts.Any(host =>
+            uri.Host.Equals(host, StringComparison.OrdinalIgnoreCase)
+            || uri.Host.EndsWith("." + host, StringComparison.OrdinalIgnoreCase)
+        );
 
     private static HttpClient CreateHttpClient(string apiKey, string baseUrl)
     {
@@ -444,7 +495,11 @@ public class OpenClient : BaseHttpService, IOpenClient
                 }
                 catch (Exception ex)
                 {
-                    throw new Exception($"Failed to deserialize SSE response: {ex.Message}, Data: {sseItem.Data}");
+                    // Not the data itself: a chunk can hold the answer or quote the prompt.
+                    throw new Exception(
+                        $"Failed to deserialize an SSE response of {sseItem.Data.Length} characters: {ex.Message}",
+                        ex
+                    );
                 }
 
                 if (res != null)

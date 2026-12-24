@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using AchieveAi.LmDotnetTools.LmCore.Agents;
 using AchieveAi.LmDotnetTools.LmCore.Core;
+using AchieveAi.LmDotnetTools.LmCore.Http;
 using AchieveAi.LmDotnetTools.LmCore.Messages;
 using AchieveAi.LmDotnetTools.LmCore.Models;
 using AchieveAi.LmDotnetTools.LmCore.Utils;
@@ -24,6 +25,11 @@ namespace AchieveAi.LmDotnetTools.OpenAiResponsesProvider.Agents;
 ///     function-call output_item surfaces as <see cref="ToolsCallMessage"/>. Server-side tools
 ///     (<c>web_search_call</c>, <c>codex.rate_limits</c>) are out of scope and pass through as
 ///     ignored events; see issue #34 follow-ups.
+///     </para>
+///     <para>
+///     A failed response throws <see cref="ProviderResponseFailedException"/>, after the usage it
+///     reported. A cut one ends normally: the text so far, then usage marked with
+///     <see cref="Usage.IncompleteReasonExtraProperty"/>.
 ///     </para>
 /// </remarks>
 public sealed class OpenAiResponsesAgent : IStreamingAgent, IDisposable
@@ -154,6 +160,7 @@ public sealed class OpenAiResponsesAgent : IStreamingAgent, IDisposable
             Name,
             options?.GenerationId,
             MessageMapper.ReplayOrigin(ReplaysReasoning, request.Model),
+            _logger,
             cancellationToken
         );
         // The agent constructs messages itself, so (unlike OpenAgent/AnthropicAgent) it must stamp the
@@ -197,6 +204,7 @@ public sealed class OpenAiResponsesAgent : IStreamingAgent, IDisposable
         string fromAgent,
         string? runGenerationId,
         string? replayOrigin,
+        ILogger logger,
         [EnumeratorCancellation] CancellationToken cancellationToken
     )
     {
@@ -413,6 +421,12 @@ public sealed class OpenAiResponsesAgent : IStreamingAgent, IDisposable
                     when fnDone.Type == ResponseEventTypes.OutputItemDone
                         && TryReadString(fnDone.Item, "type", out var fnDoneType)
                         && fnDoneType == "function_call":
+                    // The provider closes a call it cut mid-arguments with this status, before response.incomplete.
+                    if (TryReadString(fnDone.Item, "status", out var fnDoneStatus) && fnDoneStatus == "incomplete")
+                    {
+                        break;
+                    }
+
                     var doneCallId =
                         TryReadString(fnDone.Item, "call_id", out var doneCid) ? doneCid
                         : TryReadString(fnDone.Item, "id", out var doneIid) ? doneIid
@@ -459,10 +473,72 @@ public sealed class OpenAiResponsesAgent : IStreamingAgent, IDisposable
 
                     break;
 
+                case ResponseLifecycleEvent failed when failed.Type == ResponseEventTypes.ResponseFailed:
+                    var failedUsage = ReadUsageOfUnfinished(failed.Response, logger);
+                    if (failedUsage is not null)
+                    {
+                        yield return new UsageMessage
+                        {
+                            Usage = failedUsage,
+                            Role = Role.Assistant,
+                            FromAgent = fromAgent,
+                            GenerationId = generationId,
+                        };
+                    }
+
+                    throw new ProviderResponseFailedException(failed.Response, failedUsage);
+
+                case GenericResponseEvent error when error.Type == ResponseEventTypes.Error:
+                    throw new ProviderResponseFailedException(
+                        JsonSerializer.SerializeToElement(ResponseEventParser.ToJsonObject(error))
+                    );
+
+                case ResponseLifecycleEvent cut when cut.Type == ResponseEventTypes.ResponseIncomplete:
+                    // Text the provider never closed. A tool call cut mid-arguments is dropped: running it
+                    // would act on half an instruction.
+                    foreach (var (outputIndex, unfinished) in textBuffers.OrderBy(entry => entry.Key))
+                    {
+                        if (unfinished.Length > 0)
+                        {
+                            yield return new TextMessage
+                            {
+                                Text = unfinished.ToString(),
+                                Role = Role.Assistant,
+                                FromAgent = fromAgent,
+                                GenerationId = generationId,
+                                MessageOrderIdx = outputIndex,
+                            };
+                        }
+                    }
+
+                    var cutReason =
+                        ProviderErrorIdentity.ReadIdentifier(ReadObject(cut.Response, "incomplete_details"), "reason")
+                        ?? "unknown";
+                    if (ReadUsageOfUnfinished(cut.Response, logger) is { } cutUsage)
+                    {
+                        yield return new UsageMessage
+                        {
+                            Usage = cutUsage.SetExtraProperty(Usage.IncompleteReasonExtraProperty, cutReason),
+                            Role = Role.Assistant,
+                            FromAgent = fromAgent,
+                            GenerationId = generationId,
+                        };
+                    }
+                    else
+                    {
+                        // The mark travels on the usage, and a made-up zero usage would read as a free call.
+                        logger.LogWarning(
+                            "The provider cut the response short ({IncompleteReason}) and reported no readable usage",
+                            cutReason
+                        );
+                    }
+
+                    break;
+
                 default:
-                    // Unmodeled or pass-through event (response.content_part.*, response.failed,
-                    // server-tool events). No native message mapping in v1; the agent silently
-                    // skips while consumers can still read the raw stream via IOpenAiResponsesClient.
+                    // Unmodeled or pass-through event (response.content_part.*, server-tool events). No
+                    // native message mapping in v1; the agent silently skips while consumers can still
+                    // read the raw stream via IOpenAiResponsesClient.
                     break;
             }
         }
@@ -533,6 +609,21 @@ public sealed class OpenAiResponsesAgent : IStreamingAgent, IDisposable
         }
 
         return false;
+    }
+
+    /// <summary>The usage of a failed or cut response, or null when it has none or it is unreadable.</summary>
+    private static Usage? ReadUsageOfUnfinished(JsonElement response, ILogger logger)
+    {
+        try
+        {
+            return TryExtractUsage(response, out var usage) ? usage : null;
+        }
+        catch (Exception ex) when (ex is JsonException or FormatException)
+        {
+            // The provider's error or the cut answer is what the caller needs, not a complaint about token counts.
+            logger.LogWarning(ex, "The unfinished response's usage could not be read");
+            return null;
+        }
     }
 
     private static bool TryExtractUsage(JsonElement responseElement, out Usage usage)

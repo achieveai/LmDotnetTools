@@ -44,8 +44,8 @@ public sealed record GenericResponseEvent : ResponseEvent
 
 /// <summary>
 ///     <c>response.created</c> / <c>response.in_progress</c> / <c>response.completed</c> /
-///     <c>response.failed</c>: lifecycle events that carry the full <c>response</c> object
-///     payload. The payload is preserved verbatim as a <see cref="JsonElement"/> so the
+///     <c>response.failed</c> / <c>response.incomplete</c>: lifecycle events that carry the full
+///     <c>response</c> object payload. The payload is preserved verbatim as a <see cref="JsonElement"/> so the
 ///     provider can surface fields (id, status, usage) without forcing every field to be modeled.
 /// </summary>
 public sealed record ResponseLifecycleEvent : ResponseEvent

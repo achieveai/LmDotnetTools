@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Provider failures: a failed Responses stream is an error, chat streams ask for their token usage, and a provider's
+  own text stays out of messages and logs.**
+  - *Responses API.* `response.failed` and `error` events were skipped, so the stream just ended. They now throw
+    `ProviderResponseFailedException`, after the usage the event carries. `response.incomplete` ends the stream
+    normally with the text so far, and its `UsageMessage` names the reason under
+    `Usage.IncompleteReasonExtraProperty` (`incomplete_reason`, for example `max_output_tokens`); a tool call that was
+    cut is dropped. An incomplete response without readable usage logs a warning. The Copilot WebSocket client ends its
+    turn on `response.incomplete` and `error` too, instead of waiting for more events, and opens a new socket after an
+    `error`. `MultiTurnAgentLoop` does not retry a failed response, except a context overflow under compaction. It waits
+    for the tools the response had already asked for, then fails the run.
+  - *Chat Completions.* A streamed request now sends `stream_options: {"include_usage": true}` to OpenAI, Groq,
+    Cerebras and DeepSeek, matched by host. Set `OpenClient.StreamUsage` to `Always` for a proxy that supports it, or
+    `Never` to leave it out; a streamed request's own `ChatCompletionRequest.StreamOptions` wins. OpenRouter is
+    unchanged. The usage chunk that follows, which has no choices, becomes one `UsageMessage`.
+  - *Error text.* `HttpRetryHelper` throws `ProviderHttpException`, a subclass of `HttpRequestException`, for a failed
+    status. Its message holds the status and the provider's error code and type, **no longer the response body**,
+    because a body can quote the prompt. Both exceptions implement `IProviderError` (`ErrorCode`, `ErrorType`,
+    `GetProviderText()`). Code that searched `Message` for the provider's wording should read `GetProviderText()`, and
+    must not log it; context overflow detection does. An xUnit `Assert.ThrowsAsync<HttpRequestException>` needs
+    `ThrowsAnyAsync`. The OpenAI and Anthropic stream readers no longer log or quote an event they cannot parse.
+  - *Embeddings.* `EmbeddingServiceResult.FromException` decides whether a failed status can be retried from the
+    status, not from a digit in the message.
+  - `YamlDotNet` moves from 16.3.0 to 18.1.2, which clears advisory GHSA-r5w3-c3gf-w53h.
+
 - **LmMultiTurn: the SQLite store compresses large messages.** A `message_json` of 512 UTF-8 bytes or more is now
   stored as a BLOB in the same column: one tag byte, then a zstd frame (level 3) that carries its size and a checksum.
   Smaller rows stay TEXT. Rows compress before the write lock is taken, within a per-store budget: at most half the

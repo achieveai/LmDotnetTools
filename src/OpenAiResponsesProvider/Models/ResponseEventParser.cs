@@ -44,7 +44,8 @@ public static class ResponseEventParser
             ResponseEventTypes.ResponseCreated
             or ResponseEventTypes.ResponseInProgress
             or ResponseEventTypes.ResponseCompleted
-            or ResponseEventTypes.ResponseFailed => new ResponseLifecycleEvent
+            or ResponseEventTypes.ResponseFailed
+            or ResponseEventTypes.ResponseIncomplete => new ResponseLifecycleEvent
             {
                 Type = type,
                 SequenceNumber = seq,

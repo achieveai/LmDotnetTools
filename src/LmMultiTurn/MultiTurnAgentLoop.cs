@@ -3112,19 +3112,7 @@ public sealed class MultiTurnAgentLoop
         {
             // The request itself was refused as too large. Nothing streamed, but the same settling
             // discipline as an interruption applies in case a tool did start before the failure surfaced.
-            try
-            {
-                await attempt.SettleToolTasksAsync().WaitAsync(ct);
-            }
-            catch (Exception toolFailure) when (!ct.IsCancellationRequested)
-            {
-                Logger.LogWarning(
-                    toolFailure,
-                    "Tool execution dispatched by overflowed generation {GenerationId} of run {RunId} failed while settling",
-                    generationId,
-                    runId
-                );
-            }
+            await SettleToolsOfEndedAttemptAsync(attempt, "overflowed", runId, generationId, ct);
 
             return new TurnExecutionResult(attempt) { Overflow = ex };
         }
@@ -3136,19 +3124,7 @@ public sealed class MultiTurnAgentLoop
             // race recovery exists to prevent. A tool that failed on its own is logged and swallowed
             // here — surfacing it would replace the interruption we can recover from with one we
             // cannot, and the tool's failure is already published to subscribers either way.
-            try
-            {
-                await attempt.SettleToolTasksAsync().WaitAsync(ct);
-            }
-            catch (Exception toolFailure) when (!ct.IsCancellationRequested)
-            {
-                Logger.LogWarning(
-                    toolFailure,
-                    "Tool execution dispatched by interrupted generation {GenerationId} of run {RunId} failed while settling",
-                    generationId,
-                    runId
-                );
-            }
+            await SettleToolsOfEndedAttemptAsync(attempt, "interrupted", runId, generationId, ct);
 
             Logger.LogWarning(
                 ex,
@@ -3161,6 +3137,13 @@ public sealed class MultiTurnAgentLoop
             );
 
             return new TurnExecutionResult(attempt, ex);
+        }
+        catch (ProviderResponseFailedException) when (!ct.IsCancellationRequested)
+        {
+            // The provider ended the response itself, so nothing is retried. The tools it asked for before that
+            // still belong to this run: their results are recorded before the run is reported failed.
+            await SettleToolsOfEndedAttemptAsync(attempt, "failed", runId, generationId, ct);
+            throw;
         }
 
         // Wait for all tool executions to complete before next turn
@@ -3175,6 +3158,34 @@ public sealed class MultiTurnAgentLoop
         }
 
         return new TurnExecutionResult(attempt);
+    }
+
+    /// <summary>
+    /// Waits for the tools an attempt dispatched before its stream ended early. A tool's own failure is logged, not
+    /// thrown: it must not replace the provider's.
+    /// </summary>
+    private async Task SettleToolsOfEndedAttemptAsync(
+        TurnAttemptState attempt,
+        string ending,
+        string runId,
+        string generationId,
+        CancellationToken ct
+    )
+    {
+        try
+        {
+            await attempt.SettleToolTasksAsync().WaitAsync(ct);
+        }
+        catch (Exception toolFailure) when (!ct.IsCancellationRequested)
+        {
+            Logger.LogWarning(
+                toolFailure,
+                "Tool execution dispatched by {Ending} generation {GenerationId} of run {RunId} failed while settling",
+                ending,
+                generationId,
+                runId
+            );
+        }
     }
 
     /// <summary>

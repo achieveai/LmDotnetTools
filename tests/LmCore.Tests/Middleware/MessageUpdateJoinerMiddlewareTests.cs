@@ -1,4 +1,6 @@
+using System.Text.Json;
 using AchieveAi.LmDotnetTools.LmCore.Core;
+using AchieveAi.LmDotnetTools.LmCore.Http;
 using AchieveAi.LmDotnetTools.LmCore.Models;
 using FluentAssertions;
 using Microsoft.Extensions.Logging;
@@ -776,7 +778,77 @@ public class MessageUpdateJoinerMiddlewareTests
             );
     }
 
+    [Fact]
+    public async Task ProviderReportedFailure_EmitsTheFinalUsage_ThenRethrows()
+    {
+        // The joiner holds usage back to the end of the stream; a failed response's usage must not be lost there.
+        var failure = new ProviderResponseFailedException(
+            JsonSerializer.Deserialize<JsonElement>("""{"error":{"code":"server_error"}}""")
+        );
+
+        var (results, thrown) = await RunFailingStreamThroughJoinerAsync(failure);
+
+        thrown.Should().BeSameAs(failure);
+        results.Should().ContainSingle("a failed response finished no message").Which.Should().BeOfType<UsageMessage>();
+        ((UsageMessage)results[0]).Usage.TotalTokens.Should().Be(15);
+    }
+
+    [Fact]
+    public async Task TransportFailure_EmitsNoUsage()
+    {
+        // Usage seen before a dropped connection is not final: reporting it would understate the spend.
+        var failure = new IOException("connection reset");
+
+        var (results, thrown) = await RunFailingStreamThroughJoinerAsync(failure);
+
+        thrown.Should().BeSameAs(failure);
+        results.Should().BeEmpty();
+    }
+
+    /// <summary>Streams half a text and a usage, then throws <paramref name="failure"/>.</summary>
+    private static async Task<(List<IMessage> Results, Exception? Thrown)> RunFailingStreamThroughJoinerAsync(
+        Exception failure
+    )
+    {
+        async IAsyncEnumerable<IMessage> Source()
+        {
+            yield return new TextUpdateMessage { Text = "Half", Role = Role.Assistant };
+            yield return new UsageMessage
+            {
+                Usage = new Usage
+                {
+                    PromptTokens = 12,
+                    CompletionTokens = 3,
+                    TotalTokens = 15,
+                },
+            };
+            await Task.Yield();
+            throw failure;
+        }
+
+        var results = new List<IMessage>();
+        var thrown = await Record.ExceptionAsync(async () =>
+        {
+            await foreach (var message in await StreamThroughJoinerAsync(Source()))
+            {
+                results.Add(message);
+            }
+        });
+        return (results, thrown);
+    }
+
     private static async Task<List<IMessage>> RunThroughJoinerAsync(IEnumerable<IMessage> stream)
+    {
+        var results = new List<IMessage>();
+        await foreach (var message in await StreamThroughJoinerAsync(stream.ToAsyncEnumerable()))
+        {
+            results.Add(message);
+        }
+
+        return results;
+    }
+
+    private static Task<IAsyncEnumerable<IMessage>> StreamThroughJoinerAsync(IAsyncEnumerable<IMessage> stream)
     {
         var middleware = new MessageUpdateJoinerMiddleware();
         var mockStreamingAgent = new Mock<IStreamingAgent>();
@@ -788,22 +860,10 @@ public class MessageUpdateJoinerMiddlewareTests
                     It.IsAny<CancellationToken>()
                 )
             )
-            .ReturnsAsync(stream.ToAsyncEnumerable());
+            .ReturnsAsync(stream);
 
         var context = new MiddlewareContext([], new GenerateReplyOptions());
-        var resultStream = await middleware.InvokeStreamingAsync(
-            context,
-            mockStreamingAgent.Object,
-            CancellationToken.None
-        );
-
-        var results = new List<IMessage>();
-        await foreach (var message in resultStream)
-        {
-            results.Add(message);
-        }
-
-        return results;
+        return middleware.InvokeStreamingAsync(context, mockStreamingAgent.Object, CancellationToken.None);
     }
 
     // Helper method to split string on spaces while including spaces in the parts

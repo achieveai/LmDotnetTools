@@ -28,7 +28,7 @@
     <PackageReference Include="Serilog.Sinks.File" Version="6.0.0" />
     <PackageReference Include="Serilog.Sinks.Console" Version="6.0.0" />
     <PackageReference Include="Serilog.Exceptions" Version="8.4.0" />
-    <PackageReference Include="YamlDotNet" Version="16.3.0" />
+    <PackageReference Include="YamlDotNet" Version="18.1.2" />
     <!-- Workspace file-preview of .xlsx/.xlsm. MIT, no transitive dependencies on the net8.0 asset,
          no advisory on the NuGet vulnerability feed. Chosen over ClosedXML because it is a forward-only
          reader that never models external links and never evaluates a formula: it hands back the cached
