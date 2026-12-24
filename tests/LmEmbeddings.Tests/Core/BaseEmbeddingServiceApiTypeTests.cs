@@ -3,6 +3,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using AchieveAi.LmDotnetTools.LmCore.Http;
 using AchieveAi.LmDotnetTools.LmEmbeddings.Core;
 using AchieveAi.LmDotnetTools.LmEmbeddings.Models;
 using AchieveAi.LmDotnetTools.LmTestUtils;
@@ -169,7 +170,7 @@ public class BaseEmbeddingServiceApiTypeTests
                 },
                 HttpStatusCode.BadRequest,
                 "{\"error\": \"Bad request\"}",
-                typeof(HttpRequestException),
+                typeof(ProviderHttpException),
                 "400 Bad Request error",
             ],
             [
@@ -181,7 +182,7 @@ public class BaseEmbeddingServiceApiTypeTests
                 },
                 HttpStatusCode.Unauthorized,
                 "{\"error\": \"Unauthorized\"}",
-                typeof(HttpRequestException),
+                typeof(ProviderHttpException),
                 "401 Unauthorized error",
             ],
         ];

@@ -119,12 +119,12 @@ public sealed class CopilotResponsesWebSocketClient : IOpenAiResponsesClient, IA
                 cancellationToken.ThrowIfCancellationRequested();
 
                 // A null is a genuine peer Close frame. Reaching here means the socket closed BEFORE a
-                // terminal response.completed/response.failed event, i.e. the turn was truncated. Surface
-                // it as an error instead of silently ending the stream as though the turn had completed.
+                // terminal event (see IsTerminal), i.e. the turn was truncated. Surface it as an error
+                // instead of silently ending the stream as though the turn had completed.
                 var text =
                     await socket.ReceiveTextAsync(cancellationToken).ConfigureAwait(false)
                     ?? throw new IOException(
-                        "WebSocket closed before turn completion (no response.completed/response.failed received)."
+                        "WebSocket closed before turn completion (no terminal response event received)."
                     );
 
                 if (string.IsNullOrWhiteSpace(text))
@@ -136,7 +136,7 @@ public sealed class CopilotResponsesWebSocketClient : IOpenAiResponsesClient, IA
 
                 yield return ev;
 
-                if (ev.Type is ResponseEventTypes.ResponseCompleted or ResponseEventTypes.ResponseFailed)
+                if (IsTerminal(ev))
                 {
                     yield break;
                 }
@@ -147,6 +147,14 @@ public sealed class CopilotResponsesWebSocketClient : IOpenAiResponsesClient, IA
             _ = _turnGate.Release();
         }
     }
+
+    /// <summary>Whether the server sends nothing more for this turn, so waiting longer would hang.</summary>
+    private static bool IsTerminal(ResponseEvent ev) =>
+        ev.Type
+            is ResponseEventTypes.ResponseCompleted
+                or ResponseEventTypes.ResponseFailed
+                or ResponseEventTypes.ResponseIncomplete
+                or ResponseEventTypes.Error;
 
     private async Task<ICopilotResponsesSocket> EnsureConnectedAsync(CancellationToken cancellationToken)
     {

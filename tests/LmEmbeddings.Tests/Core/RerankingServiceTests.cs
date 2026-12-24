@@ -3,6 +3,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using AchieveAi.LmDotnetTools.LmCore.Http;
 using AchieveAi.LmDotnetTools.LmEmbeddings.Core;
 using AchieveAi.LmDotnetTools.LmEmbeddings.Models;
 using AchieveAi.LmDotnetTools.LmTestUtils;
@@ -534,9 +535,13 @@ public class RerankingServiceTests
         using var service = CreateRerankingService(fakeHandler);
 
         // Act & Assert
-        var ex = await Assert.ThrowsAsync<HttpRequestException>(() => service.RerankAsync("test", documentsArray0));
+        var ex = await Assert.ThrowsAnyAsync<HttpRequestException>(() => service.RerankAsync("test", documentsArray0));
         Assert.Equal(HttpStatusCode.BadRequest, ex.StatusCode);
-        Assert.Contains("maximum context length", ex.Message);
+        Assert.DoesNotContain("maximum context length", ex.Message);
+        Assert.Contains(
+            "maximum context length",
+            Assert.IsType<ProviderHttpException>(ex, exactMatch: false).GetProviderText()
+        );
         Assert.Equal(1, requestCount);
     }
 
@@ -555,7 +560,7 @@ public class RerankingServiceTests
         var documentsList = Enumerable.Range(0, 25).Select(i => $"short document {i}").ToList();
 
         // Act & Assert - 25 -> 12 -> 6 -> 3 -> 1
-        var ex = await Assert.ThrowsAsync<HttpRequestException>(() => service.RerankAsync("test", documentsList));
+        var ex = await Assert.ThrowsAnyAsync<HttpRequestException>(() => service.RerankAsync("test", documentsList));
         Assert.Equal(HttpStatusCode.BadRequest, ex.StatusCode);
         Assert.Equal(5, requestCount);
     }

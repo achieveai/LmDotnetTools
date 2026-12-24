@@ -1430,11 +1430,8 @@ public class AnthropicStreamParser
     {
         if (errorEvent.Error != null)
         {
-            _logger.LogError(
-                "Anthropic API error: Type={ErrorType}, Message={ErrorMessage}",
-                errorEvent.Error.Type,
-                errorEvent.Error.Message
-            );
+            // The provider's message can quote the prompt, so only its type is logged.
+            _logger.LogError("Anthropic API error: Type={ErrorType}", errorEvent.Error.Type);
 
             return
             [

@@ -1,6 +1,8 @@
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using AchieveAi.LmDotnetTools.LmCore.Agents;
+using AchieveAi.LmDotnetTools.LmCore.Http;
 using AchieveAi.LmDotnetTools.LmCore.Messages;
 using AchieveAi.LmDotnetTools.LmCore.Utils;
 using Microsoft.Extensions.Logging;
@@ -94,8 +96,29 @@ public class MessageUpdateJoinerMiddleware : IStreamingMiddleware
         // Use the usage accumulator to track usage data
         var usageAccumulator = new UsageAccumulator();
 
-        await foreach (var message in sourceStream.WithCancellation(cancellationToken))
+        // Set when the provider reported that the response failed. Its usage is final and already held here,
+        // so it is emitted before the failure is thrown on; other failures leave no final usage to report.
+        ProviderResponseFailedException? failure = null;
+
+        await using var source = sourceStream.GetAsyncEnumerator(cancellationToken);
+        while (true)
         {
+            // Read by hand, because an iterator cannot yield from a catch block.
+            try
+            {
+                if (!await source.MoveNextAsync())
+                {
+                    break;
+                }
+            }
+            catch (ProviderResponseFailedException ex)
+            {
+                failure = ex;
+                break;
+            }
+
+            var message = source.Current;
+
             // If we receive a usage message, store it to emit at the end
             if (message is UsageMessage usage)
             {
@@ -308,8 +331,8 @@ public class MessageUpdateJoinerMiddleware : IStreamingMiddleware
             }
         }
 
-        // Process final built message at the end of the stream
-        if (activeBuilder != null)
+        // Process final built message at the end of the stream. A failed response finished no message.
+        if (activeBuilder != null && failure is null)
         {
             var builtMessage = BuildJoinedOrSkip(activeBuilder, skippedServerToolCallIds, emittedToolCallIds, logger);
             if (builtMessage != null)
@@ -323,6 +346,11 @@ public class MessageUpdateJoinerMiddleware : IStreamingMiddleware
         if (finalUsageMessage != null)
         {
             yield return finalUsageMessage;
+        }
+
+        if (failure is not null)
+        {
+            ExceptionDispatchInfo.Throw(failure);
         }
     }
 

@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Text.RegularExpressions;
+using AchieveAi.LmDotnetTools.LmCore.Http;
 
 namespace AchieveAi.LmDotnetTools.LmMultiTurn;
 
@@ -26,7 +27,7 @@ internal enum ContextOverflowVerdict
 
 /// <summary>
 /// Classifies a per-run provider failure as a context-window overflow (or not) from the exception itself —
-/// its type, HTTP status and message — never from the size of the history alone.
+/// its type, HTTP status, message and the provider text it holds back — never from the size of the history alone.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -113,7 +114,7 @@ internal static partial class ProviderErrorClassifier
     }
 
     /// <summary>
-    /// The provider told us: an overflow status, or an overflow error body in the message. A known status other than
+    /// The provider told us: an overflow status, or an overflow error body. A known status other than
     /// 400 or 413 is never an overflow, whatever its body mentions (a tokens-per-minute 429, a 500). Nor is a body
     /// whose output reservation is at least its input: a smaller conversation cannot make that request fit.
     /// </summary>
@@ -124,8 +125,17 @@ internal static partial class ProviderErrorClassifier
             // for an oversized payload) — reduce-scope advice applies whatever the body says.
             HttpRequestException { StatusCode: HttpStatusCode.RequestEntityTooLarge } => true,
             HttpRequestException { StatusCode: { } status } when status != HttpStatusCode.BadRequest => false,
-            _ => ContainsAny(candidate.Message, s_overflowSignatures) && !IsOutputDominated(candidate.Message),
+            _ => TextOf(candidate) is var text && ContainsAny(text, s_overflowSignatures) && !IsOutputDominated(text),
         };
+
+    /// <summary>
+    /// What the failure says: its message, plus the provider's own text when the exception keeps that out of its
+    /// message (<see cref="IProviderError"/>). For matching only; it can quote the prompt, so never log it.
+    /// </summary>
+    private static string TextOf(Exception candidate) =>
+        candidate is IProviderError error && error.GetProviderText() is { Length: > 0 } providerText
+            ? $"{candidate.Message}\n{providerText}"
+            : candidate.Message;
 
     /// <summary>
     /// Whether the refusal names its token split and the output side is at least the input side: OpenRouter's
@@ -186,13 +196,13 @@ internal static partial class ProviderErrorClassifier
             // ConnectionError is deliberately absent: the connection could not be established at all,
             // which is availability, not an aborted response.
             HttpRequestException { HttpRequestError: HttpRequestError.ResponseEnded } => true,
-            _ => ContainsAny(candidate.Message, s_transportAbortSignatures),
+            _ => ContainsAny(TextOf(candidate), s_transportAbortSignatures),
         };
     }
 
     /// <summary>
     /// The HTTP status of the first exception in the chain that carries one, or null. It is what a log may keep of a
-    /// provider failure: the message often embeds the response body, which can quote the prompt or the conversation.
+    /// provider failure: a message can embed the response body, which can quote the prompt or the conversation.
     /// </summary>
     internal static int? HttpStatusOf(Exception exception)
     {

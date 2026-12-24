@@ -193,8 +193,9 @@ public static class HttpRetryHelper
 
     /// <summary>
     ///     The failure for a response that is not retried: a non-retryable status, or the retry budget is
-    ///     spent. Captures the diagnostics, reads the body for the message, and disposes the response so the
-    ///     connection is not leaked. (Only the success path keeps a response alive, for the caller.)
+    ///     spent. Reads the body for the provider's error code and type, and disposes the response so the
+    ///     connection is not leaked. (Only the success path keeps a response alive, for the caller.) The body
+    ///     itself stays out of the message: it can quote the prompt.
     /// </summary>
     private static async Task<HttpRequestException> FailedResponseExceptionAsync(
         HttpResponseMessage response,
@@ -222,13 +223,7 @@ public static class HttpRetryHelper
             response.Dispose();
         }
 
-        var errorMessage = $"HTTP request failed with status {statusCode} ({reasonPhrase})";
-        if (!string.IsNullOrWhiteSpace(responseBody))
-        {
-            errorMessage += $". Response body: {responseBody}";
-        }
-
-        return new HttpRequestException(errorMessage, null, statusCode);
+        return new ProviderHttpException(statusCode, reasonPhrase, responseBody);
     }
 
     /// <summary>
@@ -314,8 +309,8 @@ public static class HttpRetryHelper
         ArgumentNullException.ThrowIfNull(exception);
 
         // When the exception carries an HTTP status code, classify strictly by that status. This avoids
-        // wrongly retrying a non-retryable status (e.g. 400/401) just because its response body, which the
-        // helper embeds in the exception message, happens to mention "500"/"timeout"/etc.
+        // wrongly retrying a non-retryable status (e.g. 400/401) just because its message, which another
+        // client may build from the response body, happens to mention "500"/"timeout"/etc.
         if (exception.StatusCode is { } statusCode)
         {
             return (retryOptions ?? RetryOptions.Default).IsRetryableStatusCode(statusCode);

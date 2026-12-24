@@ -19,8 +19,8 @@ namespace AchieveAi.LmDotnetTools.Misc.Web.Jina;
 ///
 ///     Log hygiene: the base service's HTTP-retry logging is deliberately suppressed by passing
 ///     <see cref="NullLogger.Instance" /> to <see cref="BaseHttpService" />, because the inherited
-///     retry helper can log <c>HttpRequestException.Message</c> — which may embed the raw upstream
-///     response body (and therefore secrets) — at Warning. The caller-supplied logger is retained and
+///     retry helper logs exception messages at Warning. It keeps the upstream response body out of its own,
+///     but a message raised by another layer may still hold a URL. The caller-supplied logger is retained and
 ///     used only for the provider's own minimal, sanitized diagnostics: a single host-only debug line.
 ///     URLs, query strings, request/response bodies, and the Authorization header are never logged.
 /// </summary>
@@ -38,7 +38,7 @@ public sealed class JinaWebProvider : BaseHttpService, IWebFetchProvider, IWebSe
     /// <summary>
     ///     The provider's own logger, used only for minimal, sanitized host-only diagnostics. The base
     ///     service is intentionally wired to <see cref="NullLogger.Instance" /> (see class remarks) so
-    ///     the inherited retry logging never emits raw upstream bodies or secrets.
+    ///     the inherited retry logging never emits a URL or a secret.
     /// </summary>
     private readonly ILogger _logger;
 

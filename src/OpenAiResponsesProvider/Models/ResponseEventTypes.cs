@@ -11,6 +11,10 @@ public static class ResponseEventTypes
     public const string ResponseInProgress = "response.in_progress";
     public const string ResponseCompleted = "response.completed";
     public const string ResponseFailed = "response.failed";
+    public const string ResponseIncomplete = "response.incomplete";
+
+    /// <summary>A failure of the stream itself. It carries the error at the top level, with no response.</summary>
+    public const string Error = "error";
 
     public const string OutputItemAdded = "response.output_item.added";
     public const string OutputItemDone = "response.output_item.done";

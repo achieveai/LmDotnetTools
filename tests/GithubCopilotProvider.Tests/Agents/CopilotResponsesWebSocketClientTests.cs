@@ -123,6 +123,27 @@ public sealed class CopilotResponsesWebSocketClientTests
         events.Last().Should().BeOfType<ResponseLifecycleEvent>();
     }
 
+    [Theory]
+    [InlineData("""{"type":"response.failed","response":{"id":"r","error":{"code":"server_error"}}}""")]
+    [InlineData("""{"type":"response.incomplete","response":{"id":"r"}}""")]
+    [InlineData("""{"type":"error","code":"server_error","message":"broke"}""")]
+    public async Task Turn_that_does_not_complete_ends_with_its_own_event(string lastEvent)
+    {
+        // The socket stays open after the turn, so waiting past the last event would end in a closed-socket error.
+        var fake = new FakeSocket(_ => ["""{"type":"response.created","response":{"id":"r"}}""", lastEvent]);
+        using var client = new CopilotResponsesWebSocketClient(
+            new Uri("wss://host/responses"),
+            new StubTokenProvider(),
+            new CopilotSessionContext("m", "s"),
+            socketFactory: () => fake
+        );
+
+        var events = await CollectAsync(client.StreamResponseAsync(Request()));
+
+        events.Should().HaveCount(2);
+        events[^1].Type.Should().Be(JsonDocument.Parse(lastEvent).RootElement.GetProperty("type").GetString());
+    }
+
     [Fact]
     public async Task Full_history_turn_is_not_chained_to_the_previous_response()
     {
