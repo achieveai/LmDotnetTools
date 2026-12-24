@@ -105,8 +105,12 @@ env:
   # development (advance it with `git submodule update --remote`), so it may run ahead of this
   # tag. This tag is the released contract CI verifies; CI pulls these images and never builds
   # from the submodule.
-  # The 0.1.28 gateway image was retired. All three 0.1.31 images are available in GHCR.
-  IMAGE_TAG: '0.1.31'
+  #
+  # 0.1.34 replaces 0.1.31 after retention deleted 0.1.31 (leaving 0.1.32-0.1.34) and this job
+  # failed at `docker pull` again (#773). Gateway, agent and proxy 0.1.34 tags were verified in GHCR
+  # before this bump. 0.1.32 is the first release with staged operations (POST .../operations/{id}/stage
+  # and /start), which the SDK's command authorization needs (#1074); no live contract test covers them yet.
+  IMAGE_TAG: '0.1.34'
   GATEWAY_IMAGE: ghcr.io/achieveai/mcp-gateway
   AGENT_IMAGE: ghcr.io/achieveai/llm-sandbox-agent
   PROXY_IMAGE: ghcr.io/achieveai/egress-proxy
