@@ -111,7 +111,9 @@ public sealed class ReviewdCommittedCleanupTests
     }
 
     // The adopted slot has no native marker of this claim, so its prepared checkout may be a newer preparation of the
-    // same PR whose local work is still wanted: the committed flag does not reach it.
+    // same PR whose local work is still wanted: the committed flag does not reach it. The refusal also leaves no
+    // native marker behind, so when the held claim lapses, the reaper's discard (which skips the dirt check and
+    // preservation) finds no claim of its own to reset under.
     [SkippableFact]
     public async Task A_legacy_adoption_of_a_markerless_slot_keeps_refusing_its_local_data()
     {
@@ -133,6 +135,29 @@ public sealed class ReviewdCommittedCleanupTests
             stderr.Should().Contain("Source checkout has local data; no automatic destructive cleanup allowed.");
             File.Exists(slot.Discards).Should().BeFalse("nothing is reset");
             File.Exists(slot.Prepared).Should().BeTrue();
+            File.Exists(slot.Marker).Should().BeFalse("a refused adoption claims nothing natively");
+
+            foreach (
+                var reclaim in (JsonObject[])
+                    [
+                        [],
+                        new JsonObject { ["failedPreparation"] = true },
+                    ]
+            )
+            {
+                var (reapExit, _, reapStderr) = await ReviewdAutoSlotTests.NativePhaseAsync(
+                    python,
+                    root,
+                    "cleanup",
+                    7,
+                    "A",
+                    extra: reclaim
+                );
+                reapExit.Should().NotBe(0, "the lapsed claim's discard has no native claim to reset under");
+                reapStderr.Should().MatchRegex("Native claim changed|Unclaimed native predecessor remains");
+                File.Exists(slot.Discards).Should().BeFalse("the newer preparation is still not reset");
+                File.Exists(slot.Prepared).Should().BeTrue();
+            }
         }
         finally
         {
@@ -164,13 +189,33 @@ public sealed class ReviewdCommittedCleanupTests
                 .Select(path => path!.GetValue<string>())
                 .Should()
                 .Equal(@"obj/back\\slash.o", @"obj/bad\xff.o");
-            var receipt = new JsonObject { ["stage"] = "completed-verified", ["cleanup"] = result };
+            // The runner stores the result on the receipt and releases the claim with it in one transaction.
+            const string ownerKey = "reviewd/slot-owner/workspace/nova/2";
+            const string attemptKey = "reviewd/review-attempt/nova/7";
+            var receipt = new JsonObject
+            {
+                ["stage"] = "completed-verified",
+                ["claimToken"] = "A",
+                ["cleanup"] = result,
+            };
             using (var connection = PrThreadBindings.Connection(database))
             {
+                connection.Open();
                 var store = new SqliteKvStore(connection);
-                await store.SetAsync("reviewd/review-attempt/nova/7", receipt);
-                var saved = await store.GetAsync<JsonObject>("reviewd/review-attempt/nova/7");
-                saved!["cleanup"]!["droppedFromSource"]!["count"]!.GetValue<int>().Should().Be(2);
+                await store.SetAsync(ownerKey, new JsonObject { ["claimToken"] = "A", ["state"] = "owned" });
+                await store.SetAsync(attemptKey, receipt);
+                await SlotRelease.ReleaseAsync(connection, ownerKey, "A", attemptKey, receipt, CancellationToken.None);
+
+                (await store.GetAsync<JsonObject>(ownerKey))!["state"]!.GetValue<string>().Should().Be("released");
+                var saved = (await store.GetAsync<JsonObject>(attemptKey))!;
+                saved["cleanupState"]!.GetValue<string>().Should().Be("released");
+                var dropped = saved["cleanup"]!["droppedFromSource"]!;
+                dropped["count"]!.GetValue<int>().Should().Be(2);
+                dropped["paths"]!
+                    .AsArray()
+                    .Select(path => path!.GetValue<string>())
+                    .Should()
+                    .Equal(@"obj/back\\slash.o", @"obj/bad\xff.o");
             }
         }
         finally

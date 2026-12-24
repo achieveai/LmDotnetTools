@@ -1080,6 +1080,11 @@ elif phase == 'cleanup':
                                 and previous.get('claimToken') == args['claimToken'] and previous.get('pr') == pr
                                 and previous.get('state') == 'owned')
         if previous is None and args.get('adopt'):
+            # Refuse local data before writing the adopted marker: a marker left behind by a refused adoption would let
+            # the lapsed-owner reaper's discard (no dirt check, no preservation) reset a newer same-PR preparation.
+            if not args.get('discard') and source_local_data(git_status(source, read_only=True),
+                                                             git_ignored_paths(source, read_only=True)):
+                raise ReviewError('Source checkout has local data; no automatic destructive cleanup allowed.')
             prepared_path = state.prepared_slot_path(pool.repo_key, slot)
             if prepared_path.exists():
                 prepared = json.loads(prepared_path.read_text())
