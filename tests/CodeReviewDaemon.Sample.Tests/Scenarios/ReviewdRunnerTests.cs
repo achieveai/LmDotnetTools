@@ -4190,6 +4190,8 @@ public sealed class ReviewdRunnerTests
                 phases.Add(phase);
                 phase.Should().Be("cleanup");
                 args["head"]!.GetValue<string>().Should().Be(new string('a', 40));
+                // A review that failed before committing never lets cleanup reset a source checkout it left files in.
+                args["reviewCommitted"]!.GetValue<bool>().Should().BeFalse();
                 if (scenario == "cleanup-failure")
                 {
                     throw new InvalidOperationException("Native reset refused");
@@ -7300,6 +7302,7 @@ public sealed class ReviewdRunnerTests
         Exception? lostCommit = null;
         var commitOperations = new List<string>();
         var commitRequests = new List<string>();
+        var cleanupCommitted = new List<bool?>();
         var verifyThread = 7;
         try
         {
@@ -7317,6 +7320,9 @@ public sealed class ReviewdRunnerTests
             var first = (await store.GetAsync<JsonObject>(key))!;
             first["stage"]!.GetValue<string>().Should().Be("completed-verified");
             phases.Should().Equal("prepare", "inspect", "inspect", "verify", "commit", "cleanup");
+            // AgentWorkBench #331: a committed review tells cleanup so, and files it left in the source checkout no
+            // longer fail the run and hold the slot.
+            cleanupCommitted.Should().Equal(true);
             // The review gets a sandbox of its own, jailed to its PR folder, and leaves it to retire when it is done.
             var provision = JsonNode.Parse(
                 handler
@@ -7863,6 +7869,10 @@ public sealed class ReviewdRunnerTests
             {
                 verifySummaryThreads.Add(args["summaryThreads"]!.ToJsonString());
                 verifyRequests.Add(args.ToJsonString());
+            }
+            if (phase == "cleanup")
+            {
+                cleanupCommitted.Add(args["reviewCommitted"]?.GetValue<bool>());
             }
             if (phase == "commit")
             {

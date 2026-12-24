@@ -2271,6 +2271,13 @@ internal static class ReviewRunner
             }
 
             await SlotRelease.AssertCurrentAsync(connection, ownerKey, claimToken, ct);
+            // A committed review's record is posted, verified and archived; what is left in the PR source checkout is
+            // reviewer scratch (most often build output), so cleanup resets it instead of refusing and holding the
+            // slot. Before the commit, local data there may still be wanted, and cleanup keeps refusing. A legacy
+            // adoption has no native marker of this claim, so its slot may hold a newer preparation: it stays
+            // clean-only (the sandbox script also trusts the flag only under this claim's own marker).
+            args["reviewCommitted"] =
+                receipt["stage"]?.GetValue<string>() == "completed-verified" && args["adopt"]?.GetValue<bool>() != true;
             receipt["cleanupState"] = "pending";
             var operation = Guid.NewGuid().ToString("N");
             receipt["cleanupOperationId"] = operation;
@@ -2301,6 +2308,12 @@ internal static class ReviewRunner
             }
 
             receipt["cleanup"] = result;
+            if (result["droppedFromSource"]?["count"]?.GetValue<int>() is int dropped and > 0)
+            {
+                Console.Error.WriteLine(
+                    $"{repo.DisplayName} #{pr}: cleanup dropped {dropped} local path(s) the review left in the source checkout."
+                );
+            }
             if (failedCleanup || args["failedPreparation"]?.GetValue<bool>() == true)
             {
                 receipt["stage"] = "failed-released";
