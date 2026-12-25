@@ -4116,6 +4116,7 @@ public sealed class SubAgentManager : IAsyncDisposable
                     ? null
                     : new ScopedPendingQuestionObserver(PendingQuestionObserver, agentName: spawnName ?? template.Name),
                 // A child works in its parent's sandbox, so its large output is saved to the same place.
+                RunEndCheck = _options.ChildRunEndCheckFactory?.Invoke(agentId, spawnName ?? template.Name ?? agentId),
                 ToolOutputSpill = (_parentAgent as MultiTurnAgentBase)?.ToolOutputSpill,
                 // A host sets the unsaved-row limit on the agents it builds, which are roots; a child, spawned or
                 // rebuilt here, takes its parent's, so the limit covers the whole tree (#1038).

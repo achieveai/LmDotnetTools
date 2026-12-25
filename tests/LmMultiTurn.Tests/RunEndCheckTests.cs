@@ -1,0 +1,317 @@
+using System.Runtime.CompilerServices;
+using AchieveAi.LmDotnetTools.LmCore.Agents;
+using AchieveAi.LmDotnetTools.LmCore.Core;
+using AchieveAi.LmDotnetTools.LmCore.Messages;
+using AchieveAi.LmDotnetTools.LmCore.Middleware;
+using AchieveAi.LmDotnetTools.LmMultiTurn;
+using AchieveAi.LmDotnetTools.LmMultiTurn.Lifecycle;
+using AchieveAi.LmDotnetTools.LmMultiTurn.Messages;
+using FluentAssertions;
+using Moq;
+using Xunit;
+
+namespace LmMultiTurn.Tests;
+
+/// <summary>
+/// The run-end check (<see cref="RunEndCheckOptions"/>): a host's question to an agent that is about to
+/// end its run, asked out of view.
+/// </summary>
+public class RunEndCheckTests
+{
+    private const string Prompt = "Tasks t1 and t2 are open. Finish them or update the board.";
+
+    private readonly Mock<IStreamingAgent> _model = new();
+    private readonly List<IMessage[]> _requests = [];
+    private int _workCalls;
+    private int _closeCalls;
+    private int _evaluations;
+    private readonly List<RunEndCheckAnswer> _answers = [];
+
+    [Fact]
+    public async Task A_board_only_answer_runs_out_of_view_and_the_run_ends_on_the_reply_before_it()
+    {
+        Script(Work("w1"), Say("Done."), Call("close-task", "c1"));
+
+        await using var loop = Loop();
+        var seen = await RunAsync(loop, "do it");
+
+        _closeCalls.Should().Be(1, "the board call is the agent's answer and must take effect");
+        _answers.Should().Equal(RunEndCheckAnswer.SilentTools);
+        LastText(seen).Should().Be("Done.");
+        seen.OfType<ToolCallMessage>().Should().NotContain(m => m.FunctionName == "close-task");
+        seen.OfType<ToolCallResultMessage>().Should().NotContain(m => m.ToolCallId == "c1");
+        seen.OfType<TextMessage>().Should().NotContain(m => m.Text == Prompt);
+        IsCheck(_requests[2]).Should().BeTrue("the third request carries the check's prompt");
+
+        // What the next run sends is what history holds: nothing of the exchange.
+        Script(Say("Hello again."));
+        _ = await RunAsync(loop, "hi");
+        _requests[^1].OfType<TextMessage>().Should().NotContain(m => m.Text == Prompt);
+        _requests[^1].OfType<ToolCallMessage>().Should().NotContain(m => m.FunctionName == "close-task");
+    }
+
+    [Fact]
+    public async Task An_answer_without_a_tool_call_is_dropped_and_the_run_ends()
+    {
+        Script(Work("w1"), Say("Done."), Say("Nothing to change."));
+
+        await using var loop = Loop();
+        var seen = await RunAsync(loop, "do it");
+
+        LastText(seen).Should().Be("Done.");
+        seen.OfType<TextMessage>().Should().NotContain(m => m.Text == "Nothing to change.");
+        seen.OfType<TextUpdateMessage>().Should().NotContain(m => m.Text.Contains("Nothing"));
+        _requests.Should().HaveCount(3);
+
+        Script(Say("Hello again."));
+        _ = await RunAsync(loop, "hi");
+        _requests[^1]
+            .OfType<TextMessage>()
+            .Should()
+            .NotContain(m => m.Text == Prompt || m.Text == "Nothing to change.");
+    }
+
+    [Fact]
+    public async Task A_work_tool_in_the_answer_is_not_run_and_the_run_goes_on_with_the_prompt_in_history()
+    {
+        // The check's answer asks for work: dropped. The next turn does the work in view, then the
+        // run is checked once more and ends.
+        Script(Work("w1"), Say("Done."), Work("hidden"), Work("w2"), Say("Really done."), Say("Nothing."));
+
+        await using var loop = Loop();
+        var seen = await RunAsync(loop, "do it");
+
+        _workCalls.Should().Be(2, "the call made in the check's answer never runs");
+        _answers.Should().Equal(RunEndCheckAnswer.BackToWork, RunEndCheckAnswer.NothingToChange);
+        seen.OfType<ToolCallMessage>().Should().NotContain(m => m.ToolCallId == "hidden");
+        LastText(seen).Should().Be("Really done.");
+        seen.OfType<TextMessage>().Should().NotContain(m => m.Text == Prompt, "a saved prompt is not published");
+
+        // Request 4 is the ordinary turn after the check: it reads the prompt from history.
+        IsCheck(_requests[3]).Should().BeTrue();
+        _requests[3]
+            .OfType<TextMessage>()
+            .Single(m => m.Text == Prompt)
+            .Should()
+            .Match(m => HostRunNotice.IsNotice((IMessage)m));
+    }
+
+    [Fact]
+    public async Task A_run_that_only_talked_is_never_checked()
+    {
+        Script(Say("Which one do you mean?"));
+
+        await using var loop = Loop();
+        _ = await RunAsync(loop, "do it");
+
+        _evaluations.Should().Be(0);
+        _requests.Should().HaveCount(1);
+    }
+
+    [Fact]
+    public async Task Nothing_to_ask_costs_no_model_call()
+    {
+        Script(Work("w1"), Say("Done."));
+
+        await using var loop = Loop(_ => null);
+        var seen = await RunAsync(loop, "do it");
+
+        _evaluations.Should().Be(1);
+        _requests.Should().HaveCount(2);
+        LastText(seen).Should().Be("Done.");
+    }
+
+    [Fact]
+    public async Task A_run_gets_at_most_its_limit_of_checks()
+    {
+        // Every check sends the agent back to work, and it stops short again each time.
+        Script(Work("w1"), Say("Done 1."), Work("h1"), Say("Done 2."), Work("h2"), Say("Done 3."));
+
+        await using var loop = Loop();
+        var seen = await RunAsync(loop, "do it");
+
+        _evaluations.Should().Be(2);
+        _requests.Should().HaveCount(6);
+        LastText(seen).Should().Be("Done 3.");
+    }
+
+    [Fact]
+    public async Task A_check_whose_model_call_fails_ends_the_run_as_if_none_were_set()
+    {
+        Script(Work("w1"), Say("Done."));
+
+        await using var loop = Loop();
+        var seen = await RunAsync(loop, "do it");
+
+        // The script ran out at the check's own request, which threw.
+        _requests.Should().HaveCount(3);
+        LastText(seen).Should().Be("Done.");
+        seen.OfType<RunCompletedMessage>().Should().ContainSingle().Which.IsError.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task A_run_at_its_turn_cap_is_not_checked_so_no_wrap_up_turn_follows_a_finished_run()
+    {
+        Script(Work("w1"), Say("Done."));
+
+        await using var loop = Loop(maxTurnsPerRun: 2);
+        var seen = await RunAsync(loop, "do it");
+
+        _evaluations.Should().Be(0);
+        _requests.Should().HaveCount(2);
+        LastText(seen).Should().Be("Done.");
+    }
+
+    [Fact]
+    public void Compaction_does_not_count_a_host_note_as_human_input()
+    {
+        var note = new AchieveAi.LmDotnetTools.LmMultiTurn.Compaction.SequencedMessage(
+            1,
+            "run",
+            null,
+            HostRunNotice.Build(Prompt)
+        );
+        var typed = new AchieveAi.LmDotnetTools.LmMultiTurn.Compaction.SequencedMessage(
+            2,
+            "run",
+            null,
+            new TextMessage { Text = "hi", Role = Role.User }
+        );
+
+        note.IsHumanRow.Should().BeFalse();
+        typed.IsHumanRow.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task A_run_start_note_reaches_the_model_and_no_subscriber()
+    {
+        Script(Say("Hello."));
+        var registry = new FunctionRegistry();
+        await using var loop = new MultiTurnAgentLoop(_model.Object, registry, "run-start-note-thread")
+        {
+            RunStartNote = _ => "2 tasks are still open.",
+        };
+
+        var seen = await RunAsync(loop, "hi");
+
+        _requests[0]
+            .OfType<TextMessage>()
+            .Should()
+            .ContainSingle(m => m.Text == "2 tasks are still open.")
+            .Which.Role.Should()
+            .Be(Role.User);
+        _requests[0].Last().Should().Match(m => HostRunNotice.IsNotice((IMessage)m), "the note follows the input");
+        seen.OfType<TextMessage>().Should().NotContain(m => m.Text == "2 tasks are still open.");
+    }
+
+    private MultiTurnAgentLoop Loop(
+        Func<RunEndCheckContext, RunEndCheckRequest?>? evaluate = null,
+        int maxTurnsPerRun = 50
+    )
+    {
+        var registry = new FunctionRegistry();
+        _ = registry.AddFunction(
+            new FunctionContract { Name = "work", Description = "Does work" },
+            (_, _, _) =>
+            {
+                _workCalls++;
+                return Task.FromResult<ToolHandlerResult>(ToolHandlerResult.FromText("ok"));
+            }
+        );
+        _ = registry.AddFunction(
+            new FunctionContract { Name = "close-task", Description = "Closes a task" },
+            (_, _, _) =>
+            {
+                _closeCalls++;
+                return Task.FromResult<ToolHandlerResult>(ToolHandlerResult.FromText("closed"));
+            }
+        );
+
+        evaluate ??= _ => new RunEndCheckRequest
+        {
+            Prompt = Prompt,
+            SilentToolNames = new HashSet<string> { "close-task" },
+        };
+        return new MultiTurnAgentLoop(_model.Object, registry, "run-end-check-thread", maxTurnsPerRun: maxTurnsPerRun)
+        {
+            RunEndCheck = new RunEndCheckOptions
+            {
+                Evaluate = context =>
+                {
+                    _evaluations++;
+                    return evaluate(context);
+                },
+                Answered = _answers.Add,
+            },
+        };
+    }
+
+    /// <summary>The model's replies, one per request, in order. A request past the end throws.</summary>
+    private void Script(params IMessage[] replies)
+    {
+        var queue = new Queue<IMessage>(replies);
+        _model
+            .Setup(a =>
+                a.GenerateReplyStreamingAsync(
+                    It.IsAny<IEnumerable<IMessage>>(),
+                    It.IsAny<GenerateReplyOptions>(),
+                    It.IsAny<CancellationToken>()
+                )
+            )
+            .Returns<IEnumerable<IMessage>, GenerateReplyOptions, CancellationToken>(
+                (messages, _, _) =>
+                {
+                    _requests.Add([.. messages]);
+                    return queue.TryDequeue(out var reply)
+                        ? Task.FromResult(ToAsyncEnumerable(reply))
+                        : throw new InvalidOperationException("The scripted model has no reply left.");
+                }
+            );
+    }
+
+    private static async Task<List<IMessage>> RunAsync(MultiTurnAgentLoop loop, string text)
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        _ = loop.RunAsync(cts.Token);
+        var seen = new List<IMessage>();
+        await foreach (
+            var message in loop.ExecuteRunAsync(
+                new UserInput([new TextMessage { Text = text, Role = Role.User }]),
+                cts.Token
+            )
+        )
+        {
+            seen.Add(message);
+        }
+
+        return seen;
+    }
+
+    private static bool IsCheck(IMessage[] request) => request.Any(HostRunNotice.IsNotice);
+
+    private static string? LastText(List<IMessage> seen) =>
+        seen.OfType<TextMessage>().LastOrDefault(m => m.Role == Role.Assistant)?.Text;
+
+    private static ToolCallMessage Work(string id) => Call("work", id);
+
+    private static ToolCallMessage Call(string name, string id) =>
+        new()
+        {
+            FunctionName = name,
+            FunctionArgs = "{}",
+            ToolCallId = id,
+            Role = Role.Assistant,
+        };
+
+    private static TextMessage Say(string text) => new() { Text = text, Role = Role.Assistant };
+
+    private static async IAsyncEnumerable<IMessage> ToAsyncEnumerable(
+        IMessage message,
+        [EnumeratorCancellation] CancellationToken ct = default
+    )
+    {
+        ct.ThrowIfCancellationRequested();
+        yield return message;
+        await Task.Yield();
+    }
+}

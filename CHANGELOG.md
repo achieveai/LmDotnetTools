@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **`MultiTurnAgentLoop`: a host can ask an agent a question as its run ends, out of view, and leave it a note as a
+  run starts.**
+  - *Run-end check.* `MultiTurnAgentLoop.RunEndCheck` (`RunEndCheckOptions`, an init property) is asked when a turn
+    ends with no tool call, in a run that called at least one tool. `Evaluate` returns the prompt, or null for nothing
+    to ask. The prompt is appended to the request only: no subscriber sees the exchange and none of it is saved. The
+    answer is read three ways. Tool calls that are all in `RunEndCheckRequest.SilentToolNames` run, and the run ends.
+    No tool call ends the run. Any other tool call runs nothing: the prompt is saved as a `HostRunNotice` and the run
+    takes another turn in view. `Answered` tells the host which. At most `MaxChecksPerRun` (2) per run. The call's usage
+    goes to the conversation ledger and its usage frame is published; it is not a lifecycle turn. A run at its turn
+    cap is not asked. Compaction does not count a `HostRunNotice` as human input. A check whose model call fails ends the run as if
+    none were set.
+  - *Run-start note.* `MultiTurnAgentLoop.RunStartNote` returns a text that is saved as a `HostRunNotice` before the
+    run's first turn and published to no subscriber. A host hides such rows from a client by
+    `HostRunNotice.MetadataKey` (`host_run_notice`), as it does elapsed-time notices.
+  - *Sub-agents.* `SubAgentOptions.ChildRunEndCheckFactory` builds the check of each spawned sub-agent from its agent
+    id and name. A sub-agent's result is still its last reply before the check.
+
 - **Provider failures: a failed Responses stream is an error, chat streams ask for their token usage, and a provider's
   own text stays out of messages and logs.**
   - *Responses API.* `response.failed` and `error` events were skipped, so the stream just ended. They now throw

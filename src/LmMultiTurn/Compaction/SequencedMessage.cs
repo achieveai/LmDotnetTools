@@ -50,11 +50,13 @@ public sealed record SequencedMessage(long Seq, string? MessageId, string? RunId
     ///     correction, so the cut declines to take it; its text is quoted into the checkpoint as a current
     ///     instruction and carried forward for the rest of the thread; and it spends the summary's human-row
     ///     budget. Excluding it here is what makes all three stop, since each reads this one predicate.
+    ///     A <see cref="HostRunNotice" /> (a run-end check's prompt, a run-start note) is excluded for the same reasons.
     /// </para>
     /// </summary>
     public bool IsHumanRow =>
         Message.Role == Role.User
         && !ElapsedTimeNotice.IsNotice(Message)
+        && !HostRunNotice.IsNotice(Message)
         && Message
             is not (
                 NotifyMessage

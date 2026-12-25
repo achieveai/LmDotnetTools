@@ -430,6 +430,14 @@ public record SubAgentOptions
     public CompactionSetup? Compaction { get; init; }
 
     /// <summary>
+    /// Builds the <see cref="Lifecycle.RunEndCheckOptions"/> of a spawned sub-agent from its agent id and
+    /// its effective name (the spawn's name, else its template's), or null for no check. Host-supplied because only
+    /// the host knows what a sub-agent of that name still owes (its open tasks on a board, say). Inherited
+    /// through <see cref="ForChildLoop"/>, so it applies at every spawn depth. Null (default) = no check.
+    /// </summary>
+    public Func<string, string, Lifecycle.RunEndCheckOptions?>? ChildRunEndCheckFactory { get; init; }
+
+    /// <summary>
     /// The options a spawned child's OWN loop runs on. Everything the host configured — templates,
     /// limits, model selection/validation, tool inheritance, per-agent providers — is preserved, but the
     /// three workflow-local spawn-authority hooks are cleared, because they belong to ONE host at ONE level
