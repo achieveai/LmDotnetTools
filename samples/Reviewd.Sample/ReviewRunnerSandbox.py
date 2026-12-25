@@ -527,6 +527,41 @@ def source_local_data(status, ignored):
     return sorted({path for _, path in status} | set(ignored))
 
 
+
+SOURCE_SAVE_KEEP = 20
+
+
+def save_source_checkout(source, store, prefix, claim):
+    # A forced reset overrides records that disagree with ours, so the checkout it wipes may be a newer preparation's,
+    # holding work someone still wants. Before the reset, commit the checkout's changed and untracked files (ignored
+    # build output is left out: it can be rebuilt) under a ref in the shared source store, so `git checkout <ref>` gets
+    # them back. A temporary index keeps the worktree and its own index untouched. Each slot keeps its newest
+    # SOURCE_SAVE_KEEP saves. Returns None when the checkout holds nothing beyond HEAD.
+    def git(*args, cwd=source, env=None):
+        return subprocess.run(['git', '-c', 'commit.gpgSign=false', *args], cwd=cwd, env=env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    head = git('rev-parse', '--verify', 'HEAD^{commit}')
+    with tempfile.TemporaryDirectory() as scratch:
+        env = {**os.environ, 'GIT_INDEX_FILE': str(Path(scratch) / 'index'),
+               'GIT_AUTHOR_NAME': 'reviewd', 'GIT_AUTHOR_EMAIL': 'reviewd@localhost',
+               'GIT_COMMITTER_NAME': 'reviewd', 'GIT_COMMITTER_EMAIL': 'reviewd@localhost'}
+        git('read-tree', head, env=env)
+        git('add', '-A', env=env)
+        tree = git('write-tree', env=env)
+        if tree == git('rev-parse', head + '^{tree}'):
+            return None
+        commit = git('commit-tree', tree, '-p', head, '-m',
+                     f'reviewd: source checkout saved before a forced reset (claim {claim})', env=env)
+    files = len([name for name in git('diff', '--name-only', '-z', head, commit).split('\0') if name])
+    ref = f"{prefix}/{re.sub(r'[^A-Za-z0-9._-]', '_', claim)}"
+    git('update-ref', ref, commit, cwd=store)
+    saved = git('for-each-ref', '--sort=-committerdate', '--format=%(refname)', prefix + '/', cwd=store).splitlines()
+    for old in saved[SOURCE_SAVE_KEEP:]:
+        git('update-ref', '-d', old, cwd=store)
+    return {'ref': ref, 'commit': commit, 'files': files}
+
+
 def cleanup_source_decision(left, review_committed):
     # Nothing inside the source checkout is ever preserved: it is a checkout of the PR, not the review's record. Before
     # a review is committed, local data there may still be wanted, so cleanup refuses and keeps the slot. Once the
@@ -1100,10 +1135,12 @@ elif phase == 'cleanup':
         # prepared predecessor, and lock serialisation guarantees we never race a live in-progress prepare.
         force = bool(args.get('force') and args.get('discard'))
         overrides = []
+        disagreed = False
         if force:
             forced_path = state.prepared_slot_path(pool.repo_key, slot)
             prepared_pr = json.loads(forced_path.read_text()).get('pr') if forced_path.exists() else None
             overrides = forced_overrides(previous, args, pr, prepared_pr)
+            disagreed = bool(overrides)
             previous = owned_marker(previous, args['claimToken'], pr)
             atomic_json(marker, previous)
         elif adoptable(previous, args):
@@ -1151,7 +1188,23 @@ elif phase == 'cleanup':
             if legacy is not None and legacy.get('pr') != pr and legacy.get('pr_number') != pr:
                 if not force:
                     raise ReviewError('Legacy native owner differs; no automatic reset allowed.')
+                disagreed = True
                 overrides.append(f"legacy pool run for PR {legacy.get('pr') or legacy.get('pr_number')}")
+            # A forced reset that overrides a disagreement saves the source checkout first. A save that fails never
+            # holds the slot (the reset still runs, as before), but the result says so.
+            saved_source = None
+            if force and disagreed:
+                try:
+                    saved_source = save_source_checkout(source, pool.store, f'refs/reviewd/preserved/{pool.repo_key}/{slot}',
+                                                        args['claimToken'])
+                except Exception as error:
+                    detail = (getattr(error, 'stderr', None) or str(error)).strip().splitlines()
+                    saved_source = {'error': f"{type(error).__name__}: {detail[-1] if detail else ''}"[:300]}
+                if saved_source and 'error' in saved_source:
+                    overrides.append(f"source checkout save failed ({saved_source['error']})")
+                elif saved_source:
+                    overrides.append(f"source checkout saved at {saved_source['ref']} "
+                                     f"({saved_source['commit'][:12]}, {saved_source['files']} file(s))")
             if prepared_path.exists():
                 result = _discard_prepared_slot(writable, pool, slot, confirm='YES')
             elif legacy is not None:
@@ -1175,7 +1228,8 @@ elif phase == 'cleanup':
             atomic_json(marker, previous)
             print(json.dumps({'claimToken': args['claimToken'], 'cleanBaselineVerified': True,
                               'evidencePreserved': preserved is not None, 'preservation': preserved, 'reset': result,
-                              'forced': overrides, 'droppedFromSource': dropped_from_source}))
+                              'forced': overrides, 'droppedFromSource': dropped_from_source,
+                              'savedSource': saved_source}))
 elif phase == 'verify' and args.get('shadow'):
     # A shadow review posts nothing (its conversation had read-only egress), so there is nothing on the PR to verify.
     # Its record is would_post.json: check it names the prepared revision and holds well-formed would-post comments.
