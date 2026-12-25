@@ -17,6 +17,9 @@ namespace LmMultiTurn.Tests.Persistence;
 public sealed class SqliteConversationStoreWriteQueueTests : IAsyncLifetime
 {
     private static readonly TimeSpan Bound = TimeSpan.FromSeconds(2);
+
+    /// <summary>For a wait that only needs to finish: a busy machine may take seconds to start a task.</summary>
+    private static readonly TimeSpan Slow = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan Settle = TimeSpan.FromMilliseconds(300);
 
     private readonly string _databasePath = Path.Combine(Path.GetTempPath(), $"writeq_{Guid.NewGuid():N}.db");
@@ -181,7 +184,7 @@ public sealed class SqliteConversationStoreWriteQueueTests : IAsyncLifetime
                 }
             )
         );
-        await entered.Task.WaitAsync(Bound);
+        await entered.Task.WaitAsync(Slow);
 
         Task saveA;
         try
@@ -207,7 +210,7 @@ public sealed class SqliteConversationStoreWriteQueueTests : IAsyncLifetime
             release.Set();
         }
 
-        await Task.WhenAll(update, saveA).WaitAsync(Bound);
+        await Task.WhenAll(update, saveA).WaitAsync(Slow);
 
         // The save queued behind the update, so it landed last and the update did not overwrite it (#745).
         (await store.LoadMetadataAsync("thread-a"))!
@@ -357,7 +360,7 @@ public sealed class SqliteConversationStoreWriteQueueTests : IAsyncLifetime
         );
         try
         {
-            await entered.Task.WaitAsync(Bound);
+            await entered.Task.WaitAsync(Slow);
 
             // A second writer queues on the same gate and gives up; the gate stays for the writer still inside.
             using var cancel = new CancellationTokenSource();
@@ -372,7 +375,7 @@ public sealed class SqliteConversationStoreWriteQueueTests : IAsyncLifetime
             release.Set();
         }
 
-        await update.WaitAsync(Bound);
+        await update.WaitAsync(Slow);
         store.MetadataGateCount.Should().Be(0);
     }
 
