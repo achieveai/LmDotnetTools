@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Diagnostics;
 using AchieveAi.LmDotnetTools.LmCore.Models;
@@ -413,12 +414,12 @@ public sealed class IndexedConversationStoreTests : IDisposable
         InMemoryConversationStore Metadata,
         FakeTimeProvider Time,
         string Blocker
-    )> FaultedStoreAsync()
+    )> FaultedStoreAsync(FakeTimeProvider? time = null)
     {
+        time ??= new FakeTimeProvider();
         var blocker = Path.Combine(_directory, "index-dir");
         var metadata = new InMemoryConversationStore();
         var counting = new CountingConversationStore(metadata);
-        var time = new FakeTimeProvider();
         var store = new IndexedConversationStore(counting, Path.Combine(blocker, ".index.json"), time);
         await store.InitializeAsync();
         Directory.Delete(blocker, recursive: true);
@@ -532,6 +533,49 @@ public sealed class IndexedConversationStoreTests : IDisposable
 
         (await store.ReadChildrenAsync("root", true)).Should().ContainSingle(n => n.ThreadId == "subagent-child");
         counting.ListThreadsCallCount.Should().Be(3);
+    }
+
+    /// <summary>
+    /// A caller canceled once it holds the gate, whose recheck finds the attempt already spent by the reader
+    /// before it, sees its cancellation and not that reader's fault.
+    /// </summary>
+    [Fact]
+    public async Task FailedPublication_CanceledAfterTheGateIsGrantedRethrows_WhenNoRebuildIsDue()
+    {
+        var clock = new ScriptedClock();
+        var (store, counting, _, _, _) = await FaultedStoreAsync(clock);
+        clock.Advance(TimeSpan.FromSeconds(30));
+        using var cancel = new CancellationTokenSource();
+        Task? queued = null;
+        clock.OnNextReads(
+            // The first reader: due, then due again once it holds the gate. Before it spends the attempt, the
+            // second reader also finds the repair due and queues for the gate.
+            () => { },
+            () => queued = store.ReadChildrenAsync("root", true, cancel.Token),
+            () => { },
+            // The second reader holds the gate and rechecks; the first one's rebuild has failed by now.
+            cancel.Cancel
+        );
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.ReadChildrenAsync("root", true));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => queued!);
+        counting.ListThreadsCallCount.Should().Be(2, "the startup backfill and the first reader's rebuild");
+    }
+
+    // Runs one step before each of the next clock reads, so a test can act between two reads the store makes.
+    private sealed class ScriptedClock : FakeTimeProvider
+    {
+        private readonly ConcurrentQueue<Action> _steps = new();
+
+        public void OnNextReads(params Action[] steps) => Array.ForEach(steps, _steps.Enqueue);
+
+        public override DateTimeOffset GetUtcNow()
+        {
+            if (_steps.TryDequeue(out var step))
+                step();
+            return base.GetUtcNow();
+        }
     }
 
     [Fact]

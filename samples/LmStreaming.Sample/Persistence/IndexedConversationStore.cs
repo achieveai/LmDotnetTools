@@ -135,7 +135,11 @@ public sealed class IndexedConversationStore(
             lock (_gate)
             {
                 if (!RepairDue(out var now))
+                {
+                    // Canceled since the gate was granted: say so, not the fault the caller would read next.
+                    ct.ThrowIfCancellationRequested();
                     return;
+                }
                 reserved = _nextRepairAt;
                 _nextRepairAt = now + FaultRepairInterval;
             }
