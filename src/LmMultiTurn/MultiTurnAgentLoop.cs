@@ -280,6 +280,22 @@ public sealed class MultiTurnAgentLoop
     // case no notice is ever appended and the turn loop is unchanged.
     private readonly ElapsedTimeNoticeTracker? _elapsedTimeNotice;
 
+    // Set while a run-end check streams: its messages go to no subscriber.
+    private volatile bool _runEndCheckStreaming;
+
+    /// <summary>
+    /// The host's check of an agent that is about to end its run, or null (default) for none. An init
+    /// property rather than a constructor argument, to keep the published constructor's signature.
+    /// </summary>
+    public RunEndCheckOptions? RunEndCheck { get; init; }
+
+    /// <summary>
+    /// A host's note for the model at the start of a run, given the run's id, or null (default, and the
+    /// answer for "nothing to say"). It is saved as a <see cref="HostRunNotice"/> before the run's first
+    /// turn and published to no subscriber. A throw is logged and reads as null.
+    /// </summary>
+    public Func<string, string?>? RunStartNote { get; init; }
+
     /// <summary>Estimated tokens of the tool definitions every request carries (compaction's fixed prefix).</summary>
     internal long ToolSchemaTokens { get; private set; }
 
@@ -1871,6 +1887,10 @@ public sealed class MultiTurnAgentLoop
         // new turn, and it is cleared as soon as that turn consumes it.
         var recoveryCount = TakeCarriedRecoveryBudget(runId);
         ResumeSentinel? pendingResume = null;
+
+        // A run-end check is for a run that worked: one that only talked is never asked.
+        var calledTools = false;
+        var runEndChecks = 0;
         _compaction?.OnRunStarted();
         _elapsedTimeNotice?.OnRunStarted();
 
@@ -1937,6 +1957,12 @@ public sealed class MultiTurnAgentLoop
                         runId
                     );
                 }
+            }
+
+            // After the run's input, before its first turn. Saved, never published, like the notice below.
+            if (turnCount == 0 && RunStartNoteFor(runId) is { } runStartNote)
+            {
+                AddToHistory(HostRunNotice.Build(runStartNote));
             }
 
             // Experimental elapsed-time notice: appended to history HERE, at the turn boundary, where
@@ -2098,10 +2124,25 @@ public sealed class MultiTurnAgentLoop
 
             if (!turn.HasToolCalls)
             {
+                if (
+                    calledTools
+                    && RunEndCheck is { } runEndCheck
+                    && runEndChecks < runEndCheck.MaxChecksPerRun
+                    // A check may send the agent back to work, which needs a turn: at the cap there is none,
+                    // and going round would read as a cap hit and run the wrap-up turn.
+                    && turnCount < MaxTurnsPerRun
+                    && await RunEndCheckSendsBackToWorkAsync(runEndCheck, runId, runEndChecks++, ct)
+                )
+                {
+                    continue;
+                }
+
                 Logger.LogDebug("No tool calls in turn {Turn}, run complete", turnCount);
                 brokeEarly = true;
                 break;
             }
+
+            calledTools = true;
         }
 
         // Only a genuine cap hit reaches here without brokeEarly: the loop ran out of turn budget
@@ -2119,6 +2160,182 @@ public sealed class MultiTurnAgentLoop
             );
             await ExecuteWrapUpTurnAsync(runId, ct);
         }
+    }
+
+    private string? RunStartNoteFor(string runId)
+    {
+        try
+        {
+            return RunStartNote?.Invoke(runId) is { } note && !string.IsNullOrWhiteSpace(note) ? note : null;
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(
+                ex,
+                "The run-start note of run {RunId} could not be built; the run starts without it",
+                runId
+            );
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Asks the host's <see cref="RunEndCheck"/> of an agent whose turn made no tool call, out of view.
+    /// True when the agent answered by going back to work: the prompt is then in history and the run
+    /// takes another turn. False ends the run, with nothing of the exchange saved or shown.
+    /// </summary>
+    /// <remarks>
+    /// The same technique as <see cref="ExecuteWrapUpTurnAsync"/>: the prompt rides on the SENT messages
+    /// only. Nothing the model streams here is published or added to history, except its usage frame, so a
+    /// subscriber's last message stays the reply that came before. The call's usage goes to the conversation
+    /// ledger. It is not a lifecycle turn. Best-effort: a failed call ends the run as if no check were set.
+    /// </remarks>
+    private async Task<bool> RunEndCheckSendsBackToWorkAsync(
+        RunEndCheckOptions check,
+        string runId,
+        int checksSoFar,
+        CancellationToken ct
+    )
+    {
+        RunEndCheckRequest? request;
+        try
+        {
+            request = check.Evaluate(new RunEndCheckContext(ThreadId, runId, checksSoFar));
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Run-end check of run {RunId} could not be evaluated; the run ends", runId);
+            return false;
+        }
+
+        if (request is null || string.IsNullOrWhiteSpace(request.Prompt))
+        {
+            return false;
+        }
+
+        var generationId = Guid.NewGuid().ToString("N");
+        var notice = HostRunNotice.Build(request.Prompt);
+        List<ToolCallMessage> calls = [];
+        try
+        {
+            var options = DefaultOptions with { RunId = runId, ThreadId = ThreadId, GenerationId = generationId };
+            var messagesToSend = (_compaction?.BuildView() ?? GetMessagesWithSystemPrompt()).Concat([notice]).ToList();
+            AddToolImagesToRequest(messagesToSend);
+
+            if (_compaction?.CheckSetup(_compaction.MayRefuseSetup) is not null)
+            {
+                return false;
+            }
+
+            _runEndCheckStreaming = true;
+            var stream = await GenerateObservingRetriesAsync(messagesToSend, options, runId, generationId, ct);
+            await foreach (var msg in stream.WithCancellation(ct))
+            {
+                if (msg is UsageMessage usage)
+                {
+                    // Published as well as recorded: a parent folds a sub-agent's usage into the root's
+                    // total from the usage frames the child publishes.
+                    RecordRunEndCheckUsage(usage);
+                    await PublishToAllAsync(usage, ct);
+                }
+                else if (msg is ToolCallMessage { ExecutionTarget: ExecutionTarget.LocalFunction } call)
+                {
+                    calls.Add(call);
+                }
+            }
+        }
+        catch (Exception ex) when (!IsRunCancellation(ex, ct))
+        {
+            Logger.LogWarning(ex, "Run-end check of run {RunId} failed; the run ends without it", runId);
+            return false;
+        }
+        finally
+        {
+            _runEndCheckStreaming = false;
+        }
+
+        if (calls.Count == 0)
+        {
+            Logger.LogInformation("Run-end check {Check} of run {RunId}: nothing to change", checksSoFar + 1, runId);
+            TellRunEndCheckAnswer(check, RunEndCheckAnswer.NothingToChange, runId);
+            return false;
+        }
+
+        if (!calls.TrueForAll(c => c.FunctionName is { } name && request.SilentToolNames.Contains(name)))
+        {
+            // Nothing of the answer ran. The next turn reads the prompt from history and does the work in view.
+            AddToHistory(notice);
+            Logger.LogInformation(
+                "Run-end check {Check} of run {RunId}: the agent went back to work",
+                checksSoFar + 1,
+                runId
+            );
+            TellRunEndCheckAnswer(check, RunEndCheckAnswer.BackToWork, runId);
+            return true;
+        }
+
+        foreach (var call in calls)
+        {
+            if (string.IsNullOrEmpty(call.ToolCallId))
+            {
+                continue;
+            }
+
+            try
+            {
+                _ = await ExecuteToolCallAsync(
+                    call,
+                    runId,
+                    generationId,
+                    new StrongBox<(ToolOutputSpillOptions Spill, ToolCallResult Full)?>(),
+                    ct
+                );
+            }
+            catch (Exception ex) when (!IsRunCancellation(ex, ct))
+            {
+                Logger.LogWarning(
+                    ex,
+                    "Run-end check of run {RunId}: tool {FunctionName} failed out of view",
+                    runId,
+                    call.FunctionName
+                );
+            }
+        }
+
+        Logger.LogInformation(
+            "Run-end check {Check} of run {RunId}: {Count} tool call(s) ran out of view",
+            checksSoFar + 1,
+            runId,
+            calls.Count
+        );
+        TellRunEndCheckAnswer(check, RunEndCheckAnswer.SilentTools, runId);
+        return false;
+    }
+
+    private void TellRunEndCheckAnswer(RunEndCheckOptions check, RunEndCheckAnswer answer, string runId)
+    {
+        try
+        {
+            check.Answered?.Invoke(answer);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "The host's handler of a run-end check answer threw in run {RunId}", runId);
+        }
+    }
+
+    /// <summary>A run-end check's usage lands in the conversation ledger, as a turn's does.</summary>
+    private void RecordRunEndCheckUsage(UsageMessage usage)
+    {
+        if (UsageLedger is null)
+        {
+            return;
+        }
+
+        UsageLedger.RecordUsage(
+            UsageRecordMapper.FromUsageMessage(usage, ThreadId, UsageExecutionKind.Primary, DefaultOptions.ModelId)
+        );
+        _ = PersistCurrentUsageAsync();
     }
 
     /// <summary>
@@ -2851,6 +3068,11 @@ public sealed class MultiTurnAgentLoop
     /// </summary>
     private async ValueTask PublishAndTrackStreamedTextAsync(IMessage message, CancellationToken ct)
     {
+        if (_runEndCheckStreaming)
+        {
+            return;
+        }
+
         await PublishToAllAsync(message, ct);
         if (message is TextUpdateMessage { IsThinking: false } update)
         {
