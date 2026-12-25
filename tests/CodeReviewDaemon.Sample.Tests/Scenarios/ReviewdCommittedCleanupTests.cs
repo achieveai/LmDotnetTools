@@ -354,7 +354,7 @@ public sealed class ReviewdCommittedCleanupTests
     // The forced marker write ends the disagreement, so the pending save is written with it: a cleanup stopped right
     // after that write still saves on its retry, and a retry after the save (its reset failed) reports that save.
     [SkippableFact]
-    public async Task A_forced_reset_retried_after_its_marker_write_saves_or_reports_its_save()
+    public async Task A_reset_retried_after_its_forced_marker_write_saves_or_reports_its_save()
     {
         var python = await RunnablePythonAsync();
         var root = await NativeRootWithSourceAsync(LeftByReview);
@@ -403,6 +403,25 @@ public sealed class ReviewdCommittedCleanupTests
                 .BeTrue(result["savedSource"]!.ToJsonString());
             Forced(result).Should().Equal("source checkout saved at refs/x (cccccccccccc, 3 file(s))");
             (await File.ReadAllLinesAsync(slot.Calls)).Should().Equal(["reset 7"], "nothing is saved twice");
+
+            // A later cleanup of this claim that is not forced (its lease was renewed) still honours the pending save.
+            await File.WriteAllTextAsync(slot.Prepared, """{"pr": 7}""");
+            await File.WriteAllTextAsync(
+                slot.Marker,
+                """{"claimToken": "A", "pr": 7, "state": "owned", "forcedSave": {"state": "pending"}}"""
+            );
+            await File.WriteAllTextAsync(
+                Path.Combine(root, "slots", "2", "src", "Nova", "tracked.txt"),
+                "changed again"
+            );
+
+            (exitCode, stdout, stderr) = await ReviewdAutoSlotTests.NativePhaseAsync(python, root, "cleanup", 7, "A");
+
+            exitCode.Should().Be(0, stderr);
+            JsonNode.Parse(stdout)!["savedSource"]!["ref"]!.GetValue<string>().Should().Be(SavedRef);
+            (await GitAsync(Path.Combine(root, "store"), null, "show", $"{SavedRef}:tracked.txt"))
+                .Should()
+                .Be("changed again");
         }
         finally
         {
@@ -438,12 +457,129 @@ public sealed class ReviewdCommittedCleanupTests
         }
     }
 
-    // A schema-2 legacy pool run names its PR in its snapshot. One for this PR agrees (no save, no override); one for
-    // another PR is a disagreement the forced reset names and saves before.
+    // A nested repository cannot be saved by the parent (an unborn one even fails `git add`): it is left out and named,
+    // in the save and in the forced report, and an assume-unchanged entry's worktree edit is still saved.
+    [SkippableFact]
+    public async Task A_forced_save_names_nested_repositories_and_keeps_assume_unchanged_edits()
+    {
+        var python = await RunnablePythonAsync();
+        var root = await NativeRootWithSourceAsync(LeftByReview);
+        try
+        {
+            var slot = new Slot(root);
+            await File.WriteAllTextAsync(slot.Prepared, """{"pr": 7}""");
+            var source = await SourceCheckoutAsync(root);
+            await GitAsync(source, null, "update-index", "--assume-unchanged", "tracked.txt");
+            foreach (var name in new[] { "lib", "born" })
+            {
+                var nested = Directory.CreateDirectory(Path.Combine(source, "vendor", name)).FullName;
+                await GitAsync(nested, null, "init", "-q");
+                await File.WriteAllTextAsync(Path.Combine(nested, "code.txt"), name);
+            }
+
+            await GitAsync(Path.Combine(source, "vendor", "born"), null, "add", "-A");
+            await GitAsync(Path.Combine(source, "vendor", "born"), null, "commit", "-q", "-m", "born");
+
+            var (exitCode, stdout, stderr) = await ForcedCleanupAsync(python, root);
+
+            exitCode.Should().Be(0, stderr);
+            var result = JsonNode.Parse(stdout)!;
+            JsonNode
+                .DeepEquals(
+                    result["savedSource"]!["unsavedNested"],
+                    new JsonObject { ["count"] = 2, ["paths"] = new JsonArray("vendor/born", "vendor/lib") }
+                )
+                .Should()
+                .BeTrue(result["savedSource"]!.ToJsonString());
+            Forced(result).Should().Contain("2 nested repositories not saved: vendor/born, vendor/lib");
+            var store = Path.Combine(root, "store");
+            (await GitAsync(store, null, "show", $"{SavedRef}:tracked.txt")).Should().Be("changed");
+            (await GitAsync(store, null, "ls-tree", "-r", "--name-only", SavedRef))
+                .Split('\n')
+                .Should()
+                .NotContain(name => name.StartsWith("vendor/", StringComparison.Ordinal));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    // An unmerged index has no tree: the worktree is still saved, and the report says the staged state was not.
+    [SkippableFact]
+    public async Task A_forced_save_of_an_unmerged_checkout_saves_its_worktree_and_says_so()
+    {
+        var python = await RunnablePythonAsync();
+        var root = await NativeRootWithSourceAsync(LeftByReview);
+        try
+        {
+            var slot = new Slot(root);
+            await File.WriteAllTextAsync(slot.Prepared, """{"pr": 7}""");
+            var source = await SourceCheckoutAsync(root);
+            await RunAsync(
+                "sh",
+                source,
+                "-c",
+                "b=$(git hash-object -w tracked.txt); "
+                    + "printf '100644 %s 1\\tconf.txt\\n100644 %s 2\\tconf.txt\\n' $b $b | git update-index --index-info"
+            );
+
+            var (exitCode, stdout, stderr) = await ForcedCleanupAsync(python, root);
+
+            exitCode.Should().Be(0, stderr);
+            var result = JsonNode.Parse(stdout)!;
+            result["savedSource"]!["stagedNotSaved"]!.GetValue<string>().Should().Be("unmerged index");
+            Forced(result).Should().Contain("staged state not saved (unmerged index)");
+            (await GitAsync(Path.Combine(root, "store"), null, "show", $"{SavedRef}:tracked.txt"))
+                .Should()
+                .Be("changed");
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    // The save writes nothing, objects included, while another shared-store writer is live: the kit's writer journal
+    // refuses it first. The reset still frees the slot, and the report says the save failed.
+    [SkippableFact]
+    public async Task A_forced_save_behind_a_live_shared_writer_writes_nothing_to_the_store()
+    {
+        var python = await RunnablePythonAsync();
+        var root = await NativeRootWithSourceAsync(LeftByReview);
+        try
+        {
+            var slot = new Slot(root);
+            await File.WriteAllTextAsync(slot.Prepared, """{"pr": 7}""");
+            await SourceCheckoutAsync(root);
+            var store = Path.Combine(root, "store");
+            var objects = await GitAsync(store, null, "count-objects");
+            await File.WriteAllTextAsync(Path.Combine(root, "state", "live-shared-writer"), "");
+
+            var (exitCode, stdout, stderr) = await ForcedCleanupAsync(python, root);
+
+            exitCode.Should().Be(0, stderr);
+            var result = JsonNode.Parse(stdout)!;
+            result["savedSource"]!["error"]!.GetValue<string>().Should().Contain("live shared writer");
+            (await GitAsync(store, null, "count-objects")).Should().Be(objects, "no object was written");
+            (await GitAsync(store, null, "for-each-ref", "refs/reviewd/")).Should().BeEmpty();
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    // A legacy pool run is read by the kit's decoder: a schema-2 run names its PR only in its snapshot, as an integer.
+    // One for this PR agrees (no save, no override); another PR, a top-level alias that conflicts with the snapshot, or
+    // a value that is no PR (a boolean) is a disagreement the forced reset names and saves before.
     [SkippableTheory]
-    [InlineData(7, false)]
-    [InlineData(9, true)]
-    public async Task A_schema_2_legacy_pool_run_is_read_by_its_snapshot_PR(int legacyPr, bool saves)
+    [InlineData("""{"snapshot": {"pr_number": 7}}""", null)]
+    [InlineData("""{"pr": 7}""", null)]
+    [InlineData("""{"snapshot": {"pr_number": 9}}""", "legacy pool run for PR 9")]
+    [InlineData("""{"pr": 7, "pr_number": 7, "snapshot": {"pr_number": 9}}""", "legacy pool run for PR 9")]
+    [InlineData("""{"snapshot": {"pr_number": true}}""", "legacy pool run naming no valid PR")]
+    public async Task A_legacy_pool_run_is_read_by_the_kits_decoder(string record, string? disagreement)
     {
         var python = await RunnablePythonAsync();
         var root = await NativeRootWithSourceAsync(LeftByReview);
@@ -452,19 +588,16 @@ public sealed class ReviewdCommittedCleanupTests
             var slot = new Slot(root);
             await SourceCheckoutAsync(root);
             await File.WriteAllTextAsync(slot.Marker, """{"claimToken": "A", "pr": 7, "state": "owned"}""");
-            await File.WriteAllTextAsync(
-                Path.Combine(root, "state", "pool-run.json"),
-                new JsonObject { ["snapshot"] = new JsonObject { ["pr_number"] = legacyPr } }.ToJsonString()
-            );
+            await File.WriteAllTextAsync(Path.Combine(root, "state", "pool-run.json"), record);
 
             var (exitCode, stdout, stderr) = await ForcedCleanupAsync(python, root);
 
             exitCode.Should().Be(0, stderr);
             var result = JsonNode.Parse(stdout)!;
-            if (saves)
+            if (disagreement is not null)
             {
                 result["savedSource"]!["ref"]!.GetValue<string>().Should().Be(SavedRef);
-                Forced(result)[0].Should().Be("legacy pool run for PR 9");
+                Forced(result)[0].Should().Be(disagreement);
             }
             else
             {
@@ -641,10 +774,34 @@ public sealed class ReviewdCommittedCleanupTests
 
     // The shared native root, with the kit's source checks reading state/source.json, and its preservation helpers and
     // the prepared-slot reset writing each call to state/calls.log. A state/verify-fails file fails the archive check.
+    // The installed review-setup kit's review_common.py, whose decoders the fixture uses unchanged.
+    private static string KitReviewCommon()
+    {
+        var file = Path.Combine(
+            "samples",
+            "CodeReviewDaemon.Sample",
+            "review-host-kit",
+            "skills",
+            "review-setup",
+            "scripts",
+            "review_common.py"
+        );
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
+        {
+            if (File.Exists(Path.Combine(dir.FullName, file)))
+            {
+                return Path.Combine(dir.FullName, file);
+            }
+        }
+
+        throw new SkipException("the review-host kit is not in this checkout");
+    }
+
     private static async Task<string> NativeRootWithSourceAsync(string source)
     {
         var root = await ReviewdAutoSlotTests.NativeRootAsync();
         await File.WriteAllTextAsync(Path.Combine(root, "state", "source.json"), source);
+        Environment.SetEnvironmentVariable("REVIEWD_KIT_COMMON", KitReviewCommon());
         var scripts = Path.Combine(root, ".claude/skills/review-setup/scripts");
         await File.AppendAllTextAsync(
             Path.Combine(scripts, "review_common.py"),
@@ -733,6 +890,13 @@ public sealed class ReviewdCommittedCleanupTests
             """
 
 
+            # A legacy pool run's PR is read by the installed kit's own decoder, taken from its source.
+            import ast as _ast
+            exec(compile(_ast.Module([node for node in _ast.parse(Path(os.environ['REVIEWD_KIT_COMMON']).read_text()).body
+                                      if isinstance(node, _ast.FunctionDef) and node.name == '_pool_run_pr_number'], []),
+                         'review_common', 'exec'))
+
+
             # The shared source store is store/ (see SourceCheckoutAsync); its lock and writer journal log each use, and
             # a legacy pool run is read from state/pool-run.json.
             SourcePool.store = property(lambda self: Path.cwd() / 'store' / '.git')
@@ -746,6 +910,8 @@ public sealed class ReviewdCommittedCleanupTests
 
             @contextlib.contextmanager
             def _shared_writer(self, *, phase):
+                if (Path.cwd() / 'state' / 'live-shared-writer').exists():
+                    raise ReviewError('Refusing: a live shared writer holds the source store.')
                 _call(f'shared-writer {phase}')
                 yield
 

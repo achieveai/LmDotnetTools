@@ -196,6 +196,7 @@ threading.Thread(target=watch_step, args=(mark, beat), daemon=True).start()
 
 scripts = root / '.claude/skills/review-setup/scripts'
 sys.path.insert(0, str(scripts))
+import review_common
 from review_common import ReviewError, ReviewState, SourcePool, repo_slug, safe_path, run_git_read
 from review_pool_admin import select_module_by_name
 
@@ -532,13 +533,13 @@ SOURCE_SAVE_KEEP = 20
 
 
 def legacy_run_pr(legacy):
-    # A legacy pool run names its PR at the top (schema 1) or in its snapshot (schema 2, as the kit reads it).
-    snapshot = legacy.get('snapshot')
-    for value in (legacy.get('pr'), legacy.get('pr_number'),
-                  snapshot.get('pr_number') if isinstance(snapshot, dict) else None):
-        if value is not None:
-            return value
-    return None
+    # The kit's own decoder decides a run with a snapshot (schema 2): it names its PR only there, as an integer (never a
+    # boolean). Only a run without one (schema 1) is read by its top-level `pr`, under the same rule. A record that
+    # names no valid PR never agrees.
+    if isinstance(legacy.get('snapshot'), dict):
+        return review_common._pool_run_pr_number(legacy)
+    value = legacy.get('pr')
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 def save_source_checkout(pool, source, prefix, claim):
@@ -548,47 +549,59 @@ def save_source_checkout(pool, source, prefix, claim):
     # committed on HEAD as the staged state, then the worktree's changed and untracked files (ignored build output is
     # left out: it can be rebuilt) on top of that. The result goes under a ref in the shared source store, so
     # `git checkout <commit>` in any checkout of it gets the work back. Each slot keeps the newest SOURCE_SAVE_KEEP
-    # saves, always including this one. Returns None when the checkout holds nothing beyond HEAD.
-    def git(*args, cwd=source, env=None, raw=False):
+    # saves, always including this one. Every Git write, objects included, runs under the shared store's lock and
+    # writer journal. Returns None when the checkout holds nothing beyond HEAD.
+    def git(*args, cwd=source, env=None, raw=False, stdin=None):
         out = subprocess.run(['git', '-c', 'commit.gpgSign=false', *args], cwd=cwd, env=env, check=True,
-                             capture_output=True, text=not raw).stdout
-        return out if raw else out.strip()
+                             capture_output=True, input=stdin).stdout
+        return out if raw else out.decode('utf-8', 'surrogateescape').strip()
 
-    head = git('rev-parse', '--verify', 'HEAD^{commit}')
-    head_tree = git('rev-parse', head + '^{tree}')
-    real_index = Path(git('rev-parse', '--path-format=absolute', '--git-path', 'index'))
-    message = f'reviewd: source checkout saved before a forced reset (claim {claim})'
-    with tempfile.TemporaryDirectory() as scratch:
-        env = {**os.environ, 'GIT_INDEX_FILE': str(Path(scratch) / 'index'),
-               'GIT_AUTHOR_NAME': 'reviewd', 'GIT_AUTHOR_EMAIL': 'reviewd@localhost',
-               'GIT_COMMITTER_NAME': 'reviewd', 'GIT_COMMITTER_EMAIL': 'reviewd@localhost'}
-        if real_index.is_file():
-            shutil.copyfile(real_index, env['GIT_INDEX_FILE'])
-        else:
-            git('read-tree', head, env=env)
-        staged_tree = git('write-tree', env=env)
-        git('add', '-A', env=env)
-        tree = git('write-tree', env=env)
-        if staged_tree == head_tree and tree == head_tree:
-            return None
-        base = head
-        if staged_tree != head_tree:
-            base = git('commit-tree', staged_tree, '-p', head, '-m', message + ' [staged]', env=env)
-        commit = git('commit-tree', tree, '-p', base, '-m', message, env=env)
-    # Paths are counted as bytes: a name that is not UTF-8 must not stop the save. A nested repository is stored as a
-    # gitlink only, which cannot bring its files back, so it is named as unsaved.
-    fields = git('diff-tree', '-r', '-z', '--no-renames', head, commit, raw=True).split(b'\0')
-    files, unsaved = 0, []
-    for meta, name in zip(fields[0::2], fields[1::2]):
-        if not name:
-            continue
-        files += 1
-        if meta.split(b' ')[1:2] == [b'160000']:
-            unsaved.append(json_safe_path(name.decode('utf-8', 'surrogateescape')))
-    ref = f"{prefix}/{re.sub(r'[^A-Za-z0-9._-]', '_', claim)}"
-    store = Path(pool.store).resolve()
-    common = Path(git('rev-parse', '--path-format=absolute', '--git-common-dir')).resolve()
     with pool.store_lock(phase='reviewd-forced-save'), pool.shared_writer(phase='reviewd-forced-save'):
+        head = git('rev-parse', '--verify', 'HEAD^{commit}')
+        head_tree = git('rev-parse', head + '^{tree}')
+        real_index = Path(git('rev-parse', '--path-format=absolute', '--git-path', 'index'))
+        message = f'reviewd: source checkout saved before a forced reset (claim {claim})'
+        notes = {}
+        with tempfile.TemporaryDirectory() as scratch:
+            env = {**os.environ, 'GIT_INDEX_FILE': str(Path(scratch) / 'index'),
+                   'GIT_AUTHOR_NAME': 'reviewd', 'GIT_AUTHOR_EMAIL': 'reviewd@localhost',
+                   'GIT_COMMITTER_NAME': 'reviewd', 'GIT_COMMITTER_EMAIL': 'reviewd@localhost'}
+            staged_tree = None
+            if real_index.is_file():
+                shutil.copyfile(real_index, env['GIT_INDEX_FILE'])
+                try:
+                    staged_tree = git('write-tree', env=env)
+                except subprocess.CalledProcessError:
+                    # An unmerged index has no tree: the staged state is not saved (the worktree still is).
+                    notes['stagedNotSaved'] = 'unmerged index'
+            if staged_tree is None:
+                git('read-tree', head, env=env)
+                staged_tree = head_tree
+            # An assume-unchanged entry would hide its worktree edits from `add`; skip-worktree entries stay (their
+            # files may be absent on purpose, and must not be saved as deleted).
+            hidden = [line[2:] for line in git('ls-files', '-z', '-v', env=env, raw=True).split(b'\0')
+                      if line[:1].islower()]
+            if hidden:
+                git('update-index', '--no-assume-unchanged', '-z', '--stdin', env=env, stdin=b'\0'.join(hidden) + b'\0')
+            # A nested repository cannot be saved by the parent (at best a gitlink, and an unborn one fails `add`), so
+            # it is left out and named.
+            nested = [name[:-1] for name in git('ls-files', '-z', '-o', '--exclude-standard', env=env,
+                                                 raw=True).split(b'\0') if name.endswith(b'/')]
+            pathspec = b'\0'.join([b'.'] + [b':(exclude,literal)' + name for name in nested]) + b'\0'
+            git('add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul', env=env, stdin=pathspec)
+            tree = git('write-tree', env=env)
+            if staged_tree == head_tree and tree == head_tree and not nested:
+                return None
+            base = head
+            if staged_tree != head_tree:
+                base = git('commit-tree', staged_tree, '-p', head, '-m', message + ' [staged]', env=env)
+            commit = git('commit-tree', tree, '-p', base, '-m', message, env=env)
+        # Paths are counted as bytes: a name that is not UTF-8 must not stop the save.
+        fields = git('diff-tree', '-r', '-z', '--no-renames', head, commit, raw=True).split(b'\0')
+        files = sum(1 for name in fields[1::2] if name)
+        ref = f"{prefix}/{re.sub(r'[^A-Za-z0-9._-]', '_', claim)}"
+        store = Path(pool.store).resolve()
+        common = Path(git('rev-parse', '--path-format=absolute', '--git-common-dir')).resolve()
         if common == store:
             git('update-ref', ref, commit)
         else:
@@ -600,9 +613,10 @@ def save_source_checkout(pool, source, prefix, claim):
                 git('fetch', '--no-tags', '--quiet', str(source), f'+{transfer}:{ref}', cwd=store)
             finally:
                 subprocess.run(['git', 'update-ref', '-d', transfer], cwd=source, capture_output=True)
-        saved = {'ref': ref, 'commit': commit, 'files': files}
-        if unsaved:
-            saved['unsavedNested'] = unsaved[:SOURCE_DROP_SAMPLE]
+        saved = {'ref': ref, 'commit': commit, 'files': files, **notes}
+        if nested:
+            saved['unsavedNested'] = {'count': len(nested), 'paths': [
+                json_safe_path(name.decode('utf-8', 'surrogateescape')) for name in sorted(nested)[:SOURCE_DROP_SAMPLE]]}
         try:
             others = [name for name in git('for-each-ref', '--sort=-committerdate', '--format=%(refname)', prefix + '/',
                                            cwd=store).splitlines() if name != ref]
@@ -1250,14 +1264,17 @@ elif phase == 'cleanup':
             if legacy is not None and legacy_run_pr(legacy) != pr:
                 if not force:
                     raise ReviewError('Legacy native owner differs; no automatic reset allowed.')
-                overrides.append(f"legacy pool run for PR {legacy_run_pr(legacy)}")
+                legacy_pr = legacy_run_pr(legacy)
+                overrides.append(f"legacy pool run for PR {legacy_pr}" if legacy_pr is not None
+                                 else 'legacy pool run naming no valid PR')
                 if 'forcedSave' not in previous:
                     previous['forcedSave'] = {'state': 'pending'}
                     atomic_json(marker, previous)
-            # A forced reset that overrides a disagreement saves the source checkout first. A save that fails never
-            # holds the slot (the reset still runs, as before), but the result says so.
+            # A forced reset that overrides a disagreement saves the source checkout first. The pending save on the
+            # marker is honoured by any later cleanup of this claim, forced or not (the lease may have been renewed
+            # since). A save that fails never holds the slot (the reset still runs, as before), but the result says so.
             saved_source = None
-            record = previous.get('forcedSave') if force else None
+            record = previous.get('forcedSave')
             if record and record.get('ref'):
                 saved_source = {key: value for key, value in record.items() if key != 'state'}
             elif record:
@@ -1273,7 +1290,12 @@ elif phase == 'cleanup':
                 overrides.append(f"source checkout saved at {saved_source['ref']} "
                                  f"({saved_source['commit'][:12]}, {saved_source['files']} file(s))")
                 if saved_source.get('unsavedNested'):
-                    overrides.append('nested repositories not saved: ' + ', '.join(saved_source['unsavedNested']))
+                    nested = saved_source['unsavedNested']
+                    shown = ', '.join(nested['paths'])
+                    more = f" (first {len(nested['paths'])})" if nested['count'] > len(nested['paths']) else ''
+                    overrides.append(f"{nested['count']} nested repositories not saved: {shown}{more}")
+                if saved_source.get('stagedNotSaved'):
+                    overrides.append(f"staged state not saved ({saved_source['stagedNotSaved']})")
                 if saved_source.get('pruneError'):
                     overrides.append(f"old source saves not pruned ({saved_source['pruneError']})")
             elif saved_source:

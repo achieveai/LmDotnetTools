@@ -1625,7 +1625,10 @@ public sealed class SlotReaperTests
                         {
                             ["claimToken"] = args["claimToken"]!.DeepClone(),
                             ["cleanBaselineVerified"] = true,
-                            ["forced"] = new JsonArray("owner marker held by claim other for PR 100"),
+                            ["forced"] = new JsonArray(
+                                "owner marker held by claim other for PR 100",
+                                "source checkout saved at refs/reviewd/preserved/nova/0/T (0123456789ab, 2 file(s))"
+                            ),
                         }
                     );
                 },
@@ -1652,7 +1655,12 @@ public sealed class SlotReaperTests
 
             calls.Should().ContainSingle().Which["force"]!.GetValue<bool>().Should().BeTrue();
             result.Status.Should().Be("reclaimed");
-            result.Detail.Should().Be("forced: owner marker held by claim other for PR 100");
+            result
+                .Detail.Should()
+                .Be(
+                    "forced: owner marker held by claim other for PR 100; "
+                        + "source checkout saved at refs/reviewd/preserved/nova/0/T (0123456789ab, 2 file(s))"
+                );
             (await store.GetAsync<JsonObject>(ownerKey))!["state"]!.GetValue<string>().Should().Be("released");
             var attempt = (await store.GetAsync<JsonObject>(attemptKey))!;
             attempt["stage"]!.GetValue<string>().Should().Be("verify-pending");
@@ -1662,7 +1670,10 @@ public sealed class SlotReaperTests
                 .AsArray()
                 .Select(o => o!.GetValue<string>())
                 .Should()
-                .Equal("owner marker held by claim other for PR 100");
+                .Equal(
+                    "owner marker held by claim other for PR 100",
+                    "source checkout saved at refs/reviewd/preserved/nova/0/T (0123456789ab, 2 file(s))"
+                );
             var released = JsonSerializer.SerializeToElement(attempt);
             PrSelection.IsReleasedForEarlierHead(released, "def456").Should().BeTrue("the new head is a fresh review");
             PrSelection.IsReleasedForEarlierHead(released, "abc123").Should().BeFalse("the posted head is not redone");
