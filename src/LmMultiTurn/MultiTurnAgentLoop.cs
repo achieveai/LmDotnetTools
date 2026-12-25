@@ -2181,8 +2181,9 @@ public sealed class MultiTurnAgentLoop
 
     /// <summary>
     /// Asks the host's <see cref="RunEndCheck"/> of an agent whose turn made no tool call, out of view.
-    /// True when the agent answered by going back to work: the prompt is then in history and the run
-    /// takes another turn. False ends the run, with nothing of the exchange saved or shown.
+    /// True when the agent answered by going back to work, or with a silent call that was refused: the prompt
+    /// is then in history and the run takes another turn. False ends the run, with nothing of the exchange
+    /// saved or shown.
     /// </summary>
     /// <remarks>
     /// The same technique as <see cref="ExecuteWrapUpTurnAsync"/>: the prompt rides on the SENT messages
@@ -2238,8 +2239,9 @@ public sealed class MultiTurnAgentLoop
                     RecordRunEndCheckUsage(usage);
                     await PublishToAllAsync(usage, ct);
                 }
-                else if (msg is ToolCallMessage { ExecutionTarget: ExecutionTarget.LocalFunction } call)
+                else if (msg is ToolCallMessage call)
                 {
+                    // A tool the provider ran itself counts too: an agent that searches is back at work.
                     calls.Add(call);
                 }
             }
@@ -2257,39 +2259,49 @@ public sealed class MultiTurnAgentLoop
         if (calls.Count == 0)
         {
             Logger.LogInformation("Run-end check {Check} of run {RunId}: nothing to change", checksSoFar + 1, runId);
-            TellRunEndCheckAnswer(check, RunEndCheckAnswer.NothingToChange, runId);
+            TellRunEndCheckAnswer(check, new(RunEndCheckAnswer.NothingToChange, 0), runId);
             return false;
         }
 
-        if (!calls.TrueForAll(c => c.FunctionName is { } name && request.SilentToolNames.Contains(name)))
+        if (
+            !calls.TrueForAll(c =>
+                c is { ExecutionTarget: ExecutionTarget.LocalFunction, FunctionName: { } name }
+                && request.SilentToolNames.Contains(name)
+                // The loop's own tools that park a run: they must not arm or ask where nothing can wait.
+                && !EarlySettlePlaceholders.CanPark(name)
+            )
+        )
         {
-            // Nothing of the answer ran. The next turn reads the prompt from history and does the work in view.
+            // The loop ran nothing of the answer. The next turn reads the prompt from history and does the work in view.
             AddToHistory(notice);
             Logger.LogInformation(
                 "Run-end check {Check} of run {RunId}: the agent went back to work",
                 checksSoFar + 1,
                 runId
             );
-            TellRunEndCheckAnswer(check, RunEndCheckAnswer.BackToWork, runId);
+            TellRunEndCheckAnswer(check, new(RunEndCheckAnswer.BackToWork, 0), runId);
             return true;
         }
 
+        // Each call with why it did not take effect, null when it did.
+        List<(ToolCallMessage Call, string? Refusal)> ran = [];
         foreach (var call in calls)
         {
-            if (string.IsNullOrEmpty(call.ToolCallId))
-            {
-                continue;
-            }
-
+            string? refusal;
             try
             {
-                _ = await ExecuteToolCallAsync(
+                var result = await ExecuteToolCallAsync(
                     call,
                     runId,
                     generationId,
                     new StrongBox<(ToolOutputSpillOptions Spill, ToolCallResult Full)?>(),
                     ct
                 );
+                // Nothing out of view can wait for a deferred result, so the agent calls that tool in view.
+                refusal =
+                    result.IsDeferred ? "it needs a result that arrives later"
+                    : result.IsError ? result.Result
+                    : null;
             }
             catch (Exception ex) when (!IsRunCancellation(ex, ct))
             {
@@ -2299,28 +2311,50 @@ public sealed class MultiTurnAgentLoop
                     runId,
                     call.FunctionName
                 );
+                refusal = ex.Message;
             }
+
+            ran.Add((call, refusal));
         }
 
+        var applied = ran.Count(static c => c.Refusal is null);
         Logger.LogInformation(
-            "Run-end check {Check} of run {RunId}: {Count} tool call(s) ran out of view",
+            "Run-end check {Check} of run {RunId}: {Applied} of {Count} tool call(s) applied out of view",
             checksSoFar + 1,
             runId,
-            calls.Count
+            applied,
+            ran.Count
         );
-        TellRunEndCheckAnswer(check, RunEndCheckAnswer.SilentTools, runId);
-        return false;
+        if (applied == ran.Count)
+        {
+            TellRunEndCheckAnswer(check, new(RunEndCheckAnswer.SilentTools, applied), runId);
+            return false;
+        }
+
+        // The agent believes its answer took effect. The next turn reads why it did not, and puts it right in view.
+        AddToHistory(HostRunNotice.BuildRefused(request.Prompt, ran));
+        TellRunEndCheckAnswer(check, new(RunEndCheckAnswer.SilentToolsRefused, applied), runId);
+        return true;
     }
 
-    private void TellRunEndCheckAnswer(RunEndCheckOptions check, RunEndCheckAnswer answer, string runId)
+    private void TellRunEndCheckAnswer(RunEndCheckOptions check, RunEndCheckOutcome outcome, string runId)
     {
-        try
+        // Answered predates SilentToolsRefused. What its host must do about one is the same: the run goes on.
+        var answer =
+            outcome.Answer is RunEndCheckAnswer.SilentToolsRefused ? RunEndCheckAnswer.BackToWork : outcome.Answer;
+        Tell(() => check.Answered?.Invoke(answer));
+        Tell(() => check.AnsweredWithOutcome?.Invoke(outcome));
+
+        void Tell(Action handler)
         {
-            check.Answered?.Invoke(answer);
-        }
-        catch (Exception ex)
-        {
-            Logger.LogWarning(ex, "The host's handler of a run-end check answer threw in run {RunId}", runId);
+            try
+            {
+                handler();
+            }
+            catch (Exception ex)
+            {
+                Logger.LogWarning(ex, "The host's handler of a run-end check answer threw in run {RunId}", runId);
+            }
         }
     }
 
