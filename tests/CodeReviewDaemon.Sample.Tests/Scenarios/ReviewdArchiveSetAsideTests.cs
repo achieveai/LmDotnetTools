@@ -837,6 +837,171 @@ public sealed class ReviewdArchiveSetAsideTests
     }
 
     [SkippableFact]
+    public async Task Verify_and_commit_read_a_github_receipt_written_with_type_id_and_body()
+    {
+        // LmDotnetTools #1055: the publisher recorded each comment as type, id and body. The verify phase reads them
+        // as the keys they stand for, from a first file holding only aliased entries and a file it continues in, and
+        // leaves both as the review wrote them. Commit keeps a landed summary correction in the file holding that
+        // summary, in the keys verify reads, and leaves every other entry as written.
+        Skip.IfNot(OperatingSystem.IsLinux(), "the sandbox script scans /proc");
+        var python = await ReviewdSummaryReplyTests.FindPythonAsync();
+        Skip.If(python is null, "no Python interpreter on PATH");
+        const int pr = 17;
+        var (root, folder) = await PreparedSlotAsync(pr);
+        var head = new string('h', 40);
+        var merge = new string('m', 40);
+        var approval = $"APPROVE\n\nReviewed commit {head}.";
+        var corrected = $"REQUEST_CHANGES\n\nReviewed commit {head}.\n\n- The queue loses work on restart.";
+        const string Note = "The retry budget resets on restart.";
+        try
+        {
+            await File.AppendAllTextAsync(
+                Path.Combine(root, ".claude/skills/review-setup/scripts/review_github.py"),
+                """
+
+
+                import json
+                from pathlib import Path
+
+                def fetch_pr(client, pr):
+                    return {'base': {'repo': {'name': 'Nova', 'owner': {'login': 'org'}}},
+                            'state': 'closed', 'merged': True, 'closed_at': '2026-01-15T12:00:00Z'}
+
+                def live_state(payload):
+                    return {'prId': '17', 'status': 'completed', 'isDraft': False, 'headSha': 'd' * 40, 'mergeSha': None}
+
+                def read_back(self, path):
+                    return json.loads(Path('posted.json').read_text())[path]
+
+                GitHubClient.request = read_back
+                """
+            );
+            JsonObject Part(JsonObject entry) =>
+                new()
+                {
+                    ["prId"] = "17",
+                    ["headSha"] = head,
+                    ["mergeSha"] = merge,
+                    ["comments"] = new JsonArray(entry),
+                };
+            var first = Part(
+                new JsonObject
+                {
+                    ["type"] = "issue_comment",
+                    ["id"] = 44,
+                    ["kind"] = "reply",
+                    ["body"] = Note,
+                }
+            );
+            first["continued_in"] = new JsonArray("publication_receipts-2.json");
+            var second = Part(
+                new JsonObject
+                {
+                    ["type"] = "issue_comment",
+                    ["id"] = 43,
+                    ["kind"] = "summary",
+                    ["body"] = approval,
+                }
+            );
+            var firstPath = Path.Combine(folder, "publication_receipts.json");
+            var secondPath = Path.Combine(folder, "publication_receipts-2.json");
+            await File.WriteAllTextAsync(firstPath, first.ToJsonString());
+            await File.WriteAllTextAsync(secondPath, second.ToJsonString());
+            await File.WriteAllTextAsync(
+                Path.Combine(folder, "publication-summary-correction.json"),
+                new JsonObject
+                {
+                    ["prId"] = "17",
+                    ["headSha"] = head,
+                    ["commentType"] = "issue_comment",
+                    ["commentId"] = 43,
+                    ["oldContent"] = approval,
+                    ["content"] = corrected,
+                }.ToJsonString()
+            );
+            await File.WriteAllTextAsync(
+                Path.Combine(root, "posted.json"),
+                new JsonObject
+                {
+                    ["issues/comments/43"] = new JsonObject
+                    {
+                        ["id"] = 43,
+                        ["issue_url"] = "https://api.github.test/repos/org/Nova/issues/17",
+                        ["created_at"] = "2026-01-15T12:00:01Z",
+                        ["body"] = corrected,
+                    },
+                    ["issues/comments/44"] = new JsonObject
+                    {
+                        ["id"] = 44,
+                        ["issue_url"] = "https://api.github.test/repos/org/Nova/issues/17",
+                        ["created_at"] = "2026-01-15T11:00:00Z",
+                        ["body"] = Note,
+                    },
+                }.ToJsonString()
+            );
+            await File.WriteAllTextAsync(
+                Path.Combine(folder, "merged-follow-up.json"),
+                new JsonObject
+                {
+                    ["marker"] = $"Reviewd source: PR #{pr}, reviewed head {head}",
+                    ["status"] = "denied",
+                }.ToJsonString()
+            );
+            var args = new JsonObject
+            {
+                ["reviewFinished"] = true,
+                ["merge"] = merge,
+                ["baselineComments"] = new JsonArray(),
+            };
+
+            var result = await ReviewdAutoSlotTests.NativePhaseAsync(python!, root, "verify", pr, "A", extra: args);
+
+            result.ExitCode.Should().Be(0, result.Stderr);
+            (await File.ReadAllTextAsync(firstPath)).Should().Be(first.ToJsonString(), "verification is read-only");
+            (await File.ReadAllTextAsync(secondPath)).Should().Be(second.ToJsonString(), "verification is read-only");
+            var verified = JsonNode.Parse(result.Stdout)!["comments"]!.AsArray();
+            verified.Select(comment => comment!["commentId"]!.GetValue<int>()).Should().Equal(44, 43);
+            verified.Select(comment => comment!["commentType"]!.GetValue<string>()).Should().AllBe("issue_comment");
+            verified[1]!["contentSha256"]!
+                .GetValue<string>()
+                .Should()
+                .Be(
+                    Convert
+                        .ToHexString(
+                            System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(corrected))
+                        )
+                        .ToLowerInvariant()
+                );
+
+            var archive = await ReviewdAutoSlotTests.NativePhaseAsync(python!, root, "commit", pr, "A", extra: args);
+
+            archive.ExitCode.Should().Be(0, archive.Stderr);
+            (await File.ReadAllTextAsync(firstPath))
+                .Should()
+                .Be(first.ToJsonString(), "only the file holding the corrected summary is rewritten");
+            var kept = JsonNode.Parse(await File.ReadAllTextAsync(secondPath))!;
+            JsonNode
+                .DeepEquals(
+                    kept["comments"]!.AsArray().Single(),
+                    new JsonObject
+                    {
+                        ["commentType"] = "issue_comment",
+                        ["commentId"] = 43,
+                        ["kind"] = "summary",
+                        ["content"] = corrected,
+                    }
+                )
+                .Should()
+                .BeTrue(kept.ToJsonString());
+            ((string?)kept["headSha"], (string?)kept["mergeSha"]).Should().Be((head, merge));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [SkippableFact]
     public async Task A_copied_source_tree_is_archived_as_it_is_on_disk_with_names_and_attributes_git_cannot_keep_set_aside()
     {
         // A reviewer's copy of the source kept its .gitattributes, and git stored the files beside it with other line

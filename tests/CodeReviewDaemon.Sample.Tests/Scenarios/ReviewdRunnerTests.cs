@@ -7200,13 +7200,28 @@ public sealed class ReviewdRunnerTests
 
     // A publisher that declined once ended a run asking which publisher to use, and a reused conversation copied an
     // earlier round's comments into the receipt; verify rejected both, so every review prompt carries these lines.
-    private static void AssertPublicationPolicy(string prompt) =>
+    private static void AssertPublicationPolicy(string prompt)
+    {
         prompt
             .Should()
             .Contain("post the same text yourself with the route above")
             .And.Contain("Never end the run to ask which publisher to use")
             .And.Contain("Record every comment/reply this run posts, and only those")
+            .And.Contain("Use exactly these key names and one flat comments entry per posted comment")
             .And.Contain("(publication_receipts-<that head>-recovered.json), never in publication_receipts.json");
+        AssertReceiptSchema(prompt, "threadId"); // every caller reviews an Azure DevOps PR
+    }
+
+    // The receipt example a captured prompt carries has the keys its provider's verify reads: threadId on Azure DevOps,
+    // commentType on GitHub. The caller names the key, so a prompt that took the other provider's route fails too.
+    private static void AssertReceiptSchema(string prompt, string id) =>
+        JsonNode.Parse(prompt.Split("with this schema:")[1].TrimStart().Split('\n')[0])!["comments"]!
+            .AsArray()
+            .Single()!
+            .AsObject()
+            .Select(field => field.Key)
+            .Should()
+            .Equal(id, "commentId", "kind", "content");
 
     [Fact]
     public async Task Runner_prepares_before_sending_reuses_thread_and_preserves_success_on_publication_failure()
@@ -8093,6 +8108,7 @@ public sealed class ReviewdRunnerTests
                             .And.Contain(summaryRoute)
                             .And.Contain($"Reviewed commit {reviewed}")
                             .And.NotContain("If the PR has merged or closed, fold all inline findings");
+                        AssertReceiptSchema(prompt, "commentType");
                         var pull = (await github.GetFromJsonAsync<JsonObject>("pulls/17"))!;
                         pull["merged"]!.GetValue<bool>().Should().BeTrue();
                         using var inline = await github.PostAsJsonAsync(
