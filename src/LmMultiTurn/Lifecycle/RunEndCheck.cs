@@ -1,11 +1,12 @@
 using System.Collections.Immutable;
+using System.Text;
 using AchieveAi.LmDotnetTools.LmCore.Messages;
 
 namespace AchieveAi.LmDotnetTools.LmMultiTurn.Lifecycle;
 
 /// <summary>
 /// A host's question to an agent that is about to end its run: asked of the model only, never shown to
-/// a subscriber, and never saved unless the agent answers by going back to work.
+/// a subscriber, and never saved unless the run goes on because of the answer.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -15,10 +16,13 @@ namespace AchieveAi.LmDotnetTools.LmMultiTurn.Lifecycle;
 /// unchanged, so the provider's prompt cache still applies.
 /// </para>
 /// <para>
-/// How the answer is read. Tool calls that are all in <see cref="RunEndCheckRequest.SilentToolNames"/>:
-/// they run, the exchange is dropped and the run ends. No tool call: the exchange is dropped and the
-/// run ends. Any other tool call: nothing of the answer runs, the prompt is saved as a
-/// <see cref="HostRunNotice"/> and the run takes another turn, in view.
+/// How the answer is read. No tool call: the exchange is dropped and the run ends. Tool calls that are
+/// all in <see cref="RunEndCheckRequest.SilentToolNames"/>: they run, in order. If all of them succeed the
+/// exchange is dropped and the run ends. If any is refused or fails, the prompt is saved with what became
+/// of each call, and the run takes another turn, in view; a call that succeeded is not run again. Any
+/// other tool call, one the provider ran itself (a web search) included: the loop runs nothing of the
+/// answer, the prompt is saved and the run takes another turn, in view. What is saved is a
+/// <see cref="HostRunNotice"/>. A provider that reports no message for its own tools cannot be read this way.
 /// </para>
 /// </remarks>
 public sealed record RunEndCheckOptions
@@ -34,7 +38,7 @@ public sealed record RunEndCheckOptions
     /// goes on. For a host whose own bookkeeping must tell out-of-view tool calls from ones in view.
     /// A throw is logged. Not called when the check's model call failed.
     /// </summary>
-    public Action<RunEndCheckAnswer>? Answered { get; init; }
+    public Action<RunEndCheckOutcome>? Answered { get; init; }
 
     /// <summary>The most checks one run gets, so an agent that keeps stopping short cannot loop.</summary>
     public int MaxChecksPerRun { get; init; } = 2;
@@ -46,12 +50,31 @@ public enum RunEndCheckAnswer
     /// <summary>No tool call: the exchange was dropped and the run ends.</summary>
     NothingToChange,
 
-    /// <summary>Only <see cref="RunEndCheckRequest.SilentToolNames"/>: they ran out of view and the run ends.</summary>
+    /// <summary>
+    /// Only <see cref="RunEndCheckRequest.SilentToolNames"/>: they all succeeded out of view and the run ends.
+    /// </summary>
     SilentTools,
 
-    /// <summary>Another tool was called: nothing ran, the prompt was saved and the run takes another turn.</summary>
+    /// <summary>
+    /// Only <see cref="RunEndCheckRequest.SilentToolNames"/>, and at least one was refused or failed: the
+    /// prompt was saved with what became of each call and the run takes another turn.
+    /// </summary>
+    SilentToolsRefused,
+
+    /// <summary>
+    /// Another tool was called, or the provider ran one of its own: the loop ran nothing, the prompt was
+    /// saved and the run takes another turn.
+    /// </summary>
     BackToWork,
 }
+
+/// <summary>What came of a check that was asked.</summary>
+/// <param name="Answer">How the agent answered.</param>
+/// <param name="AppliedCalls">
+/// The silent tool calls that succeeded out of view. Zero when every one was refused, and for an answer
+/// that ran none.
+/// </param>
+public sealed record RunEndCheckOutcome(RunEndCheckAnswer Answer, int AppliedCalls);
 
 /// <summary>The run a check is about.</summary>
 /// <param name="ThreadId">The agent's thread.</param>
@@ -86,6 +109,9 @@ public static class HostRunNotice
     /// <summary>Metadata key that marks a <see cref="TextMessage"/> as a host's note.</summary>
     public const string MetadataKey = "host_run_notice";
 
+    private const int MaxCallText = 200;
+    private const int MaxReasonText = 400;
+
     /// <summary>True when <paramref name="message"/> is a host's note.</summary>
     public static bool IsNotice(IMessage message) =>
         message is TextMessage { Metadata: { } metadata } && metadata.ContainsKey(MetadataKey);
@@ -98,4 +124,39 @@ public static class HostRunNotice
             Role = Role.User,
             Metadata = ImmutableDictionary<string, object>.Empty.Add(MetadataKey, true),
         };
+
+    /// <summary>
+    /// The saved note of a check whose silent calls did not all succeed: the prompt, then each call with
+    /// <c>applied</c> or why it was refused, so the agent repeats only what did not take effect. It also says
+    /// that replies count again: the prompt may have told the agent that nobody reads its reply.
+    /// </summary>
+    internal static TextMessage BuildRefused(string prompt, IEnumerable<(ToolCallMessage Call, string? Refusal)> calls)
+    {
+        var text = new StringBuilder(prompt.TrimEnd()).Append(
+            "\n\nYou answered this with the tool calls below. Do not repeat an applied one. "
+                + "From here on you are in view again: your last reply is the run's answer."
+        );
+        foreach (var (call, refusal) in calls)
+        {
+            _ = text.Append("\n- ")
+                .Append(call.FunctionName)
+                .Append(' ')
+                .Append(OneLine(call.FunctionArgs ?? "{}", MaxCallText))
+                .Append(refusal is null ? ": applied" : ": refused: " + OneLine(refusal, MaxReasonText));
+        }
+
+        return Build(text.ToString());
+    }
+
+    private static string OneLine(string text, int cap)
+    {
+        text = text.ReplaceLineEndings(" ").Trim();
+        if (text.Length <= cap)
+        {
+            return text;
+        }
+
+        // Never half of a surrogate pair.
+        return text[..(char.IsHighSurrogate(text[cap - 1]) ? cap - 1 : cap)] + "…";
+    }
 }

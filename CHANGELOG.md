@@ -12,9 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - *Run-end check.* `MultiTurnAgentLoop.RunEndCheck` (`RunEndCheckOptions`, an init property) is asked when a turn
     ends with no tool call, in a run that called at least one tool. `Evaluate` returns the prompt, or null for nothing
     to ask. The prompt is appended to the request only: no subscriber sees the exchange and none of it is saved. The
-    answer is read three ways. Tool calls that are all in `RunEndCheckRequest.SilentToolNames` run, and the run ends.
-    No tool call ends the run. Any other tool call runs nothing: the prompt is saved as a `HostRunNotice` and the run
-    takes another turn in view. `Answered` tells the host which. At most `MaxChecksPerRun` (2) per run. The call's usage
+    answer is read three ways. Tool calls that are all in `RunEndCheckRequest.SilentToolNames` run, and the run ends if
+    all of them succeed. If one is refused or fails, the prompt is saved with what became of each call and the run takes
+    another turn in view, so a failed call is never lost and an applied one is never repeated.
+    No tool call ends the run. Any other tool call, one the provider ran itself (a web search) included, runs nothing:
+    the prompt is saved as a `HostRunNotice` and the run takes another turn in view. `Answered` tells the host which, and
+    how many silent calls succeeded (`RunEndCheckOutcome`; it was the bare `RunEndCheckAnswer` in 1.0.186). At most
+    `MaxChecksPerRun` (2) per run. The call's usage
     goes to the conversation ledger and its usage frame is published; it is not a lifecycle turn. A run at its turn
     cap is not asked. Compaction does not count a `HostRunNotice` as human input. A check whose model call fails ends the run as if
     none were set.
