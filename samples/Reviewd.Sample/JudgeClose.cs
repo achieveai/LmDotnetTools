@@ -248,7 +248,7 @@ internal static class JudgeClose
         var reviewDir = Text(packet["identity"]!, "reviewDirectory");
         var rounds = packet["review"]!["rounds"]!
             .AsArray()
-            .Select(r => (Branch: Text(r!, "branch"), Tip: Text(r!, "tip")))
+            .Select(r => (Branch: RoundBranch(r!), Tip: Text(r!, "tip")))
             .ToList();
         if (Text(packet["identity"]!, "prId") != pr)
             return Refuse($"the packet is for PR {Text(packet["identity"]!, "prId")}, not {pr}.");
@@ -374,6 +374,10 @@ internal static class JudgeClose
                         plan.Writes[path],
                         CancellationToken.None
                     );
+                // close-commit refuses to write a file main does not keep: a judge output over 1 MiB (vgagent !5949945's
+                // judgment.json, 262 issues) or binary stays in the store's judgment folder, and CLOSING.md says so.
+                var outputs = Outputs(receipt).Select(o => Text(o, "path")).ToList();
+                var inStore = outputs.Where(p => !MainKeeps(Path.Combine(store, dir, p))).ToList();
                 var closing = Closing(
                     n,
                     judgments,
@@ -382,7 +386,8 @@ internal static class JudgeClose
                     plan,
                     [.. prepared["overridden"]!.AsArray().Select(p => p!.GetValue<string>())],
                     [.. prepared["keptOnBranch"]!.AsArray().OfType<JsonObject>()],
-                    fromStore
+                    fromStore,
+                    inStore
                 );
                 await File.WriteAllTextAsync(
                     Path.Combine(store, scratch, "CLOSING.md"),
@@ -392,15 +397,9 @@ internal static class JudgeClose
                 var files = new JsonArray([
                     .. sources.Select(s => (JsonNode)new JsonObject { ["path"] = s.path, ["source"] = s.Source }),
                     new JsonObject { ["path"] = $"{reviewDir}/CLOSING.md", ["source"] = $"{scratch}/CLOSING.md" },
-                    .. Outputs(receipt)
-                        .Select(o =>
-                            (JsonNode)
-                                new JsonObject
-                                {
-                                    ["path"] = $"{dir}/{Text(o, "path")}",
-                                    ["source"] = $"{dir}/{Text(o, "path")}",
-                                }
-                        ),
+                    .. outputs
+                        .Except(inStore)
+                        .Select(p => (JsonNode)new JsonObject { ["path"] = $"{dir}/{p}", ["source"] = $"{dir}/{p}" }),
                 ]);
 
                 // ---- commit (and with --execute, push); close-commit always removes the private refs and scratch
@@ -899,7 +898,8 @@ internal static class JudgeClose
         Plan plan,
         List<string> overridden,
         List<JsonObject> keptOnBranch,
-        List<string> fromStore
+        List<string> fromStore,
+        List<string>? inStore = null
     )
     {
         var receipt = judgments[n];
@@ -984,14 +984,14 @@ internal static class JudgeClose
         // A round's commit, by its branch: the branch is deleted after the close, the commit stays in main's history,
         // or only in the store for a round read from it.
         string At(string branch) =>
-            rounds.Select((r, i) => (r, i)).FirstOrDefault(x => Text(x.r, "branch") == branch) is { r: not null } hit
+            rounds.Select((r, i) => (r, i)).FirstOrDefault(x => RoundBranch(x.r) == branch) is { r: not null } hit
                 ? $"round {hit.i + 1} at {Text(hit.r, "tip")[..Math.Min(9, Text(hit.r, "tip").Length)]}{(fromStore.Contains(branch) ? ", in the store only" : "")}"
                 : branch;
         foreach (var (round, i) in rounds.Select((r, i) => (r, i)))
             text.Append(
                 CultureInfo.InvariantCulture,
-                $"- round {i + 1}: {Text(round, "branch")} at {Text(round, "tip")[..Math.Min(9, Text(round, "tip").Length)]}"
-                    + $"{(fromStore.Contains(Text(round, "branch")) ? " (from the store: not on the remote)" : "")}\n"
+                $"- round {i + 1}: {RoundBranch(round)} at {Text(round, "tip")[..Math.Min(9, Text(round, "tip").Length)]}"
+                    + $"{(fromStore.Contains(RoundBranch(round)) ? " (from the store: not on the remote)" : "")}\n"
             );
         text.Append("- The review branches are deleted once main holds them; each round stays in main's history.\n");
         if (fromStore.Count > 0)
@@ -1021,7 +1021,7 @@ internal static class JudgeClose
         {
             text.Append(
                     CultureInfo.InvariantCulture,
-                    $"- Kept off main (it keeps text files up to 1 MiB), in their round's commit: {Plural(keptOnBranch.Count, "file")}\n"
+                    $"- Kept off main (it keeps text files up to 1 MiB, with no credential it cannot redact), in their round's commit: {Plural(keptOnBranch.Count, "file")}\n"
                 )
                 .Append(
                     string.Concat(
@@ -1045,6 +1045,13 @@ internal static class JudgeClose
                 );
             if (keptOnBranch.Count > 10)
                 text.Append(CultureInfo.InvariantCulture, $"  - … and {keptOnBranch.Count - 10} more\n");
+        }
+        if (inStore is { Count: > 0 })
+        {
+            text.Append(
+                CultureInfo.InvariantCulture,
+                $"- Kept off main (over 1 MiB, or binary), only in the judging host's store: {string.Join(", ", inStore.Select(p => $"judgment-{n}/{p}"))}\n"
+            );
         }
         text.Append("\n## Added\n\n")
             .Append(
@@ -1129,6 +1136,26 @@ internal static class JudgeClose
 
     private static bool IsFinal(JsonObject receipt) =>
         Text(receipt, "stage") == "completed" && Text(receipt, "outputStage") == "final";
+
+    // What close-commit writes to main (JudgeSandbox.py ARCHIVE_FILE_LIMIT): up to 1 MiB, with no NUL in its first
+    // 8000 bytes.
+    private static bool MainKeeps(string path)
+    {
+        if (new FileInfo(path).Length > 1024 * 1024)
+            return false;
+        var bytes = File.ReadAllBytes(path);
+        return Array.IndexOf(bytes, (byte)0, 0, Math.Min(bytes.Length, 8000)) < 0;
+    }
+
+    // A round's branch as the remote names it. The packet names a round the judge read from a remote-tracking copy by
+    // that copy (origin/review/x), which resolves to its tip in the store.
+    private static string RoundBranch(JsonNode round)
+    {
+        var branch = Text(round, "branch");
+        return branch.StartsWith("review/", StringComparison.Ordinal)
+            ? branch
+            : Regex.Replace(branch, "^[^/]+/(?=review/)", "");
+    }
 
     private static string Text(JsonNode? node, string name) => node?[name] is JsonValue value ? value.ToString() : "";
 

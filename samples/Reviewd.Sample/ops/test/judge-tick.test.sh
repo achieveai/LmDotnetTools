@@ -3,8 +3,8 @@
 # installs reach the batch as targets lines, a failure latches STOPPED and alerts once with its cause, alert bodies are
 # cut at a line, the daily summary goes out once, a missing CLI reads in words, the last unusable install fixed alerts
 # once, a lane passes its own judge lock and names itself, closes run once per newly judged PR, a STOPPED made during a
-# close stops the rest, a close alert that was not sent is sent next tick, and a shard lane passes --shard and closes
-# only its shard's PRs. Nothing outside the temp dir is read or written. Needs python3.
+# close stops the rest, a close alert that was not sent is sent next tick, a close that fails in passing is tried again
+# up to 3 times a day, and a shard lane passes --shard and closes only its shard's PRs. Nothing outside the temp dir is read or written. Needs python3.
 #   ops/test/judge-tick.test.sh
 set -uo pipefail
 OPS=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
@@ -36,7 +36,9 @@ touch "$T/judge.dll"
 # each name<TAB>cause line of the targets file under "unusable", except when busy ($FAKE_BUSY: another judge held the
 # lock, nothing was scanned). Like dotnet, a missing DLL prints dotnet's own text and exits 1. A `judge close` appends
 # its arguments to $CLOSE_LOG as one line and exits 1 for a PR in $FAKE_CLOSE_REFUSE, 6 for one in $FAKE_CLOSE_MOVED,
-# else 0; for a PR in $FAKE_CLOSE_STOPS it first makes the STOPPED latch, as a batch or a person can while it runs.
+# 1 with git's network error for one in $FAKE_CLOSE_OFFLINE, 124 (timeout's) for one in $FAKE_CLOSE_SLOW, 1 with the
+# line in $FAKE_CLOSE_SAY_<PR>, else 0; for a PR in $FAKE_CLOSE_STOPS it first makes the STOPPED latch, as a batch or a
+# person can while it runs.
 cat > "$T/bin/dotnet" <<'SH'
 #!/usr/bin/env bash
 if [ "$2 $3" = "judge close" ]; then
@@ -44,6 +46,12 @@ if [ "$2 $3" = "judge close" ]; then
     pr=$(printf '%s\n' "$@" | grep -A1 -x -- --pr | sed -n 2p)
     case " ${FAKE_CLOSE_REFUSE:-} " in *" $pr "*) echo "the packet changed since the judge" >&2; exit 1 ;; esac
     case " ${FAKE_CLOSE_MOVED:-} " in *" $pr "*) exit 6 ;; esac
+    case " ${FAKE_CLOSE_OFFLINE:-} " in
+        *" $pr "*) echo "close step close-prepare failed (exit 2): fatal: unable to access 'https://x/': timed out" >&2; exit 1 ;;
+    esac
+    case " ${FAKE_CLOSE_SLOW:-} " in *" $pr "*) exit 124 ;; esac
+    say=FAKE_CLOSE_SAY_$pr
+    if [ -n "${!say:-}" ]; then echo "${!say}" >&2; exit 1; fi
     case " ${FAKE_CLOSE_STOPS:-} " in *" $pr "*) touch "$REVIEWD_ROOT/judge/STOPPED" ;; esac
     exit 0
 fi
@@ -250,7 +258,7 @@ check "a failed close alerts once, naming the PR, its reason and how to try it a
     '[ "$(alerts "Judge b: 1 close")" -eq 1 ] && [ "$body" = "Each is skipped until you look at it. To try one again, remove its line from $R/judge/close-failed.tsv.
 - Org/P Q/Repo !104 (judgment 2): exit 1: the packet changed since the judge" ]'
 check "the daily summary counts the closes" \
-    'grep -q "^Closed in the last 24 h: 2 PRs (2 in all). This tick: 2 closed, 1 to retry (main kept moving), 0 waiting for the next tick. Close failures waiting for you: 1 (close-failed.tsv).$" "$T/notify.log"'
+    'grep -q "^Closed in the last 24 h: 2 PRs (2 in all). This tick: 2 closed, 1 to retry (main kept moving, or a passing failure), 0 waiting for the next tick. Close failures waiting for you: 1 (close-failed.tsv).$" "$T/notify.log"'
 : > "$T/closes"
 tick FAKE_RC=0 FAKE_CLOSE_REFUSE=104
 check "the next tick tries again only the close whose main kept moving, and alerts nothing new" \
@@ -269,7 +277,7 @@ echo JUDGE_CLOSE_LIMIT=0 >> "$R/judge/judge.env"
 : > "$T/closes"
 tick FAKE_RC=0
 check "JUDGE_CLOSE_LIMIT caps closes per tick; the rest wait for the next tick" \
-    '[ ! -s "$T/closes" ] && grep -q "0 closed, 0 to retry (main kept moving), 1 waiting for the next tick" "$T/tick.err"'
+    '[ ! -s "$T/closes" ] && grep -q "0 closed, 0 to retry (main kept moving, or a passing failure), 1 waiting for the next tick" "$T/tick.err"'
 python3 -I - "$R/reviewd.db" <<'PY2'
 import json, sqlite3, sys
 db = sqlite3.connect(sys.argv[1])
@@ -282,7 +290,7 @@ echo JUDGE_CLOSE_LIMIT=30 >> "$R/judge/judge.env"
 tick FAKE_RC=0 FAKE_CLOSE_STOPS=104
 check "a STOPPED latch made while a close runs stops the rest of that tick's closes" \
     '[ "$(grep -c . "$T/closes")" -eq 1 ] && grep -q -- "--pr 104 " "$T/closes" \
-        && grep -q "1 closed, 0 to retry (main kept moving), 2 waiting for the next tick" "$T/tick.err"'
+        && grep -q "1 closed, 0 to retry (main kept moving, or a passing failure), 2 waiting for the next tick" "$T/tick.err"'
 rm -f "$R/judge/STOPPED"
 : > "$T/closes"
 tick FAKE_RC=0 FAKE_CLOSE_REFUSE=109 NOTIFY_FAIL=1
@@ -302,6 +310,62 @@ sed -i '/	109	/d' "$R/judge/close-failed.tsv"
 tick FAKE_RC=0 FAKE_CLOSE_REFUSE=109
 check "a close tried again after its line was removed alerts again when it fails the same way" \
     '[ "$(alerts "Judge b: 1 close")" -eq 3 ]'
+
+# A close that fails in passing (a network error, its own timeout) is tried again next tick, 3 times in 24 h at most;
+# then it fails like any other. Older tries do not count.
+python3 -I - "$R/reviewd.db" <<'PY4'
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+for pr in (113, 114):
+    db.execute("INSERT INTO cache VALUES (?, ?)", (f"reviewd/judge-run/org/p/repo/{pr}/1", json.dumps(
+        {"repository": "Org/P Q/Repo", "prId": str(pr), "n": 1, "stage": "completed", "outputStage": "final"})))
+db.commit()
+PY4
+printf 'nova\tOrg/P Q/Repo\t114\t1\t2000-01-01T00:00Z\n%.0s' 1 2 3 >> "$R/judge/close-retried.tsv"
+: > "$T/closes"
+tick FAKE_RC=0 FAKE_CLOSE_OFFLINE=113 FAKE_CLOSE_SLOW=114
+check "a close that failed in passing is tried again, not filed, and its try is recorded" \
+    '[ "$(grep -c . "$T/closes")" -eq 2 ] && ! grep -q "	11[34]	" "$R/judge/close-failed.tsv" \
+        && [ "$(grep -c "	113	1	20" "$R/judge/close-retried.tsv")" -eq 1 ] \
+        && grep -q "0 closed, 2 to retry (main kept moving, or a passing failure)" "$T/tick.err"'
+tick FAKE_RC=0 FAKE_CLOSE_OFFLINE=113 FAKE_CLOSE_SLOW=114
+tick FAKE_RC=0 FAKE_CLOSE_OFFLINE=113 FAKE_CLOSE_SLOW=114
+check "up to 3 times in 24 h, tries a day old not counted" \
+    '[ "$(grep -c "	113	1	20" "$R/judge/close-retried.tsv")" -eq 3 ] && ! grep -q "	11[34]	" "$R/judge/close-failed.tsv"'
+tick FAKE_RC=0 FAKE_CLOSE_OFFLINE=113
+check "the fourth failure in 24 h is filed with its reason and alerts; the slow close that then landed is closed" \
+    '[ "$(grep "	113	" "$R/judge/close-failed.tsv")" = "nova	Org/P Q/Repo	113	1	exit 1: close step close-prepare failed (exit 2): fatal: unable to access '"'"'https://x/'"'"': timed out" ] \
+        && grep -q "!113 (judgment 1)" "$T/notify.log" && grep -q "	114	1	" "$R/judge/closed.tsv"'
+
+# Each passing cause is tried again, matched on close's whole last line (a long repository name pushes it past the 200
+# characters filed); git losing access (HTTP 403, on any line) is filed at once. The next tick closes the ones tried again.
+python3 -I - "$R/reviewd.db" <<'PY5'
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+for pr in range(130, 139):
+    db.execute("INSERT INTO cache VALUES (?, ?)", (f"reviewd/judge-run/org/p/repo/{pr}/1", json.dumps(
+        {"repository": "Org/P Q/Repo", "prId": str(pr), "n": 1, "stage": "completed", "outputStage": "final"})))
+db.commit()
+PY5
+long=$(printf 'Org/A Project Name Long Enough/To Push The Cause Past What Is Filed %.0s' 1 2 3)
+: > "$T/closes"
+tick FAKE_RC=0 \
+    FAKE_CLOSE_SAY_130="close step close-prepare failed (exit 1): BlockingIOError: [Errno 11] Resource temporarily unavailable" \
+    FAKE_CLOSE_SAY_131="close step close-commit failed (exit 2): git update-ref failed (128): fatal: Unable to create '/s/.git/packed-refs.lock': File exists." \
+    FAKE_CLOSE_SAY_132="close step close-prepare failed (exit 2): git fetch failed (128): error: RPC failed; curl 92 HTTP/2 stream 0 was not closed cleanly" \
+    FAKE_CLOSE_SAY_133="close step close-prepare failed (exit 2): git fetch failed (128): fatal: the remote end hung up unexpectedly" \
+    FAKE_CLOSE_SAY_134="$long !134: close step close-commit failed (exit 2): ! [remote rejected] main -> main (fatal error in commit_refs)" \
+    FAKE_CLOSE_SAY_135="close: push accepted but not confirmed (exit 2): the push of 1234567 was accepted but not confirmed: run close again" \
+    FAKE_CLOSE_SAY_136="the review branches were not deleted: git push failed (1). Run close again." \
+    FAKE_CLOSE_SAY_137="close step close-prepare failed (exit 2): fatal: unable to access 'https://x/': The requested URL returned error: 403" \
+    FAKE_CLOSE_SAY_138="review/x: fatal: unable to access 'https://x/': The requested URL returned error: 403
+The close landed, but a review branch is left (above). Run close again to retry the delete."
+check "each passing cause is tried again, matched past the 200 characters filed; git losing access is filed at once" \
+    '[ "$(grep -c . "$T/closes")" -eq 9 ] && [ "$(cut -f3 "$R/judge/close-retried.tsv" | grep -c -x -E "13[0-6]")" -eq 7 ] \
+        && [ "$(cut -f3 "$R/judge/close-failed.tsv" | grep -x -E "13[0-8]" | tr "\n" " ")" = "137 138 " ]'
+tick FAKE_RC=0
+check "the closes tried again land on the next tick" \
+    '[ "$(cut -f3 "$R/judge/closed.tsv" | grep -c -x -E "13[0-6]")" -eq 7 ]'
 
 # Shards: lanes that share an install each set JUDGE_SHARD=i/n. The tick passes it to the batch as --shard and closes
 # only that shard's PRs; a PR id that is not a number is shard 0's.
