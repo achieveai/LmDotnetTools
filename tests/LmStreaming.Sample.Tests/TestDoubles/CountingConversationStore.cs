@@ -9,9 +9,29 @@ namespace LmStreaming.Sample.Tests.TestDoubles;
 internal sealed class CountingConversationStore(IConversationStore inner) : IConversationStore
 {
     private int _listThreadsCalls;
+    private Func<Task>? _heldListing;
 
     /// <summary>How many times either listing overload has been called.</summary>
     public int ListThreadsCallCount => Volatile.Read(ref _listThreadsCalls);
+
+    /// <summary>
+    /// Holds the next listing after it has read its rows and before it returns them, until
+    /// <paramref name="hold"/> completes: the caller gets a snapshot taken before the hold.
+    /// </summary>
+    public void HoldNextListing(Func<Task> hold) => Volatile.Write(ref _heldListing, hold);
+
+    private Task<IReadOnlyList<ThreadMetadata>> MaybeHold(Task<IReadOnlyList<ThreadMetadata>> listing) =>
+        Interlocked.Exchange(ref _heldListing, null) is { } hold ? HoldAsync(listing, hold) : listing;
+
+    private static async Task<IReadOnlyList<ThreadMetadata>> HoldAsync(
+        Task<IReadOnlyList<ThreadMetadata>> listing,
+        Func<Task> hold
+    )
+    {
+        var rows = await listing;
+        await hold();
+        return rows;
+    }
 
     /// <inheritdoc />
     public Task AppendMessagesAsync(
@@ -56,7 +76,7 @@ internal sealed class CountingConversationStore(IConversationStore inner) : ICon
     )
     {
         Interlocked.Increment(ref _listThreadsCalls);
-        return inner.ListThreadsAsync(limit, offset, options, ct);
+        return MaybeHold(inner.ListThreadsAsync(limit, offset, options, ct));
     }
 
     /// <summary>
@@ -82,6 +102,6 @@ internal sealed class CountingConversationStore(IConversationStore inner) : ICon
     )
     {
         Interlocked.Increment(ref _listThreadsCalls);
-        return inner.ListThreadsAsync(scope, limit, offset, options, ct);
+        return MaybeHold(inner.ListThreadsAsync(scope, limit, offset, options, ct));
     }
 }
