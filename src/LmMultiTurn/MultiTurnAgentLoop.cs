@@ -2267,6 +2267,8 @@ public sealed class MultiTurnAgentLoop
             !calls.TrueForAll(c =>
                 c is { ExecutionTarget: ExecutionTarget.LocalFunction, FunctionName: { } name }
                 && request.SilentToolNames.Contains(name)
+                // The loop's own tools that park a run: they must not arm or ask where nothing can wait.
+                && !EarlySettlePlaceholders.TryGet(name, out _)
             )
         )
         {
@@ -2337,13 +2339,22 @@ public sealed class MultiTurnAgentLoop
 
     private void TellRunEndCheckAnswer(RunEndCheckOptions check, RunEndCheckOutcome outcome, string runId)
     {
-        try
+        // Answered predates SilentToolsRefused. What its host must do about one is the same: the run goes on.
+        var answer =
+            outcome.Answer is RunEndCheckAnswer.SilentToolsRefused ? RunEndCheckAnswer.BackToWork : outcome.Answer;
+        Tell(() => check.Answered?.Invoke(answer));
+        Tell(() => check.AnsweredWithOutcome?.Invoke(outcome));
+
+        void Tell(Action handler)
         {
-            check.Answered?.Invoke(outcome);
-        }
-        catch (Exception ex)
-        {
-            Logger.LogWarning(ex, "The host's handler of a run-end check answer threw in run {RunId}", runId);
+            try
+            {
+                handler();
+            }
+            catch (Exception ex)
+            {
+                Logger.LogWarning(ex, "The host's handler of a run-end check answer threw in run {RunId}", runId);
+            }
         }
     }
 

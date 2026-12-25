@@ -4,8 +4,10 @@ using AchieveAi.LmDotnetTools.LmCore.Core;
 using AchieveAi.LmDotnetTools.LmCore.Messages;
 using AchieveAi.LmDotnetTools.LmCore.Middleware;
 using AchieveAi.LmDotnetTools.LmMultiTurn;
+using AchieveAi.LmDotnetTools.LmMultiTurn.ClientTools;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Lifecycle;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Messages;
+using AchieveAi.LmDotnetTools.LmMultiTurn.Triggers;
 using FluentAssertions;
 using Moq;
 using Xunit;
@@ -26,6 +28,7 @@ public class RunEndCheckTests
     private int _closeCalls;
     private int _refuseCalls;
     private int _evaluations;
+    private readonly List<RunEndCheckAnswer> _plainAnswers = [];
     private readonly List<RunEndCheckOutcome> _answers = [];
 
     [Fact]
@@ -48,7 +51,12 @@ public class RunEndCheckTests
         Script(Say("Hello again."));
         _ = await RunAsync(loop, "hi");
         _requests[^1].OfType<TextMessage>().Should().NotContain(m => m.Text == Prompt);
-        _requests[^1].OfType<ToolCallMessage>().Should().NotContain(m => m.FunctionName == "close-task");
+        _requests[^1]
+            .OfType<ToolsCallMessage>()
+            .SelectMany(m => m.ToolCalls)
+            .Select(c => c.FunctionName)
+            .Should()
+            .Equal("work");
     }
 
     [Fact]
@@ -123,6 +131,12 @@ public class RunEndCheckTests
             .Equal(
                 new RunEndCheckOutcome(RunEndCheckAnswer.SilentToolsRefused, 1),
                 new RunEndCheckOutcome(RunEndCheckAnswer.NothingToChange, 0)
+            );
+        _plainAnswers
+            .Should()
+            .Equal(
+                [RunEndCheckAnswer.BackToWork, RunEndCheckAnswer.NothingToChange],
+                "a host that knows only the first three answers must see a run that goes on"
             );
 
         // The next turn reads what became of each call; nobody else sees the exchange.
@@ -202,6 +216,115 @@ public class RunEndCheckTests
         HostRunNotice.IsNotice(_requests[3].Last()).Should().BeTrue("the next turn reads the saved prompt");
         LastText(seen).Should().Be("In view.");
         seen.OfType<TextMessage>().Should().NotContain(m => m.Text == "Found it.");
+    }
+
+    [Fact]
+    public async Task A_wait_listed_as_silent_is_armed_only_in_view_and_resolves_once()
+    {
+        ScriptTurns(
+            [Work("w1")],
+            [Say("Done.")],
+            [Call("close-task", "c1"), WaitCall("hidden")],
+            [WaitCall("visible")],
+            [Say("It fired.")],
+            [Say("Nothing.")]
+        );
+        var source = new CountingTriggerSource();
+
+        await using var loop = Loop(
+            _ => new RunEndCheckRequest
+            {
+                Prompt = Prompt,
+                SilentToolNames = new HashSet<string> { "close-task", WaitToolProvider.WaitToolName },
+            },
+            triggers: new TriggerOptions
+            {
+                AdditionalRegistrations =
+                [
+                    new TriggerSourceRegistration
+                    {
+                        Kind = "manual",
+                        Description = "Fires on demand",
+                        ArgsSchema = "{}",
+                        Capabilities = new TriggerCapabilities(
+                            SupportsBlock: true,
+                            SupportsNotify: false,
+                            SupportsRestore: false
+                        ),
+                        Source = source,
+                    },
+                ],
+            }
+        );
+        _ = await RunAsync(loop, "do it");
+
+        _answers[0].Should().Be(new RunEndCheckOutcome(RunEndCheckAnswer.BackToWork, 0));
+        _closeCalls.Should().Be(0, "nothing of an answer that holds a wait runs");
+        source.Armed.Should().Equal("visible");
+        (await loop.GetDeferredToolCallsAsync()).Should().ContainSingle(d => d.ToolCallId == "visible");
+
+        // The fire answers the one call the agent made in view.
+        await source.FireAsync("the build is green");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        while (_requests.Count < 5)
+        {
+            await Task.Delay(10, timeout.Token);
+        }
+
+        var result = _requests[4]
+            .OfType<ToolsCallResultMessage>()
+            .SelectMany(m => m.ToolCallResults)
+            .Should()
+            .ContainSingle(r => r.ToolCallId != "w1")
+            .Subject;
+        result.ToolCallId.Should().Be("visible");
+        result.IsDeferred.Should().BeFalse();
+        result.IsError.Should().BeFalse();
+        result.Result.Should().Contain("the build is green");
+        (await loop.GetDeferredToolCallsAsync()).Should().BeEmpty();
+        source.Armed.Should().Equal("visible");
+    }
+
+    [Fact]
+    public async Task A_question_listed_as_silent_is_not_asked_out_of_view()
+    {
+        ScriptTurns(
+            [Work("w1")],
+            [Say("Done.")],
+            [Call(AskUserQuestionToolProvider.ToolName, "q1")],
+            [Say("In view.")],
+            [Say("Nothing.")]
+        );
+
+        await using var loop = Loop(_ => new RunEndCheckRequest
+        {
+            Prompt = Prompt,
+            SilentToolNames = new HashSet<string> { AskUserQuestionToolProvider.ToolName },
+        });
+        var seen = await RunAsync(loop, "do it");
+
+        _answers[0].Should().Be(new RunEndCheckOutcome(RunEndCheckAnswer.BackToWork, 0));
+        LastText(seen).Should().Be("In view.");
+    }
+
+    [Theory]
+    [InlineData(RunEndCheckAnswer.NothingToChange, 0)]
+    [InlineData(RunEndCheckAnswer.SilentTools, 1)]
+    [InlineData(RunEndCheckAnswer.BackToWork, 2)]
+    [InlineData(RunEndCheckAnswer.SilentToolsRefused, 3)]
+    public void The_numbers_of_the_answers_are_fixed(RunEndCheckAnswer answer, int number) =>
+        ((int)answer).Should().Be(number, "a host may have stored or compiled in the published numbers");
+
+    [Fact]
+    public async Task A_throw_in_one_answer_handler_does_not_keep_the_other_from_hearing()
+    {
+        Script(Work("w1"), Say("Done."), Call("close-task", "c1"));
+
+        await using var loop = Loop(answered: _ => throw new InvalidOperationException("The host's handler broke."));
+        var seen = await RunAsync(loop, "do it");
+
+        _answers.Should().Equal(new RunEndCheckOutcome(RunEndCheckAnswer.SilentTools, 1));
+        LastText(seen).Should().Be("Done.");
     }
 
     [Fact]
@@ -314,7 +437,9 @@ public class RunEndCheckTests
 
     private MultiTurnAgentLoop Loop(
         Func<RunEndCheckContext, RunEndCheckRequest?>? evaluate = null,
-        int maxTurnsPerRun = 50
+        int maxTurnsPerRun = 50,
+        TriggerOptions? triggers = null,
+        Action<RunEndCheckAnswer>? answered = null
     )
     {
         var registry = new FunctionRegistry();
@@ -357,7 +482,13 @@ public class RunEndCheckTests
             Prompt = Prompt,
             SilentToolNames = new HashSet<string> { "close-task", "refuse-task", "throw-task", "unknown-task" },
         };
-        return new MultiTurnAgentLoop(_model.Object, registry, "run-end-check-thread", maxTurnsPerRun: maxTurnsPerRun)
+        return new MultiTurnAgentLoop(
+            _model.Object,
+            registry,
+            "run-end-check-thread",
+            maxTurnsPerRun: maxTurnsPerRun,
+            triggerOptions: triggers
+        )
         {
             RunEndCheck = new RunEndCheckOptions
             {
@@ -366,7 +497,8 @@ public class RunEndCheckTests
                     _evaluations++;
                     return evaluate(context);
                 },
-                Answered = _answers.Add,
+                Answered = answered ?? _plainAnswers.Add,
+                AnsweredWithOutcome = _answers.Add,
             },
         };
     }
@@ -431,6 +563,12 @@ public class RunEndCheckTests
             Role = Role.Assistant,
         };
 
+    private static ToolCallMessage WaitCall(string id) =>
+        Call(WaitToolProvider.WaitToolName, id) with
+        {
+            FunctionArgs = """{"kind":"manual","args":{},"timeout":"5m"}""",
+        };
+
     private static TextMessage Say(string text) => new() { Text = text, Role = Role.Assistant };
 
     private static async IAsyncEnumerable<IMessage> ToAsyncEnumerable(
@@ -443,6 +581,35 @@ public class RunEndCheckTests
             ct.ThrowIfCancellationRequested();
             yield return message;
             await Task.Yield();
+        }
+    }
+
+    /// <summary>Records every arm, so a wait armed out of view cannot hide.</summary>
+    private sealed class CountingTriggerSource : ITriggerSource
+    {
+        private volatile ITriggerEventSink? _sink;
+
+        public List<string> Armed { get; } = [];
+
+        public ValueTask<IArmedTrigger> ArmAsync(
+            TriggerArmRequest request,
+            ITriggerEventSink eventSink,
+            CancellationToken cancellationToken
+        )
+        {
+            Armed.Add(request.WaitId);
+            _sink = eventSink;
+            return ValueTask.FromResult<IArmedTrigger>(new Handle(request.WaitId));
+        }
+
+        public async Task FireAsync(string payload) =>
+            await _sink!.FireAsync(new TriggerFireEvent(payload), CancellationToken.None);
+
+        private sealed class Handle(string waitId) : IArmedTrigger
+        {
+            public string WaitId => waitId;
+
+            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
         }
     }
 }

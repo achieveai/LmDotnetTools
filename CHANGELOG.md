@@ -15,10 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     answer is read three ways. Tool calls that are all in `RunEndCheckRequest.SilentToolNames` run, and the run ends if
     all of them succeed. If one is refused or fails, the prompt is saved with what became of each call and the run takes
     another turn in view, so a failed call is never lost and an applied one is never repeated.
-    No tool call ends the run. Any other tool call, one the provider ran itself (a web search) included, runs nothing:
-    the prompt is saved as a `HostRunNotice` and the run takes another turn in view. `Answered` tells the host which, and
-    how many silent calls succeeded (`RunEndCheckOutcome`; it was the bare `RunEndCheckAnswer` in 1.0.186). At most
-    `MaxChecksPerRun` (2) per run. The call's usage
+    No tool call ends the run. Any other tool call, one the provider ran itself (a web search) or one that parks the run
+    (`Wait`, `AskUserQuestion`, even if listed as silent) included, runs nothing: the prompt is saved as a
+    `HostRunNotice` and the run takes another turn in view. `Answered` tells the host which.
+    `AnsweredWithOutcome` gives a `RunEndCheckOutcome`: the exact answer (`SilentToolsRefused` when a silent call was
+    refused, which `Answered` reports as `BackToWork`) and how many silent calls succeeded. The numbers of
+    `RunEndCheckAnswer` are fixed. At most `MaxChecksPerRun` (2) per run. The call's usage
     goes to the conversation ledger and its usage frame is published; it is not a lifecycle turn. A run at its turn
     cap is not asked. Compaction does not count a `HostRunNotice` as human input. A check whose model call fails ends the run as if
     none were set.

@@ -20,8 +20,9 @@ namespace AchieveAi.LmDotnetTools.LmMultiTurn.Lifecycle;
 /// all in <see cref="RunEndCheckRequest.SilentToolNames"/>: they run, in order. If all of them succeed the
 /// exchange is dropped and the run ends. If any is refused or fails, the prompt is saved with what became
 /// of each call, and the run takes another turn, in view; a call that succeeded is not run again. Any
-/// other tool call, one the provider ran itself (a web search) included: the loop runs nothing of the
-/// answer, the prompt is saved and the run takes another turn, in view. What is saved is a
+/// other tool call, one the provider ran itself (a web search) or one that parks the run (<c>Wait</c>)
+/// included: the loop runs nothing of the answer, the prompt is saved and the run takes another turn, in
+/// view. What is saved is a
 /// <see cref="HostRunNotice"/>. A provider that reports no message for its own tools cannot be read this way.
 /// </para>
 /// </remarks>
@@ -38,34 +39,47 @@ public sealed record RunEndCheckOptions
     /// goes on. For a host whose own bookkeeping must tell out-of-view tool calls from ones in view.
     /// A throw is logged. Not called when the check's model call failed.
     /// </summary>
-    public Action<RunEndCheckOutcome>? Answered { get; init; }
+    /// <remarks>
+    /// Gets <see cref="RunEndCheckAnswer.BackToWork"/> in place of
+    /// <see cref="RunEndCheckAnswer.SilentToolsRefused"/>: a host that knows only the first three answers
+    /// must treat it as a run that goes on. Some of its silent calls may have taken effect;
+    /// <see cref="AnsweredWithOutcome"/> tells the two apart and counts them.
+    /// </remarks>
+    public Action<RunEndCheckAnswer>? Answered { get; init; }
+
+    /// <summary>
+    /// As <see cref="Answered"/>, with the exact answer and how many silent calls took effect. A host may
+    /// set either or both; <see cref="Answered"/> is called first.
+    /// </summary>
+    public Action<RunEndCheckOutcome>? AnsweredWithOutcome { get; init; }
 
     /// <summary>The most checks one run gets, so an agent that keeps stopping short cannot loop.</summary>
     public int MaxChecksPerRun { get; init; } = 2;
 }
 
-/// <summary>How an agent answered a run-end check.</summary>
+/// <summary>How an agent answered a run-end check. The numbers are fixed: a host may store them.</summary>
 public enum RunEndCheckAnswer
 {
     /// <summary>No tool call: the exchange was dropped and the run ends.</summary>
-    NothingToChange,
+    NothingToChange = 0,
 
     /// <summary>
     /// Only <see cref="RunEndCheckRequest.SilentToolNames"/>: they all succeeded out of view and the run ends.
     /// </summary>
-    SilentTools,
-
-    /// <summary>
-    /// Only <see cref="RunEndCheckRequest.SilentToolNames"/>, and at least one was refused or failed: the
-    /// prompt was saved with what became of each call and the run takes another turn.
-    /// </summary>
-    SilentToolsRefused,
+    SilentTools = 1,
 
     /// <summary>
     /// Another tool was called, or the provider ran one of its own: the loop ran nothing, the prompt was
     /// saved and the run takes another turn.
     /// </summary>
-    BackToWork,
+    BackToWork = 2,
+
+    /// <summary>
+    /// Only <see cref="RunEndCheckRequest.SilentToolNames"/>, and at least one was refused or failed: the
+    /// prompt was saved with what became of each call and the run takes another turn. Only
+    /// <see cref="RunEndCheckOptions.AnsweredWithOutcome"/> gets it.
+    /// </summary>
+    SilentToolsRefused = 3,
 }
 
 /// <summary>What came of a check that was asked.</summary>
@@ -92,6 +106,12 @@ public sealed record RunEndCheckRequest
     /// Tools whose calls run without being saved or shown when they are all the answer holds. A host
     /// lists only tools whose effect it shows some other way (a task board's own panel, say).
     /// </summary>
+    /// <remarks>
+    /// Never list a tool that can return <c>ToolHandlerResult.Deferred</c>: nothing out of view can wait for
+    /// its result. The loop keeps its own two, <c>Wait</c> and <c>AskUserQuestion</c>, from running out of view
+    /// even if they are listed. It cannot know ahead of the call that a host's tool will defer: that one runs,
+    /// is reported to the agent as refused, and whatever it started stays started.
+    /// </remarks>
     public IReadOnlySet<string> SilentToolNames { get; init; } = ImmutableHashSet<string>.Empty;
 }
 
