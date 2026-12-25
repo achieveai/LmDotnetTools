@@ -67,7 +67,7 @@ public class ProviderAgentFactoryRetryPolicyTests
                     new GenerateReplyOptions { ModelId = "model-x" }
                 );
 
-            var thrown = await Assert.ThrowsAsync<HttpRequestException>(call);
+            var thrown = await Assert.ThrowsAnyAsync<HttpRequestException>(call);
 
             Assert.Equal(HttpStatusCode.TooManyRequests, thrown.StatusCode);
             Assert.Equal(1, handler.Sends);

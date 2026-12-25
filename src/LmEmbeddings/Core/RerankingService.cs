@@ -241,8 +241,11 @@ public class RerankingService : IRerankService, IDisposable
         {
             return await SendRerankRequestAsync(query, docList, cancellationToken);
         }
-        catch (HttpRequestException ex)
-            when (docList.Count > 1 && ex.StatusCode == HttpStatusCode.BadRequest && IsContextOverflow(ex.Message))
+        catch (ProviderHttpException ex)
+            when (docList.Count > 1
+                && ex.StatusCode == HttpStatusCode.BadRequest
+                && IsContextOverflow(ex.GetProviderText())
+            )
         {
             var mid = docList.Count / 2;
             _logger.LogWarning(
@@ -300,11 +303,7 @@ public class RerankingService : IRerankService, IDisposable
                     var errorBody = await response.Content.ReadAsStringAsync(cancellationToken);
                     if (IsContextOverflow(errorBody))
                     {
-                        throw new HttpRequestException(
-                            $"HTTP 400 BadRequest: {errorBody}",
-                            null,
-                            HttpStatusCode.BadRequest
-                        );
+                        throw new ProviderHttpException(response.StatusCode, response.ReasonPhrase, errorBody);
                     }
                 }
 
@@ -361,8 +360,8 @@ public class RerankingService : IRerankService, IDisposable
     private static int EstimateTokens(string text) => (int)Math.Ceiling(text.Length / CharsPerTokenEstimate);
 
     // vLLM: "This model's maximum context length is 8192 tokens. However, ... prompt contains at least ..."
-    private static bool IsContextOverflow(string errorText) =>
-        errorText.Contains("maximum context length", StringComparison.OrdinalIgnoreCase);
+    private static bool IsContextOverflow(string? errorText) =>
+        errorText?.Contains("maximum context length", StringComparison.OrdinalIgnoreCase) == true;
 
     /// <summary>
     ///     Executes an operation with linear retry logic (500ms × retryCount)
@@ -430,7 +429,8 @@ public class RerankingService : IRerankService, IDisposable
     /// <returns>List of ranked documents</returns>
     private List<RankedDocument> ParseResponse(string responseJson, IList<string> originalDocuments)
     {
-        _logger.LogDebug("Parsing JSON response: {ResponseJson}", responseJson);
+        // Never log the response itself: a rerank reply can repeat the documents.
+        _logger.LogDebug("Parsing rerank response of {ResponseLength} characters", responseJson.Length);
 
         try
         {
@@ -438,7 +438,10 @@ public class RerankingService : IRerankService, IDisposable
 
             if (response?.Results == null)
             {
-                _logger.LogError("Invalid response structure. Response: {Response}", responseJson);
+                _logger.LogError(
+                    "Invalid rerank response of {ResponseLength} characters: no results",
+                    responseJson.Length
+                );
                 throw new InvalidOperationException("Invalid response from rerank API: missing results");
             }
 
@@ -476,7 +479,11 @@ public class RerankingService : IRerankService, IDisposable
         }
         catch (JsonException ex)
         {
-            _logger.LogError(ex, "Failed to deserialize JSON response: {ResponseJson}", responseJson);
+            _logger.LogError(
+                ex,
+                "Failed to deserialize a rerank response of {ResponseLength} characters",
+                responseJson.Length
+            );
             throw new InvalidOperationException($"Failed to parse rerank API response: {ex.Message}", ex);
         }
     }

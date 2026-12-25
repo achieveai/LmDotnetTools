@@ -43,9 +43,24 @@ public class ProviderErrorClassifierTests
             .Be(ContextOverflowVerdict.NotOverflow);
     }
 
+    [Theory]
+    [InlineData("""{"code":"server_error","message":"failed while computing the context window"}""")]
+    [InlineData("""{"code":"rate_limit_exceeded","message":"too many tokens per minute"}""")]
+    [InlineData("""{"type":"server_error","code":null,"message":"failed while computing the context window"}""")]
+    public void FailureReportedInsideTheStream_ThatNamesAnotherFault_IsNotOverflow_WhateverItsTextMentions(string error)
+    {
+        ProviderErrorClassifier
+            .ClassifyContextOverflow(ResponseFailed(error), estimatedTokens: Large)
+            .Should()
+            .Be(ContextOverflowVerdict.NotOverflow);
+    }
+
+    private static ProviderResponseFailedException ResponseFailed(string error) =>
+        new(JsonSerializer.Deserialize<JsonElement>($$"""{"error":{{error}}}"""));
+
     public static TheoryData<Exception> GenuineProviderOverflows =>
         [
-            // Anthropic 400, exactly as HttpRetryHelper renders it.
+            // Anthropic 400, as a client that puts the body in its message renders it.
             new HttpRequestException(
                 "HTTP request failed with status BadRequest (Bad Request). Response body: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 213462 tokens > 200000 maximum\"}}",
                 null,
@@ -69,8 +84,11 @@ public class ProviderErrorClassifierTests
                 null,
                 HttpStatusCode.RequestEntityTooLarge
             ),
-            // The provider error surfaced through the processor as a plain exception (Responses path).
+            // A provider error surfaced as a plain exception.
             new InvalidOperationException("Responses API error: Your input exceeds the context window of this model"),
+            // Reported inside a 200 stream (Responses API): by its code, and by its text alone.
+            ResponseFailed("""{"code":"context_length_exceeded","message":"Too long."}"""),
+            ResponseFailed("""{"code":"x","message":"Your input exceeds the context window of this model."}"""),
         ];
 
     [Theory]
@@ -133,7 +151,7 @@ public class ProviderErrorClassifierTests
 
     [Theory]
     [MemberData(nameof(CapturedOverflowResponses))]
-    public async Task ACapturedOverflowResponse_AsTheSharedRetryHelperThrowsIt_CarriesItsBody_AndIsOverflow(
+    public async Task ACapturedOverflowResponse_AsTheSharedRetryHelperThrowsIt_HoldsItsBodyBack_AndIsOverflow(
         string endpoint,
         HttpStatusCode status,
         string body
@@ -142,7 +160,7 @@ public class ProviderErrorClassifierTests
         var thrown = await ThrownByTheRetryHelperAsync(status, body);
 
         thrown.StatusCode.Should().Be(status);
-        thrown.Message.Should().Contain(body, "{0} must keep the body the classifier scans", endpoint);
+        thrown.Message.Should().NotContain(body, "{0}: a body can quote the prompt", endpoint);
         ProviderErrorClassifier
             .ClassifyContextOverflow(thrown, estimatedTokens: Small)
             .Should()

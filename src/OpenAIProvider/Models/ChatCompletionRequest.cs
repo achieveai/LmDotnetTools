@@ -56,6 +56,14 @@ public record ChatCompletionRequest
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool Stream { get; init; }
 
+    /// <summary>
+    ///     Options of a streamed response. Providers refuse them without <see cref="Stream" />, and some refuse the
+    ///     field itself, so it is left out while null.
+    /// </summary>
+    [JsonPropertyName("stream_options")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public StreamOptions? StreamOptions { get; init; }
+
     [JsonPropertyName("n")]
     public int N { get; init; } = 1;
 

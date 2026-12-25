@@ -1,6 +1,7 @@
 using System.Net;
 using AchieveAi.LmDotnetTools.LmCore.Http;
 using AchieveAi.LmDotnetTools.LmCore.Performance;
+using AchieveAi.LmDotnetTools.LmTestUtils;
 using AchieveAi.LmDotnetTools.LmTestUtils.Logging;
 using AchieveAi.LmDotnetTools.LmTestUtils.TestMode;
 using Microsoft.Extensions.Logging;
@@ -240,6 +241,54 @@ public class AnthropicClientHttpTests : LoggingTestBase
         Assert.NotNull(metrics);
         Assert.Equal(1, metrics.TotalRequests);
         Assert.Equal(1, metrics.SuccessfulRequests);
+    }
+
+    [Fact]
+    public async Task StreamErrors_AreLogged_WithoutTheProvidersText()
+    {
+        // Both an event that does not parse and an error event can quote the prompt.
+        const string secret = "SECRET-PROMPT-TEXT";
+        using var httpClient = new HttpClient(
+            FakeHttpMessageHandler.CreateSseStreamHandler([
+                new SseEvent { Event = "message_start", Data = $"{{\"type\": {secret}" },
+                new SseEvent
+                {
+                    Event = "error",
+                    Data = $$$"""{"type":"error","error":{"type":"overloaded_error","message":"{{{secret}}}"}}""",
+                },
+            ])
+        );
+        var logger = new CapturingLogger<AnthropicClient>();
+        var client = new AnthropicClient(httpClient, logger: logger);
+        var parser = new AnthropicStreamParser(logger);
+
+        await foreach (
+            var streamEvent in await client.StreamingChatCompletionsAsync(
+                new AnthropicRequest
+                {
+                    Model = "claude-3-sonnet-20240229",
+                    Messages =
+                    [
+                        new AnthropicMessage
+                        {
+                            Role = "user",
+                            Content = [new AnthropicContent { Type = "text", Text = "Hello" }],
+                        },
+                    ],
+                }
+            )
+        )
+        {
+            _ = parser.ProcessStreamEvent(streamEvent);
+        }
+
+        Assert.Equal(1, logger.WarningCount("Error parsing an SSE event of type message_start"));
+        Assert.Equal(1, logger.CountAtLevel(LogLevel.Error, "overloaded_error"));
+        foreach (var level in Enum.GetValues<LogLevel>())
+        {
+            Assert.Equal(0, logger.CountAtLevel(level, secret));
+            Assert.Equal(0, logger.CountAtLevelWithExceptionText(level, secret));
+        }
     }
 
     /// <summary>

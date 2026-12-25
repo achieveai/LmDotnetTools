@@ -294,10 +294,14 @@ public class OpenClientAgent : IStreamingAgent, IDisposable
                 );
             }
 
+            // The usage a caller asked for arrives in a chunk of its own, with no choices.
+            var isUsageOnly = item.Usage != null && (item.Choices is null or { Count: 0 });
             var openMessage = new OpenMessage
             {
                 CompletionId = completionId,
-                ChatMessage = item.Choices!.First().Delta!,
+                ChatMessage = isUsageOnly
+                    ? new ChatMessage { Role = RoleEnum.Assistant }
+                    : item.Choices!.First().Delta!,
                 Usage =
                     item.Usage != null
                         ? new OpenUsage
@@ -320,7 +324,7 @@ public class OpenClientAgent : IStreamingAgent, IDisposable
                 "Streaming message processing: CompletionId={CompletionId}, ChunkNumber={ChunkNumber}, HasContent={HasContent}, MessageCount={MessageCount}",
                 completionId,
                 totalChunks,
-                !string.IsNullOrEmpty(item.Choices?.First()?.Delta?.Content ?? "NULL"),
+                !string.IsNullOrEmpty(item.Choices?.FirstOrDefault()?.Delta?.Content ?? "NULL"),
                 streamingMessages.Count()
             );
 

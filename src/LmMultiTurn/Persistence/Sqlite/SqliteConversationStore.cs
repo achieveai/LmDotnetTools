@@ -42,6 +42,13 @@ public sealed class SqliteConversationStore
     private bool _schemaInitialized;
     private bool _disposed;
 
+    /// <summary>
+    /// Bounds the compression appends and replaces do before taking the write connection, across every caller.
+    /// Tests swap in a small one.
+    /// </summary>
+    internal SqliteEncodeBudget EncodeBudget { get; init; } =
+        new(SqliteEncodeBudget.DefaultMaxEncoders, SqliteEncodeBudget.DefaultMaxRetainedBytes);
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -119,6 +126,35 @@ public sealed class SqliteConversationStore
 
         var forkPoint = await ForkHistory.ForkPointAsync(this, threadId, ct).ConfigureAwait(false);
 
+        // Compress before taking the write connection: every thread's writes wait on it. The budget's
+        // reservation lasts until the write is done, so callers stuck behind a busy writer stop compressing.
+        // A batch that would need more than the whole budget compresses only the rows that fit in it; the rest
+        // are written as the TEXT they came as, so no caller holds more compressed bytes than the budget.
+        ct.ThrowIfCancellationRequested();
+        var ordered = MessageSequence.BatchOrder(messages);
+        var bounds = ordered.ConvertAll(m =>
+        {
+            ct.ThrowIfCancellationRequested();
+            return SqliteMessageJson.EncodedBound(m.MessageJson);
+        });
+        using var reservation = await EncodeBudget.ReserveAsync(bounds.Sum(), ct).ConfigureAwait(false);
+        var room = reservation.Bytes;
+        var rows = new List<(PersistedMessage Message, object Json)>(ordered.Count);
+        for (var i = 0; i < ordered.Count; i++)
+        {
+            // Rows that stay TEXT have no wait of their own, so a token canceled while a row compressed is seen here.
+            ct.ThrowIfCancellationRequested();
+            var json = ordered[i].MessageJson;
+            if (bounds[i] == 0 || bounds[i] > room)
+            {
+                rows.Add((ordered[i], json));
+                continue;
+            }
+
+            room -= bounds[i];
+            rows.Add((ordered[i], await EncodeBudget.EncodeAsync(json, ct).ConfigureAwait(false)));
+        }
+
         await using var connection = await _connectionFactory.GetWriteConnectionAsync(ct).ConfigureAwait(false);
 
         // BEGIN IMMEDIATE, not deferred: the sequence is read (MAX) and then extended (INSERT) inside
@@ -143,7 +179,7 @@ public sealed class SqliteConversationStore
                 parent = await LastMessageIdAsync(connection, transaction, threadId, ct).ConfigureAwait(false);
             }
 
-            foreach (var message in MessageSequence.BatchOrder(messages))
+            foreach (var (message, json) in rows)
             {
                 using var command = connection.CreateCommand();
                 command.Transaction = transaction;
@@ -176,7 +212,7 @@ public sealed class SqliteConversationStore
                 _ = command.Parameters.AddWithValue("$message_type", message.MessageType);
                 _ = command.Parameters.AddWithValue("$role", message.Role);
                 _ = command.Parameters.AddWithValue("$from_agent", (object?)message.FromAgent ?? DBNull.Value);
-                _ = command.Parameters.AddWithValue("$message_json", message.MessageJson);
+                _ = command.Parameters.AddWithValue("$message_json", json);
 
                 _ = await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
@@ -383,6 +419,15 @@ public sealed class SqliteConversationStore
 
         await EnsureSchemaAsync(ct).ConfigureAwait(false);
 
+        // As in an append: compress within the budget, before the write connection. A row too big for the
+        // whole budget stays TEXT.
+        ct.ThrowIfCancellationRequested();
+        var bound = SqliteMessageJson.EncodedBound(replacement.MessageJson);
+        using var reservation = await EncodeBudget.ReserveAsync(bound, ct).ConfigureAwait(false);
+        var json =
+            bound == 0 || bound > reservation.Bytes
+                ? replacement.MessageJson
+                : await EncodeBudget.EncodeAsync(replacement.MessageJson, ct).ConfigureAwait(false);
         await using var connection = await _connectionFactory.GetWriteConnectionAsync(ct).ConfigureAwait(false);
 
         // Preserve the existing timestamp and seq (neither is in the SET list) so load ordering stays
@@ -411,7 +456,7 @@ public sealed class SqliteConversationStore
         _ = command.Parameters.AddWithValue("$message_type", replacement.MessageType);
         _ = command.Parameters.AddWithValue("$role", replacement.Role);
         _ = command.Parameters.AddWithValue("$from_agent", (object?)replacement.FromAgent ?? DBNull.Value);
-        _ = command.Parameters.AddWithValue("$message_json", replacement.MessageJson);
+        _ = command.Parameters.AddWithValue("$message_json", json);
 
         var rows = await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         if (rows == 0)
@@ -2853,10 +2898,26 @@ public sealed class SqliteConversationStore
 
     private static PersistedMessage ReadMessage(SqliteDataReader reader)
     {
+        var id = reader.GetString(0);
+
+        // A row whose JSON cannot be read still loads, so its siblings, the history a fork inherits and the
+        // saver's check for an already stored row keep working. Converting it throws, naming the row.
+        string json;
+        string? unreadable = null;
+        try
+        {
+            json = SqliteMessageJson.Read(reader, 10, id);
+        }
+        catch (InvalidDataException ex)
+        {
+            json = string.Empty;
+            unreadable = ex.Message;
+        }
+
         return new PersistedMessage
         {
             Seq = reader.IsDBNull(11) ? null : reader.GetInt64(11),
-            Id = reader.GetString(0),
+            Id = id,
             ThreadId = reader.GetString(1),
             RunId = reader.GetString(2),
             ParentRunId = reader.IsDBNull(3) ? null : reader.GetString(3),
@@ -2866,7 +2927,8 @@ public sealed class SqliteConversationStore
             MessageType = reader.GetString(7),
             Role = reader.GetString(8),
             FromAgent = reader.IsDBNull(9) ? null : reader.GetString(9),
-            MessageJson = reader.GetString(10),
+            MessageJson = json,
+            UnreadableReason = unreadable,
             ParentMessageId = reader.IsDBNull(12) ? null : reader.GetString(12),
         };
     }

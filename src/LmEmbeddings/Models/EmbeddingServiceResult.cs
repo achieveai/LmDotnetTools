@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Text.Json.Serialization;
+using AchieveAi.LmDotnetTools.LmCore.Http;
 
 namespace AchieveAi.LmDotnetTools.LmEmbeddings.Models;
 
@@ -132,6 +133,7 @@ public record EmbeddingServiceResult<T>
     {
         return exception switch
         {
+            HttpRequestException { StatusCode: { } status } => HttpRetryHelper.IsRetryableStatusCode(status),
             HttpRequestException http when http.Message.Contains('5') => true,
             TimeoutException => true,
             TaskCanceledException => true,

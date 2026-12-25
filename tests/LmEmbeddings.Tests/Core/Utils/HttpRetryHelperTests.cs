@@ -104,7 +104,7 @@ public class HttpRetryHelperTests
         }
         else
         {
-            _ = await Assert.ThrowsAsync<HttpRequestException>(() =>
+            _ = await Assert.ThrowsAnyAsync<HttpRequestException>(() =>
                 HttpRetryHelper.ExecuteHttpWithRetryAsync(httpOperation, responseProcessor, _logger, 3)
             );
             Debug.WriteLine($"✓ HTTP operation failed as expected after {attemptCount} attempts");

@@ -21,6 +21,12 @@ public record Usage
     /// </summary>
     public const string PromptCachingModeExtraProperty = "prompt_caching_mode";
 
+    /// <summary>
+    ///     The <see cref="ExtraProperties" /> key set when the provider cut the answer short, naming its reason
+    ///     (such as <c>max_output_tokens</c>). Absent on a finished answer.
+    /// </summary>
+    public const string IncompleteReasonExtraProperty = "incomplete_reason";
+
     [JsonPropertyName("prompt_tokens")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public int PromptTokens { get; init; }

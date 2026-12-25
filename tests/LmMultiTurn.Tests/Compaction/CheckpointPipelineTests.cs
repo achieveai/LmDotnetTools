@@ -1619,7 +1619,7 @@ public sealed class CheckpointPipelineTests : IAsyncLifetime
     [MemberData(nameof(AllKinds))]
     public async Task Run_SummaryCallThatFails_LogsTheFailureTypeAndStatus_NeverTheProviderBody(string kind)
     {
-        // HttpRetryHelper puts the provider's response body in the message, and a body can quote the rows being
+        // A client can put the provider's response body in the message, and a body can quote the rows being
         // summarised (#774 F-004). The log keeps the category only.
         const string secret = "SECRET-CONVERSATION-TEXT";
         var store = _harness.Open(kind);

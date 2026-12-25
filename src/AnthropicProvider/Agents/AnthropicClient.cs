@@ -239,15 +239,6 @@ public class AnthropicClient : BaseHttpService, IAnthropicClient
 
             _performanceTracker.TrackRequest(completedMetrics);
 
-            var error = ex.Data.Contains("ResponseContent") ? ex.Data["ResponseContent"]?.ToString() : null;
-            if (!string.IsNullOrEmpty(error))
-            {
-                throw new InvalidOperationException(
-                    $"Error processing Anthropic streaming request for model {request.Model}. Response: {error}",
-                    ex
-                );
-            }
-
             throw;
         }
     }
@@ -372,8 +363,13 @@ public class AnthropicClient : BaseHttpService, IAnthropicClient
             }
             catch (JsonException ex)
             {
-                // Log exception and continue
-                Logger.LogWarning(ex, "Error parsing SSE data: {Data}", sseItem.Data);
+                // Skip the event and continue. The data is not logged: it can hold the answer or quote the prompt.
+                Logger.LogWarning(
+                    ex,
+                    "Error parsing an SSE event of type {EventType} with {DataLength} characters",
+                    sseItem.EventType,
+                    sseItem.Data.Length
+                );
                 continue;
             }
 

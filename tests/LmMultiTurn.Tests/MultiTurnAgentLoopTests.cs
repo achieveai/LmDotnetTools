@@ -1,7 +1,9 @@
 using System.Net;
 using System.Runtime.CompilerServices;
+using System.Text.Json;
 using AchieveAi.LmDotnetTools.LmCore.Agents;
 using AchieveAi.LmDotnetTools.LmCore.Core;
+using AchieveAi.LmDotnetTools.LmCore.Http;
 using AchieveAi.LmDotnetTools.LmCore.Messages;
 using AchieveAi.LmDotnetTools.LmCore.Middleware;
 using AchieveAi.LmDotnetTools.LmCore.Models;
@@ -1092,13 +1094,11 @@ public class MultiTurnAgentLoopTests
     [Fact]
     public async Task ExecuteRunAsync_SmallHistory_ProviderOverflow400_GetsOverflowAdvice()
     {
-        // The exact message HttpRetryHelper builds for a non-retryable status, with Anthropic's overflow body.
-        var overflow = new HttpRequestException(
-            "HTTP request failed with status BadRequest (Bad Request). Response body: "
-                + "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\","
-                + "\"message\":\"prompt is too long: 213462 tokens > 200000 maximum\"}}",
-            null,
-            HttpStatusCode.BadRequest
+        // The exception HttpRetryHelper throws for a non-retryable status, with Anthropic's overflow body.
+        var overflow = new ProviderHttpException(
+            HttpStatusCode.BadRequest,
+            "Bad Request",
+            """{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 213462 tokens > 200000 maximum"}}"""
         );
 
         var error = await RunFailingProviderAsync(overflow, inputChars: 10);
@@ -1107,6 +1107,47 @@ public class MultiTurnAgentLoopTests
         error!
             .Message.Should()
             .Contain(OverflowAdvice, "a provider that SAYS it overflowed does not need a big history");
+    }
+
+    [Fact]
+    public async Task ExecuteRunAsync_ResponseFailedInsideTheStream_FailsTheRun_KeepsItsUsage_AndHidesTheProvidersText()
+    {
+        const string secret = "SECRET-PROMPT-TEXT";
+        var usage = new Usage
+        {
+            PromptTokens = 120,
+            CompletionTokens = 30,
+            TotalTokens = 150,
+        };
+        async IAsyncEnumerable<IMessage> FailedResponse()
+        {
+            yield return new TextUpdateMessage { Text = "Half", Role = Role.Assistant };
+            yield return new UsageMessage { Usage = usage, Role = Role.Assistant };
+            await Task.Yield();
+            throw new ProviderResponseFailedException(
+                JsonSerializer.Deserialize<JsonElement>(
+                    $$$"""{"error":{"code":"server_error","message":"broke on {{{secret}}}"}}"""
+                ),
+                usage
+            );
+        }
+
+        _mockAgent
+            .Setup(a =>
+                a.GenerateReplyStreamingAsync(
+                    It.IsAny<IEnumerable<IMessage>>(),
+                    It.IsAny<GenerateReplyOptions>(),
+                    It.IsAny<CancellationToken>()
+                )
+            )
+            .Returns(() => Task.FromResult(FailedResponse()));
+
+        var (turn, run) = await RunFailingRunAsync(inputChars: 10);
+
+        turn.Outcome.Should().Be(LifecycleTurnOutcomes.Error);
+        turn.Usage.Should().NotBeNull();
+        turn.Usage!.TotalTokens.Should().Be(150, "the provider charged for the failed response once");
+        run.Error!.Message.Should().Contain("server_error").And.NotContain(secret);
     }
 
     /// <summary>
@@ -1125,6 +1166,12 @@ public class MultiTurnAgentLoopTests
             )
             .ThrowsAsync(providerFailure);
 
+        return (await RunFailingRunAsync(inputChars)).Run.Error;
+    }
+
+    /// <summary>Runs one turn on the mock agent as set up, and returns how the turn and its failed run ended.</summary>
+    private async Task<(TurnCompletedPayload Turn, RunCompletedPayload Run)> RunFailingRunAsync(int inputChars)
+    {
         var publisher = new RecordingLifecyclePublisher();
         await using var loop = new MultiTurnAgentLoop(
             _mockAgent.Object,
@@ -1145,7 +1192,7 @@ public class MultiTurnAgentLoopTests
             .Which;
         completed.Outcome.Should().Be(LifecycleRunOutcomes.Error);
         await cts.CancelAsync();
-        return completed.Error;
+        return (publisher.Payloads<TurnCompletedPayload>(LifecycleEventTypes.TurnCompleted).Single(), completed);
     }
 
     private void SetupMockAgentResponse(List<IMessage> messages)

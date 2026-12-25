@@ -325,7 +325,7 @@ def github_verify(comments, read, baseline, closed_at=None, head=None, merged=Fa
             wrappers.append(comment.get('commentId'))
             continue
         kind, comment_id, content = comment.get('commentType'), comment.get('commentId'), comment.get('content')
-        if (kind not in GITHUB_COMMENTS or type(comment_id) is not int or comment_id <= 0
+        if (not isinstance(kind, str) or kind not in GITHUB_COMMENTS or type(comment_id) is not int or comment_id <= 0
                 or (kind, comment_id) in seen or [kind, comment_id] in baseline
                 or not isinstance(content, str) or not content.strip()):
             raise ReviewError('Publication IDs invalid, duplicated, or already present before this review.')
@@ -348,7 +348,10 @@ def github_verify(comments, read, baseline, closed_at=None, head=None, merged=Fa
         verified.append({'commentType': kind, 'commentId': comment_id, 'kind': comment.get('kind'),
                          'contentSha256': hashlib.sha256(content.encode()).hexdigest()})
     if not summarized:
-        raise ReviewError('Publication receipt must include a posted summary.')
+        # A summary recorded without its kind read back as posted and then failed here, which did not name kind.
+        unkinded = sum(1 for comment in comments if 'kind' not in comment)
+        raise ReviewError('Publication receipt must include a posted summary: an issue_comment or review entry with '
+                          '"kind": "summary"' + (f'; entries without a kind: {unkinded}.' if unkinded else '.'))
     # A skipped wrapper stands in for the comment it holds, so that comment must be in the receipt and verified.
     # GitHub reports the wrapper's id as that comment's pull_request_review_id (seen on #905 replies and the #908
     # inline comment). Without this a lost inline comment passed verify on its empty wrapper alone (#910).
@@ -519,6 +522,35 @@ def inspect_prepared():
     return merge
 
 
+SOURCE_DROP_SAMPLE = 50
+
+
+def source_local_data(status, ignored):
+    # Every path in the PR source checkout that a reset would delete: changed, untracked and git-ignored files.
+    return sorted({path for _, path in status} | set(ignored))
+
+
+def cleanup_source_decision(left, review_committed):
+    # Nothing inside the source checkout is ever preserved: it is a checkout of the PR, not the review's record. Before
+    # a review is committed, local data there may still be wanted, so cleanup refuses and keeps the slot. Once the
+    # review is committed (posted, verified, archived), what is left there is the reviewer's scratch, most often build
+    # output: refusing then only fails a finished run and holds its slot until the lapsed-owner reaper wipes it anyway.
+    # The reset goes ahead, and the result names what it dropped.
+    if not left:
+        return None
+    if not review_committed:
+        raise ReviewError('Source checkout has local data; no automatic destructive cleanup allowed.')
+    return {'count': len(left), 'paths': [json_safe_path(path) for path in left[:SOURCE_DROP_SAMPLE]]}
+
+
+def json_safe_path(path):
+    # Git output is decoded with surrogateescape, so a file name with a byte that is not UTF-8 arrives holding a lone
+    # surrogate. json.dumps writes that as a \udcXX escape, which .NET reads but cannot serialize again: the receipt
+    # save after the native release would throw and roll the release back. Name such a byte as \xXX instead, and
+    # double a real backslash first so the escaped name still maps back to exactly one file.
+    return path.replace('\\', '\\\\').encode('utf-8', 'surrogateescape').decode('utf-8', 'backslashreplace')
+
+
 def clear_stale_index_locks():
     # A canceled agent command can kill Git mid-refresh (a `git status` did) and leave index.lock behind. Git then
     # refuses every later commit or reset in this slot, so the slot never frees. Call only while this attempt owns
@@ -687,13 +719,39 @@ def receipt_files(receipt, stem='publication_receipts', linked=True):
     return {name: render_json(value) + '\n' for name, value in files.items()}
 
 
-def read_receipt(read):
+def receipt_part(name, text, github):
+    # One receipt file: an object with a comments list, or a refusal that names the file and the schema to write. A
+    # file of another shape stopped verify with a Python traceback, or (SandboxedOstoolsMcpServer #436 wrote review,
+    # summary, summary_reply and inline_comments) as having no posted summary; neither said what to fix.
+    try:
+        part = json.loads(text)
+    except ValueError:
+        raise ReviewError(f'{name} is not JSON. Write it as {receipt_schema(github)}.') from None
+    if not isinstance(part, dict) or not isinstance(part.get('comments'), list):
+        found = (f'it has {", ".join(sorted(part)) or "no keys"}' if isinstance(part, dict)
+                 else 'it is not a JSON object')
+        raise ReviewError(f'{name} has no comments list ({found}). '
+                          f'Write it as {receipt_schema(github)}, one flat entry per comment this run posted.')
+    return part
+
+
+def read_receipt(read, github, revision):
     # The receipt that read(name) returns the text of, with the comments of any receipts it continues in after its own.
-    receipt = json.loads(read('publication_receipts.json'))
-    for name in receipt.pop('continued_in', None) or []:
+    # Each file is checked for its shape before anything is taken from it, and read with revision in place of its own.
+    def part(name):
+        return {**receipt_part(name, read(name), github), **revision}
+
+    receipt = part('publication_receipts.json')
+    # Only an absent field means no other files. The judge drops a receipt whose continued_in is present but not a list
+    # (JudgeSandbox primary_receipt_names), so passing a null here would archive a receipt without its comment ids.
+    continued = receipt.pop('continued_in', [])
+    if not isinstance(continued, list):
+        raise ReviewError('publication_receipts.json has a continued_in that is not a list. Leave it out, or list the '
+                          'publication_receipts-<n>.json files the receipt continues in.')
+    for name in continued:
         if not re.fullmatch(r'publication_receipts-\d+\.json', str(name)):
             raise ReviewError('Publication receipt continues in an unexpected file.')
-        more = json.loads(read(name))
+        more = part(name)
         if ({key: value for key, value in more.items() if key != 'comments'}
                 != {key: value for key, value in receipt.items() if key != 'comments'}):
             raise ReviewError('Publication receipt continues in a receipt for another revision.')
@@ -701,14 +759,55 @@ def read_receipt(read):
     return receipt
 
 
-def stamp_receipt(read, pr_id, head, merge):
+def stamp_receipt(read, pr_id, head, merge, github):
     # The receipt read_receipt(read) returns, with this run's prepared revision in place of the one the review copied
     # into each file. The review writes the receipt but the runner owns its revision: a long-lived conversation copied
     # an earlier round's mergeSha into it (AWB#188, #1006), and verify refused the posted review on every retry. Nothing
     # is written, so the archive keeps the review's text. The comments are what tie a receipt to this round: verify
     # reads each back from the PR and refuses one in this round's baseline, so an earlier round's receipt still fails.
-    revision = {'prId': str(pr_id), 'headSha': head, 'mergeSha': merge}
-    return read_receipt(lambda name: json.dumps({**json.loads(read(name)), **revision}))
+    return read_receipt(read, github, {'prId': str(pr_id), 'headSha': head, 'mergeSha': merge})
+
+
+# The entry keys verify reads on GitHub, each with the GitHub field name a publisher has written in its place. The
+# receipts of LmDotnetTools #1055 (rounds 2 and 3) recorded type, id and body, and verify refused the posted review on
+# every requeue until the slot's lease lapsed and the whole review ran, and posted, again.
+RECEIPT_ALIASES = {'commentType': 'type', 'commentId': 'id', 'content': 'body'}
+
+
+def receipt_schema(github):
+    ids = '"commentType": "issue_comment|review|review_comment", ' if github else '"threadId": <int>, '
+    return ('{"prId", "headSha", "mergeSha", "comments": [{' + ids
+            + '"commentId": <int>, "kind": "summary|inline|reply", "content": "<exact posted text>"}]}')
+
+
+def receipt_entry(comment, github):
+    # One receipt entry with the keys verify reads. On GitHub an alias stands for a key the entry lacks. It is renamed,
+    # never derived: content is the recorded body, which verify still compares with GitHub's read-back.
+    if not github or not isinstance(comment, dict):
+        return comment
+    entry = dict(comment)
+    for key, alias in RECEIPT_ALIASES.items():
+        if key not in entry and alias in entry:
+            entry[key] = entry.pop(alias)
+    return entry
+
+
+def receipt_comments(receipt, github):
+    # The comments of a receipt read_receipt returned, each with the keys verify reads, or a refusal that says what to
+    # fix. An entry without those keys failed as invalid IDs, and a type that was an object as a Python traceback.
+    comments = [receipt_entry(comment, github) for comment in receipt['comments']]
+    if not comments:
+        raise ReviewError('Publication receipt must include a posted summary.')
+    keys = ('commentType' if github else 'threadId', 'commentId', 'content')
+    for number, comment in enumerate(comments, 1):
+        missing = [key for key in keys if not isinstance(comment, dict) or key not in comment]
+        mistyped = github and not missing and not isinstance(comment['commentType'], str)
+        problem = (f'has no {", ".join(missing)}' if missing
+                   else 'has a commentType that is not a string' if mistyped else None)
+        if problem:
+            raise ReviewError(f'publication_receipts.json comment {number} {problem}. '
+                              f'Write each entry as in {receipt_schema(github)}.')
+    return comments
 
 
 def recorded_summary_correction(comments, path, head):
@@ -737,12 +836,10 @@ def publication_comments(folder, head, merge, *, materialize=False):
     def read(name):
         text = safe_path(folder, name).read_text()
         if materialize:
-            parts[name] = json.loads(text)
+            parts[name] = text
         return text
 
-    comments = stamp_receipt(read, pr, head, merge).get('comments')
-    if not isinstance(comments, list) or not comments:
-        raise ReviewError('Publication receipt must include a posted summary.')
+    comments = receipt_comments(stamp_receipt(read, pr, head, merge, github), github)
     correction = recorded_summary_correction(comments, safe_path(folder, 'publication-summary-correction.json'), head)
     if correction is None:
         return comments
@@ -750,9 +847,11 @@ def publication_comments(folder, head, merge, *, materialize=False):
     if materialize and old != intended:
         # The runner verified the intended edit before committing. Preserve it in the canonical
         # receipt even if the publisher was interrupted. Leave every other receipt field intact.
-        for name, part in parts.items():
-            if old in part['comments']:
-                part['comments'][part['comments'].index(old)] = intended
+        for name, text in parts.items():
+            part = json.loads(text)
+            entries = [receipt_entry(comment, github) for comment in part['comments']]
+            if old in entries:
+                part['comments'][entries.index(old)] = intended
                 replace_file(folder, name, json.dumps(part) + '\n')
                 break
     return [intended if comment is old else comment for comment in comments]
@@ -833,6 +932,39 @@ def fitting_name(name, ending, key):
     return f'{hashlib.sha256(os.fsencode(key)).hexdigest()[:16]}-{name[-50:]}{ending}'
 
 
+def note_name(name, tag, key, number):
+    # The names an omission note may take, by number: x.omitted.json, then x.1.omitted.json and on. A note never goes
+    # over another entry, so it takes the first the folder does not hold.
+    return fitting_name(name, f'{tag}.{number}.omitted.json' if number else f'{tag}.omitted.json', key)
+
+
+def read_note(path):
+    # The note at path as set_aside_unarchivable writes one: a plain file, not a link, holding one JSON object.
+    # Anything else at a note's name is not a note.
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > ARCHIVE_FILE_LIMIT:
+            return None
+        note = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return None
+    return note if isinstance(note, dict) else None
+
+
+def find_note(directory, name, relative):
+    # The note an earlier commit try left for relative, or None. The same commit may have gone on to set aside what
+    # held an earlier name, so a gap does not end the search: every number in the folder's note names is looked at.
+    try:
+        entries = set(os.listdir(directory))
+    except OSError:
+        return None
+    numbers = {0} | {int(found[1]) for found in map(re.compile(r'\.(\d+)\.omitted\.json$').search, entries) if found}
+    for number in sorted(numbers):
+        candidate = note_name(name, '', relative, number)
+        note = read_note(directory / candidate) if candidate in entries else None
+        if note is not None and note.get('omitted') == relative:
+            return directory / candidate
+
+
 def set_aside(path, folder, quarantine):
     # Moves one path out of the review folder, never over an earlier one, and returns where it went.
     relative = path.relative_to(folder).as_posix()
@@ -842,21 +974,56 @@ def set_aside(path, folder, quarantine):
         suffix += 1
         target = quarantine / f'{flat}.{suffix}'
     target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(path), str(target))
+
+    def copy_data(source, destination):
+        # When the quarantine is on another disk, the move copies. A pipe or socket holds no data and cannot be copied,
+        # which failed every commit of its review (Experimentation #6016739), so the copy leaves it out. A file it
+        # cannot even look at still fails the move, before anything is removed.
+        import stat
+        if stat.S_ISREG(os.lstat(source).st_mode):
+            shutil.copy2(source, destination)
+
+    shutil.move(str(path), str(target), copy_function=copy_data)
     return target
 
 
 def set_aside_unarchivable(folder, quarantine):
     # Moves each file the archive does not keep out of the folder, and leaves <name>.omitted.json naming what it was
-    # (see fitting_name for a name too long to take that ending).
+    # (see fitting_name for a name too long to take that ending, and write_note for a name already taken).
+    def unsafe(name):
+        # review_commit refuses a path with a backslash or control character in it (VGbackend #5948720).
+        return any(c == '\\' or ord(c) < 32 for c in name)
+
+    def write_note(directory, name, tag, relative, note):
+        # Never over another entry: a name the folder already holds, a different note included, stays as it is and the
+        # note takes the next (see note_name). A commit stopped before the move left this same note, so a retry keeps
+        # it as it is rather than adding a second.
+        data, number = (json.dumps(note, indent=2) + '\n').encode('utf-8'), 0
+        while True:
+            target = directory / note_name(name, tag, relative, number)
+            try:
+                with open(target, 'xb') as stream:
+                    stream.write(data)
+                return
+            except FileExistsError:
+                if read_note(target) == note:
+                    return
+            number += 1
+
     notes = []
     for current, dirs, files in os.walk(folder):
-        for name in [d for d in dirs if (Path(current) / d).is_symlink()] + files:
+        for name in [d for d in dirs if (Path(current) / d).is_symlink() or unsafe(d)] + files:
             path = Path(current) / name
             if path.is_symlink():
                 note = {'kind': 'symlink', 'target': os.readlink(path)}
+            elif unsafe(name):
+                note = {'kind': 'unsafe-name'}
             elif not path.is_file():
                 note = {'kind': 'special'}
+            elif name == '.gitattributes':
+                # A copy of the source brings its attributes, and git then stores the files beside it changed (line
+                # endings), so the commit no longer matches the disk (Blackstone #6022740).
+                note = {'kind': 'git-attributes'}
             else:
                 with path.open('rb') as stream:
                     binary = b'\0' in stream.read(8000)
@@ -870,9 +1037,15 @@ def set_aside_unarchivable(folder, quarantine):
                 note = {'kind': 'binary' if binary else 'large', 'bytes': size, 'sha256': digest.hexdigest()}
             relative = path.relative_to(folder).as_posix()
             note = {'omitted': relative, **note,
-                    'reason': 'The review archive keeps what the review wrote; not binary, over 1 MiB, or links.'}
-            # The note goes first, so a commit stopped between the two steps never drops a file without a note.
-            (path.parent / fitting_name(name, '.omitted.json', relative)).write_text(json.dumps(note, indent=2) + '\n')
+                    'reason': 'The review archive keeps what the review wrote; not binary, over 1 MiB, links, special '
+                              'files, unsafe names or git attributes.'}
+            # The note goes first, so a commit stopped between the two steps never drops a file without a note. A name
+            # the kit refuses gets a note named without those characters, plus a short hash of its path, so its note
+            # never takes another file's (a\b beside a_b).
+            clean, tag = ''.join('_' if unsafe(c) else c for c in name), ''
+            if clean != name:
+                tag = f'.{hashlib.sha256(os.fsencode(relative)).hexdigest()[:8]}'
+            write_note(path.parent, clean, tag, relative, note)
             set_aside(path, folder, quarantine)
             notes.append(note)
         dirs[:] = [d for d in dirs if (Path(current) / d).is_dir() and not (Path(current) / d).is_symlink()]
@@ -887,10 +1060,10 @@ elif phase == 'inspect':
     print(json.dumps({'headSha': args['head'], 'mergeSha': merge}))
 elif phase == 'inspect-prepared':
     merge = inspect_prepared()
-    # A context prepared before it was written in pieces may have been set aside by an earlier commit try; its note
-    # shows it was there.
-    if not any(safe_path(outer, f'{directory}/{name}').is_file()
-               for name in ('setup-context.json', 'setup-context.json.omitted.json')):
+    # A context prepared before it was written in pieces may have been set aside by an earlier commit try; the note it
+    # left shows it was there (see find_note).
+    if not (safe_path(outer, f'{directory}/setup-context.json').is_file()
+            or find_note(safe_path(outer, directory), 'setup-context.json', 'setup-context.json')):
         raise ReviewError('Retained prepared context is unavailable.')
     print(json.dumps({'headSha': args['head'], 'mergeSha': merge}))
 elif phase == 'prepare':
@@ -970,7 +1143,18 @@ elif phase == 'cleanup':
         previous = json.loads(marker.read_text()) if marker.exists() else None
         if superseded(previous, args):
             raise ReviewError('Native slot was reset and admitted again since this claim; no cleanup allowed.')
+        # A committed review may reset a source checkout it left files in, but only when this very claim already holds
+        # the native marker, so the prepared checkout is this attempt's own. An adopted slot (legacy, failed attempt,
+        # forced) may hold a newer preparation of the same PR whose local work is still wanted, so it stays clean-only.
+        review_committed = bool(args.get('reviewCommitted') and previous is not None
+                                and previous.get('claimToken') == args['claimToken'] and previous.get('pr') == pr
+                                and previous.get('state') == 'owned')
         if previous is None and args.get('adopt'):
+            # Refuse local data before writing the adopted marker: a marker left behind by a refused adoption would let
+            # the lapsed-owner reaper's discard (no dirt check, no preservation) reset a newer same-PR preparation.
+            if not args.get('discard') and source_local_data(git_status(source, read_only=True),
+                                                             git_ignored_paths(source, read_only=True)):
+                raise ReviewError('Source checkout has local data; no automatic destructive cleanup allowed.')
             prepared_path = state.prepared_slot_path(pool.repo_key, slot)
             if prepared_path.exists():
                 prepared = json.loads(prepared_path.read_text())
@@ -1009,8 +1193,9 @@ elif phase == 'cleanup':
         if not force and prepared_path.exists() and json.loads(prepared_path.read_text()).get('pr') != pr:
             raise ReviewError('Native prepared owner changed; no reset allowed.')
         discard = bool(args.get('discard'))
-        if not discard and (git_status(source, read_only=True) or git_ignored_paths(source, read_only=True)):
-            raise ReviewError('Source checkout has local data; no automatic destructive cleanup allowed.')
+        left_in_source = [] if discard else source_local_data(
+            git_status(source, read_only=True), git_ignored_paths(source, read_only=True))
+        dropped_from_source = cleanup_source_decision(left_in_source, review_committed)
         # Preserve all outside-source attempt artifacts with native hash/fsync verification before reset.
         # A discard reset (a dead conversation its owner has frozen, being thrown away to reclaim the slot)
         # keeps nothing: skip preservation and the clean-source guard, exactly like the post-checkout reset.
@@ -1060,7 +1245,7 @@ elif phase == 'cleanup':
             atomic_json(marker, previous)
             print(json.dumps({'claimToken': args['claimToken'], 'cleanBaselineVerified': True,
                               'evidencePreserved': preserved is not None, 'preservation': preserved, 'reset': result,
-                              'forced': overrides}))
+                              'forced': overrides, 'droppedFromSource': dropped_from_source}))
 elif phase == 'verify' and args.get('shadow'):
     # A shadow review posts nothing (its conversation had read-only egress), so there is nothing on the PR to verify.
     # Its record is would_post.json: check it names the prepared revision and holds well-formed would-post comments.

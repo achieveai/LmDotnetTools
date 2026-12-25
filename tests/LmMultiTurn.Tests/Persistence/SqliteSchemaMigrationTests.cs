@@ -88,11 +88,13 @@ public sealed class SqliteSchemaMigrationTests : IAsyncLifetime
         SqliteSchemaInitializer
             .LatestSchemaVersion.Should()
             .Be(
-                7,
+                9,
                 "slice 2 adds the thread_metadata owner columns (3) and resource_grants (4) on top of "
-                    + "slice 1's two steps, #680 adds the messages seq column and index (5), and "
-                    + "conversation fork adds the messages parent_message_id column (6), while "
-                    + "compact listing projections and their indexes are step 7"
+                    + "slice 1's two steps, #680 adds the messages seq column and index (5), "
+                    + "conversation fork adds the messages parent_message_id column (6), compact "
+                    + "listing projections and their indexes are step 7, step 8 is reserved for "
+                    + "codex/review-daemon-workflow's input_acceptances column, and step 9 only marks "
+                    + "the file as holding compressed message_json"
             );
     }
 
@@ -318,6 +320,69 @@ public sealed class SqliteSchemaMigrationTests : IAsyncLifetime
         _ = await act.Should().NotThrowAsync();
     }
 
+    [Theory]
+    [InlineData(7, false)]
+    [InlineData(8, true)]
+    public async Task AnOlderDatabase_MovesToNine_WithoutChangingATableOrARow(int version, bool codexColumn)
+    {
+        // Steps 8 and 9 have no statements: 9 moves the version so that a build which cannot read compressed
+        // message_json refuses the file on its first open instead of skipping those rows. A version 7 file already
+        // has every table and column, and so does a file a codex/review-daemon-workflow host stamped 8 with
+        // its own input_acceptances column, so the steps must leave the schema and the rows alone. A message
+        // big enough to compress shows that the upgrade does not rewrite old TEXT rows either.
+        var legacyJson =
+            $$"""{"$type":"text","text":"{{new string('x', 2 * SqliteMessageJson.MinCompressedBytes)}}","role":"user"}""";
+        string schema;
+        await using (var seed = await OpenAsync())
+        {
+            await SqliteSchemaInitializer.InitializeSchemaAsync(seed);
+            if (codexColumn)
+            {
+                using var column = seed.CreateCommand();
+                column.CommandText =
+                    "ALTER TABLE input_acceptances ADD COLUMN action_tools_suppressed INTEGER NOT NULL DEFAULT 0;";
+                _ = await column.ExecuteNonQueryAsync();
+            }
+
+            using var stamp = seed.CreateCommand();
+            stamp.CommandText = $$"""
+                PRAGMA user_version = {{version}};
+                INSERT INTO thread_metadata (thread_id, last_updated) VALUES ('v7-thread', 42);
+                INSERT INTO messages (id, thread_id, run_id, timestamp, message_type, role, message_json)
+                VALUES ('v7-message', 'v7-thread', 'run-1', 1, 'TextMessage', 'User', $json);
+                """;
+            _ = stamp.Parameters.AddWithValue("$json", legacyJson);
+            _ = await stamp.ExecuteNonQueryAsync();
+            (await ReadUserVersionAsync(seed)).Should().Be(version);
+            schema = await SchemaAsync(seed);
+        }
+
+        await using var connection = await OpenAsync();
+        await SqliteSchemaInitializer.InitializeSchemaAsync(connection);
+
+        (await ReadUserVersionAsync(connection)).Should().Be(9);
+        (await SchemaAsync(connection)).Should().Be(schema, "steps 8 and 9 change no table, column or index");
+        (await ReadScalarAsync(connection, "SELECT last_updated FROM thread_metadata WHERE thread_id = 'v7-thread';"))
+            .Should()
+            .Be(42);
+        using (var message = connection.CreateCommand())
+        {
+            message.CommandText = "SELECT typeof(message_json), message_json FROM messages WHERE id = 'v7-message';";
+            using var reader = await message.ExecuteReaderAsync();
+            (await reader.ReadAsync()).Should().BeTrue();
+            reader.GetString(0).Should().Be("text", "the upgrade leaves an old row's storage as it was");
+            reader.GetString(1).Should().Be(legacyJson);
+        }
+
+        static async Task<string> SchemaAsync(SqliteConnection connection)
+        {
+            using var command = connection.CreateCommand();
+            command.CommandText =
+                "SELECT group_concat(sql, char(10)) FROM (SELECT sql FROM sqlite_master ORDER BY name);";
+            return (string)(await command.ExecuteScalarAsync())!;
+        }
+    }
+
     [Fact]
     public async Task VersionSixUpgrade_CreatesListingSchema_AndBackfillsEveryProjection()
     {
@@ -329,7 +394,7 @@ public sealed class SqliteSchemaMigrationTests : IAsyncLifetime
         }
 
         await using var connection = await OpenAsync();
-        (await ReadUserVersionAsync(connection)).Should().Be(7);
+        (await ReadUserVersionAsync(connection)).Should().Be(SqliteSchemaInitializer.LatestSchemaVersion);
         (await TableExistsAsync(connection, "schema_data_migrations")).Should().BeTrue();
         (
             await ReadNamesAsync(

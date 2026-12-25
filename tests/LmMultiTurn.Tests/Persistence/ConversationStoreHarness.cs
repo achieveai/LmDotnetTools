@@ -156,6 +156,21 @@ internal sealed class ConversationStoreHarness : IAsyncDisposable
         }
     }
 
+    /// <summary>Overwrites one row's stored <c>message_json</c> as it lies on disk, damaged bytes included. SQLite only.</summary>
+    public async Task SetSqliteMessageJsonAsync(string id, object value)
+    {
+        await using var connection = new SqliteConnection($"Data Source={_backing["sqlite"]};Pooling=False");
+        await connection.OpenAsync();
+        using var command = connection.CreateCommand();
+        command.CommandText = "UPDATE messages SET message_json = $value WHERE id = $id;";
+        _ = command.Parameters.AddWithValue("$id", id);
+        _ = command.Parameters.AddWithValue("$value", value);
+        if (await command.ExecuteNonQueryAsync() != 1)
+        {
+            throw new InvalidOperationException($"No row '{id}' to overwrite.");
+        }
+    }
+
     /// <summary>A minimal text row. <see cref="PersistedMessage.Seq"/> is left for the store to assign.</summary>
     public static PersistedMessage Row(
         string threadId,
