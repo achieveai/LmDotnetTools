@@ -599,6 +599,11 @@ def save_source_checkout(pool, source, prefix, claim):
                                                  raw=True).split(b'\0') if name.endswith(b'/')]
             pathspec = b'\0'.join([b'.'] + [b':(exclude,literal)' + name for name in nested]) + b'\0'
             git('add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul', env=env, stdin=pathspec)
+            # A repository that replaced a conflicted path is named too, even where an ignore rule hides it from
+            # `ls-files` (an ignored path cannot be excluded by pathspec, and `add -A` skips it anyway).
+            nested += [name for name in unmerged if name not in nested
+                       and os.path.isdir(os.path.join(os.fsencode(source), name))
+                       and os.path.lexists(os.path.join(os.fsencode(source), name, b'.git'))]
             if unmerged:
                 # A conflicted path that an ignore rule matches is no longer tracked in the temporary index, so `add -A`
                 # skips it: add its worktree file by name. Only a file or a link: a directory that replaced it is left

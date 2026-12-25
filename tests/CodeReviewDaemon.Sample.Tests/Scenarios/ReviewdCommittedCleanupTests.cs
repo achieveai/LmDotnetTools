@@ -585,7 +585,8 @@ public sealed class ReviewdCommittedCleanupTests
     }
 
     // A directory that replaced a conflicted file is not force-added: an unborn repository there is named as nested
-    // (the save does not fail), and a plain directory's ignored files stay out of the save.
+    // (the save does not fail), even under an ignore rule, and a plain directory's ignored files stay out of the save.
+    // The rest of the worktree is still saved.
     [SkippableFact]
     public async Task A_directory_that_replaced_a_conflicted_file_is_not_force_added()
     {
@@ -602,8 +603,9 @@ public sealed class ReviewdCommittedCleanupTests
                 "-c",
                 "b=$(git hash-object -w tracked.txt); "
                     + "printf '100644 %s 1\\tconf.d\\n100644 %s 2\\tconf.d\\n"
-                    + "100644 %s 1\\tobj/plain\\n100644 %s 2\\tobj/plain\\n' $b $b $b $b | git update-index --index-info; "
-                    + "git init -q conf.d; mkdir obj/plain; echo built > obj/plain/x.o"
+                    + "100644 %s 1\\tobj/plain\\n100644 %s 2\\tobj/plain\\n"
+                    + "100644 %s 1\\tobj/repo\\n100644 %s 2\\tobj/repo\\n' $b $b $b $b $b $b | git update-index --index-info; "
+                    + "git init -q conf.d; git init -q obj/repo; mkdir obj/plain; echo built > obj/plain/x.o"
             );
 
             var (exitCode, stdout, stderr) = await ForcedCleanupAsync(python, root);
@@ -615,14 +617,18 @@ public sealed class ReviewdCommittedCleanupTests
                 .AsArray()
                 .Select(path => path!.GetValue<string>())
                 .Should()
-                .Equal("conf.d");
+                .Equal("conf.d", "obj/repo");
             (await GitAsync(Path.Combine(root, "store"), null, "ls-tree", "-r", "--name-only", SavedRef))
                 .Split('\n')
                 .Should()
                 .NotContain(name =>
                     name.StartsWith("conf.d", StringComparison.Ordinal)
                     || name.StartsWith("obj/plain", StringComparison.Ordinal)
+                    || name.StartsWith("obj/repo", StringComparison.Ordinal)
                 );
+            var store = Path.Combine(root, "store");
+            (await GitAsync(store, null, "show", $"{SavedRef}:tracked.txt")).Should().Be("changed");
+            (await GitAsync(store, null, "show", $"{SavedRef}:new.txt")).Should().Be("new");
         }
         finally
         {
