@@ -174,7 +174,7 @@ reviewd review run --repo O365Exchange/Weve_DA/Nova --pr <id> --slot 2 \
 
    The receipt staging sweep reserves names that start with `.rcpt-`, followed by eight lowercase letters, digits or underscores and `.part`. Older runners could leave `publication_receipts*.json.part` files. For one-time cleanup in an idle review folder, move confirmed orphan staging files outside it before retrying archive. Preserve files whose purpose is unclear.
 
-7. After retaining the successful artifact, drain the owner's thread/descendants. Check the exact claim, preserve and hash-verify outside-source evidence, then reset under native same-slot/writer guards. Source dirt or ignored files block destructive cleanup. Verify the clean detached baseline before exact-token release. Review success and cleanup state are separate; failed or uncertain cleanup keeps the claim.
+7. After retaining the successful artifact, drain the owner's thread/descendants. Check the exact claim, preserve and hash-verify outside-source evidence, then reset under native same-slot/writer guards. Before the review is committed, source dirt or ignored files block destructive cleanup. Once it is committed (`completed-verified`) and this claim holds the native marker, cleanup resets them and records the count and the first 50 sorted paths in the receipt's `cleanup.droppedFromSource` (a byte that is not UTF-8 is written `\xXX`, a real backslash doubled); an adopted slot (legacy `--cleanup-only` adoption included) stays clean-only. Verify the clean detached baseline before exact-token release. Review success and cleanup state are separate; failed or uncertain cleanup keeps the claim.
 
 Explicit legacy adoption uses the outgoing PR's retained receipt and thread, not a new PR:
 

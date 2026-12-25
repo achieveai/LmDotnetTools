@@ -17,8 +17,8 @@ public sealed class ReviewdPreparedContextTests
         import ast, json, os, re, sys, tempfile
         from pathlib import Path
         names = {'render_json', 'split_part', 'context_files', 'write_prepared_context', 'receipt_files', 'read_receipt',
-                 'replace_file', 'keep_receipts_under_limit', 'STAGING_PREFIX', 'CONTEXT_PIECE_LIMIT', 'CONTEXT_TEXT_PART',
-                 'ARCHIVE_FILE_LIMIT'}
+                 'receipt_part', 'receipt_schema', 'replace_file', 'keep_receipts_under_limit', 'STAGING_PREFIX',
+                 'CONTEXT_PIECE_LIMIT', 'CONTEXT_TEXT_PART', 'ARCHIVE_FILE_LIMIT'}
         body = [n for n in ast.parse(Path(sys.argv[1]).read_text(encoding='utf-8')).body
                 if (isinstance(n, ast.FunctionDef) and n.name in names)
                 or (isinstance(n, ast.Assign) and any(getattr(t, 'id', None) in names for t in n.targets))]
@@ -225,14 +225,14 @@ public sealed class ReviewdPreparedContextTests
                 second = json.loads(files['publication_receipts-2.json'])
                 def refused(**changed):
                     try:
-                        scope['read_receipt']({**files, **changed}.__getitem__)
+                        scope['read_receipt']({**files, **changed}.__getitem__, True, {})
                     except ReviewError as error:
                         return str(error)
                 print(json.dumps({
                     'continuedIn': first['continued_in'],
                     'files': sorted(files),
                     'largest': max(len(text.encode()) for text in files.values()),
-                    'same': scope['read_receipt'](files.__getitem__) == receipt,
+                    'same': scope['read_receipt'](files.__getitem__, True, {}) == receipt,
                     'elsewhere': refused(**{'publication_receipts.json': json.dumps(
                         {**first, 'continued_in': ['../findings.json']})}),
                     'revision': refused(**{'publication_receipts-2.json': json.dumps({**second, 'headSha': 'g' * 40})}),
@@ -289,7 +289,7 @@ public sealed class ReviewdPreparedContextTests
                     raise SystemExit(0)
                 kept = scope['keep_receipts_under_limit'](folder)
                 try:
-                    ours = [c['commentId'] for c in scope['read_receipt'](lambda name: (folder / name).read_text())['comments']]
+                    ours = [c['commentId'] for c in scope['read_receipt'](lambda name: (folder / name).read_text(), True, {})['comments']]
                 except ReviewError:
                     ours = None
                 pieces = [p for p in folder.iterdir() if p.name.startswith(recovered[:-5]) and not p.is_symlink()]

@@ -4190,6 +4190,8 @@ public sealed class ReviewdRunnerTests
                 phases.Add(phase);
                 phase.Should().Be("cleanup");
                 args["head"]!.GetValue<string>().Should().Be(new string('a', 40));
+                // A review that failed before committing never lets cleanup reset a source checkout it left files in.
+                args["reviewCommitted"]!.GetValue<bool>().Should().BeFalse();
                 if (scenario == "cleanup-failure")
                 {
                     throw new InvalidOperationException("Native reset refused");
@@ -7198,13 +7200,28 @@ public sealed class ReviewdRunnerTests
 
     // A publisher that declined once ended a run asking which publisher to use, and a reused conversation copied an
     // earlier round's comments into the receipt; verify rejected both, so every review prompt carries these lines.
-    private static void AssertPublicationPolicy(string prompt) =>
+    private static void AssertPublicationPolicy(string prompt)
+    {
         prompt
             .Should()
             .Contain("post the same text yourself with the route above")
             .And.Contain("Never end the run to ask which publisher to use")
             .And.Contain("Record every comment/reply this run posts, and only those")
+            .And.Contain("Use exactly these key names and one flat comments entry per posted comment")
             .And.Contain("(publication_receipts-<that head>-recovered.json), never in publication_receipts.json");
+        AssertReceiptSchema(prompt, "threadId"); // every caller reviews an Azure DevOps PR
+    }
+
+    // The receipt example a captured prompt carries has the keys its provider's verify reads: threadId on Azure DevOps,
+    // commentType on GitHub. The caller names the key, so a prompt that took the other provider's route fails too.
+    private static void AssertReceiptSchema(string prompt, string id) =>
+        JsonNode.Parse(prompt.Split("with this schema:")[1].TrimStart().Split('\n')[0])!["comments"]!
+            .AsArray()
+            .Single()!
+            .AsObject()
+            .Select(field => field.Key)
+            .Should()
+            .Equal(id, "commentId", "kind", "content");
 
     [Fact]
     public async Task Runner_prepares_before_sending_reuses_thread_and_preserves_success_on_publication_failure()
@@ -7300,6 +7317,7 @@ public sealed class ReviewdRunnerTests
         Exception? lostCommit = null;
         var commitOperations = new List<string>();
         var commitRequests = new List<string>();
+        var cleanupCommitted = new List<bool?>();
         var verifyThread = 7;
         try
         {
@@ -7317,6 +7335,9 @@ public sealed class ReviewdRunnerTests
             var first = (await store.GetAsync<JsonObject>(key))!;
             first["stage"]!.GetValue<string>().Should().Be("completed-verified");
             phases.Should().Equal("prepare", "inspect", "inspect", "verify", "commit", "cleanup");
+            // AgentWorkBench #331: a committed review tells cleanup so, and files it left in the source checkout no
+            // longer fail the run and hold the slot.
+            cleanupCommitted.Should().Equal(true);
             // The review gets a sandbox of its own, jailed to its PR folder, and leaves it to retire when it is done.
             var provision = JsonNode.Parse(
                 handler
@@ -7864,6 +7885,10 @@ public sealed class ReviewdRunnerTests
                 verifySummaryThreads.Add(args["summaryThreads"]!.ToJsonString());
                 verifyRequests.Add(args.ToJsonString());
             }
+            if (phase == "cleanup")
+            {
+                cleanupCommitted.Add(args["reviewCommitted"]?.GetValue<bool>());
+            }
             if (phase == "commit")
             {
                 polls.Should().BeGreaterThanOrEqualTo(3, "input completion alone must not allow commits");
@@ -8083,6 +8108,7 @@ public sealed class ReviewdRunnerTests
                             .And.Contain(summaryRoute)
                             .And.Contain($"Reviewed commit {reviewed}")
                             .And.NotContain("If the PR has merged or closed, fold all inline findings");
+                        AssertReceiptSchema(prompt, "commentType");
                         var pull = (await github.GetFromJsonAsync<JsonObject>("pulls/17"))!;
                         pull["merged"]!.GetValue<bool>().Should().BeTrue();
                         using var inline = await github.PostAsJsonAsync(
