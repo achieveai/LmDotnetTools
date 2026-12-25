@@ -2268,7 +2268,7 @@ public sealed class MultiTurnAgentLoop
                 c is { ExecutionTarget: ExecutionTarget.LocalFunction, FunctionName: { } name }
                 && request.SilentToolNames.Contains(name)
                 // The loop's own tools that park a run: they must not arm or ask where nothing can wait.
-                && !EarlySettlePlaceholders.TryGet(name, out _)
+                && !EarlySettlePlaceholders.CanPark(name)
             )
         )
         {

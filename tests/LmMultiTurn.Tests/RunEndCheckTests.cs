@@ -218,14 +218,16 @@ public class RunEndCheckTests
         seen.OfType<TextMessage>().Should().NotContain(m => m.Text == "Found it.");
     }
 
-    [Fact]
-    public async Task A_wait_listed_as_silent_is_armed_only_in_view_and_resolves_once()
+    [Theory]
+    [InlineData("Wait", false)]
+    [InlineData("TriggerTools-Wait", true)]
+    public async Task A_wait_listed_as_silent_is_armed_only_in_view_and_resolves_once(string wait, bool nameTaken)
     {
         ScriptTurns(
             [Work("w1")],
             [Say("Done.")],
-            [Call("close-task", "c1"), WaitCall("hidden")],
-            [WaitCall("visible")],
+            [Call("close-task", "c1"), WaitCall(wait, "hidden")],
+            [WaitCall(wait, "visible")],
             [Say("It fired.")],
             [Say("Nothing.")]
         );
@@ -235,8 +237,9 @@ public class RunEndCheckTests
             _ => new RunEndCheckRequest
             {
                 Prompt = Prompt,
-                SilentToolNames = new HashSet<string> { "close-task", WaitToolProvider.WaitToolName },
+                SilentToolNames = new HashSet<string> { "close-task", wait },
             },
+            takenName: nameTaken ? WaitToolProvider.WaitToolName : null,
             triggers: new TriggerOptions
             {
                 AdditionalRegistrations =
@@ -256,6 +259,7 @@ public class RunEndCheckTests
                 ],
             }
         );
+        loop.RegisteredToolNames.Should().Contain(wait, "the case is about a name the loop really has");
         _ = await RunAsync(loop, "do it");
 
         _answers[0].Should().Be(new RunEndCheckOutcome(RunEndCheckAnswer.BackToWork, 0));
@@ -285,25 +289,32 @@ public class RunEndCheckTests
         source.Armed.Should().Equal("visible");
     }
 
-    [Fact]
-    public async Task A_question_listed_as_silent_is_not_asked_out_of_view()
+    [Theory]
+    [InlineData("AskUserQuestion", false)]
+    [InlineData("ClientTools-AskUserQuestion", true)]
+    public async Task A_question_listed_as_silent_is_not_asked_out_of_view(string question, bool nameTaken)
     {
         ScriptTurns(
             [Work("w1")],
             [Say("Done.")],
-            [Call(AskUserQuestionToolProvider.ToolName, "q1")],
+            [Call("close-task", "c1"), Call(question, "q1")],
             [Say("In view.")],
             [Say("Nothing.")]
         );
 
-        await using var loop = Loop(_ => new RunEndCheckRequest
-        {
-            Prompt = Prompt,
-            SilentToolNames = new HashSet<string> { AskUserQuestionToolProvider.ToolName },
-        });
+        await using var loop = Loop(
+            _ => new RunEndCheckRequest
+            {
+                Prompt = Prompt,
+                SilentToolNames = new HashSet<string> { "close-task", question },
+            },
+            takenName: nameTaken ? AskUserQuestionToolProvider.ToolName : null
+        );
+        loop.RegisteredToolNames.Should().Contain(question, "the case is about a name the loop really has");
         var seen = await RunAsync(loop, "do it");
 
         _answers[0].Should().Be(new RunEndCheckOutcome(RunEndCheckAnswer.BackToWork, 0));
+        _closeCalls.Should().Be(0, "nothing of an answer that holds a question runs");
         LastText(seen).Should().Be("In view.");
     }
 
@@ -320,10 +331,18 @@ public class RunEndCheckTests
     {
         Script(Work("w1"), Say("Done."), Call("close-task", "c1"));
 
-        await using var loop = Loop(answered: _ => throw new InvalidOperationException("The host's handler broke."));
+        List<string> heard = [];
+        await using var loop = Loop(
+            answered: answer =>
+            {
+                heard.Add($"Answered {answer}");
+                throw new InvalidOperationException("The host's handler broke.");
+            },
+            answeredWithOutcome: outcome => heard.Add($"AnsweredWithOutcome {outcome.Answer} {outcome.AppliedCalls}")
+        );
         var seen = await RunAsync(loop, "do it");
 
-        _answers.Should().Equal(new RunEndCheckOutcome(RunEndCheckAnswer.SilentTools, 1));
+        heard.Should().Equal("Answered SilentTools", "AnsweredWithOutcome SilentTools 1");
         LastText(seen).Should().Be("Done.");
     }
 
@@ -439,10 +458,27 @@ public class RunEndCheckTests
         Func<RunEndCheckContext, RunEndCheckRequest?>? evaluate = null,
         int maxTurnsPerRun = 50,
         TriggerOptions? triggers = null,
-        Action<RunEndCheckAnswer>? answered = null
+        Action<RunEndCheckAnswer>? answered = null,
+        Action<RunEndCheckOutcome>? answeredWithOutcome = null,
+        string? takenName = null
     )
     {
         var registry = new FunctionRegistry();
+        if (takenName is not null)
+        {
+            // Another tool with this name: the registry then prefixes both.
+            _ = registry.AddFunction(
+                new FunctionContract
+                {
+                    Name = takenName,
+                    ClassName = "Other",
+                    Description = "Has a loop tool's name",
+                },
+                (_, _, _) => Task.FromResult<ToolHandlerResult>(ToolHandlerResult.FromText("other")),
+                "Other"
+            );
+        }
+
         _ = registry.AddFunction(
             new FunctionContract { Name = "work", Description = "Does work" },
             (_, _, _) =>
@@ -498,7 +534,7 @@ public class RunEndCheckTests
                     return evaluate(context);
                 },
                 Answered = answered ?? _plainAnswers.Add,
-                AnsweredWithOutcome = _answers.Add,
+                AnsweredWithOutcome = answeredWithOutcome ?? _answers.Add,
             },
         };
     }
@@ -563,8 +599,8 @@ public class RunEndCheckTests
             Role = Role.Assistant,
         };
 
-    private static ToolCallMessage WaitCall(string id) =>
-        Call(WaitToolProvider.WaitToolName, id) with
+    private static ToolCallMessage WaitCall(string name, string id) =>
+        Call(name, id) with
         {
             FunctionArgs = """{"kind":"manual","args":{},"timeout":"5m"}""",
         };

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AchieveAi.LmDotnetTools.LmCore.Messages;
+using AchieveAi.LmDotnetTools.LmCore.Middleware;
 using AchieveAi.LmDotnetTools.LmMultiTurn.ClientTools;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Triggers;
 
@@ -286,6 +287,21 @@ internal static class EarlySettlePlaceholders
 
         return Specs.TryGetValue(toolName, out spec!);
     }
+
+    /// <summary>
+    /// Whether <paramref name="registeredName"/> can be one of these tools as a registry registered it: under
+    /// its own name, or as <c>{prefix}-{name}</c>, the form <see cref="FunctionCollisionDetector"/> gives a tool
+    /// whose name another one has, or any tool when every name is prefixed.
+    /// </summary>
+    /// <remarks>
+    /// The prefix is the host's to choose, so any is accepted. Another tool that ends the same way matches too:
+    /// for a caller that only decides whether a call may run out of view, that is the safe side.
+    /// </remarks>
+    public static bool CanPark(string registeredName) =>
+        Specs.Keys.Any(name =>
+            registeredName.EndsWith(name, StringComparison.Ordinal)
+            && (registeredName.Length == name.Length || registeredName[^(name.Length + 1)] == '-')
+        );
 
     /// <summary>
     /// Whether <paramref name="result"/> is the placeholder an early settle left behind.

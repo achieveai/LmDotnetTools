@@ -109,7 +109,7 @@ public sealed record RunEndCheckRequest
     /// <remarks>
     /// Never list a tool that can return <c>ToolHandlerResult.Deferred</c>: nothing out of view can wait for
     /// its result. The loop keeps its own two, <c>Wait</c> and <c>AskUserQuestion</c>, from running out of view
-    /// even if they are listed. It cannot know ahead of the call that a host's tool will defer: that one runs,
+    /// even if they are listed, also under a prefixed name (<c>TriggerTools-Wait</c>). It cannot know ahead of the call that a host's tool will defer: that one runs,
     /// is reported to the agent as refused, and whatever it started stays started.
     /// </remarks>
     public IReadOnlySet<string> SilentToolNames { get; init; } = ImmutableHashSet<string>.Empty;
