@@ -563,6 +563,38 @@ public sealed class IndexedConversationStoreTests : IDisposable
         counting.ListThreadsCallCount.Should().Be(2, "the startup backfill and the first reader's rebuild");
     }
 
+    /// <summary>
+    /// The index write can fail before it looks at the token. A caller canceled while it holds the gate still
+    /// sees its cancellation and hands the attempt back, whether it gave up at the recheck or while listing.
+    /// </summary>
+    [Fact]
+    public async Task FailedPublication_CanceledRebuildWhoseWriteFailsRethrowsAndLeavesTheAttemptDue()
+    {
+        var clock = new ScriptedClock();
+        var (store, counting, _, _, blocker) = await FaultedStoreAsync(clock);
+        clock.Advance(TimeSpan.FromSeconds(30));
+
+        using var atRecheck = new CancellationTokenSource();
+        clock.OnNextReads(() => { }, atRecheck.Cancel);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            store.ReadChildrenAsync("root", true, atRecheck.Token)
+        );
+
+        // Still due, or this read would list nothing, never be canceled and report the fault.
+        using var whileListing = new CancellationTokenSource();
+        counting.HoldNextListing(() =>
+        {
+            whileListing.Cancel();
+            return Task.CompletedTask;
+        });
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            store.ReadChildrenAsync("root", true, whileListing.Token)
+        );
+
+        File.Delete(blocker);
+        (await store.ReadChildrenAsync("root", true)).Should().ContainSingle(n => n.ThreadId == "subagent-child");
+    }
+
     // Runs one step before each of the next clock reads, so a test can act between two reads the store makes.
     private sealed class ScriptedClock : FakeTimeProvider
     {

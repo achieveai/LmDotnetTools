@@ -156,12 +156,13 @@ public sealed class IndexedConversationStore(
                 }
                 Trace.TraceInformation("Hierarchy index rebuilt from metadata after a publication failure");
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            catch (Exception) when (ct.IsCancellationRequested)
             {
-                // The caller gave up; the rebuild did not fail. Hand the attempt back to the next read.
+                // The caller gave up, and hears that even if the write failed before it looked at the token.
+                // Hand the attempt back to the next read, which reports a failure that lasts.
                 lock (_gate)
                     _nextRepairAt = reserved;
-                throw;
+                ct.ThrowIfCancellationRequested();
             }
             catch (Exception ex)
             {
