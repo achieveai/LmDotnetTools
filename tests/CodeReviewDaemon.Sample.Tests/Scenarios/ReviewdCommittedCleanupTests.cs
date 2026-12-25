@@ -584,6 +584,52 @@ public sealed class ReviewdCommittedCleanupTests
         }
     }
 
+    // A directory that replaced a conflicted file is not force-added: an unborn repository there is named as nested
+    // (the save does not fail), and a plain directory's ignored files stay out of the save.
+    [SkippableFact]
+    public async Task A_directory_that_replaced_a_conflicted_file_is_not_force_added()
+    {
+        var python = await RunnablePythonAsync();
+        var root = await NativeRootWithSourceAsync(LeftByReview);
+        try
+        {
+            var slot = new Slot(root);
+            await File.WriteAllTextAsync(slot.Prepared, """{"pr": 7}""");
+            var source = await SourceCheckoutAsync(root);
+            await RunAsync(
+                "sh",
+                source,
+                "-c",
+                "b=$(git hash-object -w tracked.txt); "
+                    + "printf '100644 %s 1\\tconf.d\\n100644 %s 2\\tconf.d\\n"
+                    + "100644 %s 1\\tobj/plain\\n100644 %s 2\\tobj/plain\\n' $b $b $b $b | git update-index --index-info; "
+                    + "git init -q conf.d; mkdir obj/plain; echo built > obj/plain/x.o"
+            );
+
+            var (exitCode, stdout, stderr) = await ForcedCleanupAsync(python, root);
+
+            exitCode.Should().Be(0, stderr);
+            var result = JsonNode.Parse(stdout)!;
+            result["savedSource"]!["ref"]!.GetValue<string>().Should().Be(SavedRef);
+            result["savedSource"]!["unsavedNested"]!["paths"]!
+                .AsArray()
+                .Select(path => path!.GetValue<string>())
+                .Should()
+                .Equal("conf.d");
+            (await GitAsync(Path.Combine(root, "store"), null, "ls-tree", "-r", "--name-only", SavedRef))
+                .Split('\n')
+                .Should()
+                .NotContain(name =>
+                    name.StartsWith("conf.d", StringComparison.Ordinal)
+                    || name.StartsWith("obj/plain", StringComparison.Ordinal)
+                );
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     // A checkout whose only difference is an unmerged index entry is still saved, so its report keeps the staged-loss note.
     [SkippableFact]
     public async Task A_forced_save_of_a_clean_checkout_with_an_unmerged_entry_keeps_its_note()

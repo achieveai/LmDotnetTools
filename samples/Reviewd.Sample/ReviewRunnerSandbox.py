@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -600,9 +601,15 @@ def save_source_checkout(pool, source, prefix, claim):
             git('add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul', env=env, stdin=pathspec)
             if unmerged:
                 # A conflicted path that an ignore rule matches is no longer tracked in the temporary index, so `add -A`
-                # skips it: add its worktree file by name.
-                present = [name for name in unmerged
-                           if os.path.lexists(os.path.join(os.fsencode(source), name))]
+                # skips it: add its worktree file by name. Only a file or a link: a directory that replaced it is left
+                # to `add -A` and the ignore rules (a repository there is named as nested above).
+                def file_or_link(name):
+                    try:
+                        mode = os.lstat(os.path.join(os.fsencode(source), name)).st_mode
+                    except OSError:
+                        return False
+                    return stat.S_ISREG(mode) or stat.S_ISLNK(mode)
+                present = [name for name in unmerged if file_or_link(name)]
                 if present:
                     git('add', '-f', '--pathspec-from-file=-', '--pathspec-file-nul', env=env,
                         stdin=b'\0'.join(b':(literal)' + name for name in present) + b'\0')
