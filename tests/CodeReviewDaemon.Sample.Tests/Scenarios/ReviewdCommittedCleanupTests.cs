@@ -402,7 +402,8 @@ public sealed class ReviewdCommittedCleanupTests
             File.Delete(failReset);
             File.Delete(slot.Calls);
 
-            (exitCode, stdout, stderr) = await ForcedCleanupAsync(python, root);
+            // The replay is not forced either: the recorded save is reported, not made again.
+            (exitCode, stdout, stderr) = await ReviewdAutoSlotTests.NativePhaseAsync(python, root, "cleanup", 7, "A");
 
             exitCode.Should().Be(0, stderr);
             var result = JsonNode.Parse(stdout)!;
@@ -505,6 +506,43 @@ public sealed class ReviewdCommittedCleanupTests
         }
     }
 
+    // More nested repositories than the list shows: all are counted, the first 50 named, and the report says so.
+    [SkippableFact]
+    public async Task A_forced_save_counts_every_nested_repository_and_names_the_first_fifty()
+    {
+        var python = await RunnablePythonAsync();
+        var root = await NativeRootWithSourceAsync(LeftByReview);
+        try
+        {
+            var slot = new Slot(root);
+            await File.WriteAllTextAsync(slot.Prepared, """{"pr": 7}""");
+            var source = await SourceCheckoutAsync(root);
+            await RunAsync("sh", source, "-c", "for i in $(seq -w 0 50); do git init -q vendor/r$i; done");
+
+            var (exitCode, stdout, stderr) = await ForcedCleanupAsync(python, root);
+
+            exitCode.Should().Be(0, stderr);
+            var result = JsonNode.Parse(stdout)!;
+            var nested = result["savedSource"]!["unsavedNested"]!;
+            nested["count"]!.GetValue<int>().Should().Be(51);
+            nested["paths"]!
+                .AsArray()
+                .Select(path => path!.GetValue<string>())
+                .Should()
+                .Equal(Enumerable.Range(0, 50).Select(i => $"vendor/r{i:00}"));
+            Forced(result)
+                .Should()
+                .Contain(entry =>
+                    entry.StartsWith("51 nested repositories not saved: vendor/r00, ", StringComparison.Ordinal)
+                    && entry.EndsWith("vendor/r49 (first 50)", StringComparison.Ordinal)
+                );
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     // An unmerged index has no tree: the worktree is still saved, and the report says the staged state was not.
     [SkippableFact]
     public async Task A_forced_save_of_an_unmerged_checkout_saves_its_worktree_and_says_so()
@@ -517,12 +555,13 @@ public sealed class ReviewdCommittedCleanupTests
             await File.WriteAllTextAsync(slot.Prepared, """{"pr": 7}""");
             var source = await SourceCheckoutAsync(root);
             await File.WriteAllTextAsync(Path.Combine(source, "obj", "kept.o"), "kept edited");
+            await File.WriteAllTextAsync(Path.Combine(source, "obj", "conf.o"), "conflicted");
             await RunAsync(
                 "sh",
                 source,
                 "-c",
                 "b=$(git hash-object -w tracked.txt); "
-                    + "printf '100644 %s 1\\tconf.txt\\n100644 %s 2\\tconf.txt\\n' $b $b | git update-index --index-info"
+                    + "printf '100644 %s 1\\tobj/conf.o\\n100644 %s 2\\tobj/conf.o\\n' $b $b | git update-index --index-info"
             );
 
             var (exitCode, stdout, stderr) = await ForcedCleanupAsync(python, root);
@@ -534,6 +573,9 @@ public sealed class ReviewdCommittedCleanupTests
             var store = Path.Combine(root, "store");
             (await GitAsync(store, null, "show", $"{SavedRef}:tracked.txt")).Should().Be("changed");
             (await GitAsync(store, null, "show", $"{SavedRef}:obj/kept.o")).Should().Be("kept edited");
+            (await GitAsync(store, null, "show", $"{SavedRef}:obj/conf.o"))
+                .Should()
+                .Be("conflicted", "a conflicted path an ignore rule matches is still saved");
             (await GitAsync(store, null, "show", $"{SavedRef}^:staged.txt")).Should().Be("staged");
         }
         finally
@@ -978,7 +1020,10 @@ public sealed class ReviewdCommittedCleanupTests
                     with open(Path.cwd() / 'state' / 'owned.log', 'a') as log:
                         log.write(next(a for a in args[1:] if not a.startswith('-') and '/' not in a
                                        and '=' not in a) + '\n')
-                return subprocess.run(args, env=env, input=input_data, capture_output=True, timeout=timeout)
+                # As the kit does: bytes in, output decoded with surrogateescape.
+                done = subprocess.run(args, env=env, input=input_data, capture_output=True, timeout=timeout)
+                return subprocess.CompletedProcess(args, done.returncode, done.stdout.decode('utf-8', 'surrogateescape'),
+                                                   done.stderr.decode('utf-8', 'surrogateescape'))
 
 
             def _load_pool_run(self, repo_key, slot, dry_run=False):

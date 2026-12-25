@@ -556,7 +556,8 @@ def save_source_checkout(pool, source, prefix, claim):
         # writing to the store behind the next lock holder.
         result = review_common.run_owned(['git', '-C', str(cwd), '-c', 'commit.gpgSign=false', *args], timeout=300,
                                          env=env or dict(os.environ), input_data=stdin, mutates=True)
-        out = result.stdout if isinstance(result.stdout, bytes) else (result.stdout or '').encode()
+        # The kit decodes output with surrogateescape; encoding it back the same way keeps a name that is not UTF-8.
+        out = result.stdout if isinstance(result.stdout, bytes) else (result.stdout or '').encode('utf-8', 'surrogateescape')
         if result.returncode:
             raise subprocess.CalledProcessError(result.returncode, ['git', *args], out, result.stderr)
         return out if raw else out.decode('utf-8', 'surrogateescape').strip()
@@ -571,7 +572,7 @@ def save_source_checkout(pool, source, prefix, claim):
             env = {**os.environ, 'GIT_INDEX_FILE': str(Path(scratch) / 'index'),
                    'GIT_AUTHOR_NAME': 'reviewd', 'GIT_AUTHOR_EMAIL': 'reviewd@localhost',
                    'GIT_COMMITTER_NAME': 'reviewd', 'GIT_COMMITTER_EMAIL': 'reviewd@localhost'}
-            staged_tree = None
+            staged_tree, unmerged = None, []
             if real_index.is_file():
                 shutil.copyfile(real_index, env['GIT_INDEX_FILE'])
                 unmerged = sorted({line.split(b'\t', 1)[1] for line in git('ls-files', '-u', '-z', env=env,
@@ -597,6 +598,14 @@ def save_source_checkout(pool, source, prefix, claim):
                                                  raw=True).split(b'\0') if name.endswith(b'/')]
             pathspec = b'\0'.join([b'.'] + [b':(exclude,literal)' + name for name in nested]) + b'\0'
             git('add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul', env=env, stdin=pathspec)
+            if unmerged:
+                # A conflicted path that an ignore rule matches is no longer tracked in the temporary index, so `add -A`
+                # skips it: add its worktree file by name.
+                present = [name for name in unmerged
+                           if os.path.lexists(os.path.join(os.fsencode(source), name))]
+                if present:
+                    git('add', '-f', '--pathspec-from-file=-', '--pathspec-file-nul', env=env,
+                        stdin=b'\0'.join(b':(literal)' + name for name in present) + b'\0')
             tree = git('write-tree', env=env)
             if staged_tree == head_tree and tree == head_tree and not nested and not notes:
                 return None
