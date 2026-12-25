@@ -531,35 +531,92 @@ def source_local_data(status, ignored):
 SOURCE_SAVE_KEEP = 20
 
 
-def save_source_checkout(source, store, prefix, claim):
+def legacy_run_pr(legacy):
+    # A legacy pool run names its PR at the top (schema 1) or in its snapshot (schema 2, as the kit reads it).
+    snapshot = legacy.get('snapshot')
+    for value in (legacy.get('pr'), legacy.get('pr_number'),
+                  snapshot.get('pr_number') if isinstance(snapshot, dict) else None):
+        if value is not None:
+            return value
+    return None
+
+
+def save_source_checkout(pool, source, prefix, claim):
     # A forced reset overrides records that disagree with ours, so the checkout it wipes may be a newer preparation's,
-    # holding work someone still wants. Before the reset, commit the checkout's changed and untracked files (ignored
-    # build output is left out: it can be rebuilt) under a ref in the shared source store, so `git checkout <ref>` gets
-    # them back. A temporary index keeps the worktree and its own index untouched. Each slot keeps its newest
-    # SOURCE_SAVE_KEEP saves. Returns None when the checkout holds nothing beyond HEAD.
-    def git(*args, cwd=source, env=None):
-        return subprocess.run(['git', '-c', 'commit.gpgSign=false', *args], cwd=cwd, env=env, check=True,
-                              capture_output=True, text=True).stdout.strip()
+    # holding work someone still wants. Before the reset, save it the way `git stash` does, without touching the
+    # worktree or its index: a copy of the real index (so force-added and staged entries keep their tracked state) is
+    # committed on HEAD as the staged state, then the worktree's changed and untracked files (ignored build output is
+    # left out: it can be rebuilt) on top of that. The result goes under a ref in the shared source store, so
+    # `git checkout <commit>` in any checkout of it gets the work back. Each slot keeps the newest SOURCE_SAVE_KEEP
+    # saves, always including this one. Returns None when the checkout holds nothing beyond HEAD.
+    def git(*args, cwd=source, env=None, raw=False):
+        out = subprocess.run(['git', '-c', 'commit.gpgSign=false', *args], cwd=cwd, env=env, check=True,
+                             capture_output=True, text=not raw).stdout
+        return out if raw else out.strip()
 
     head = git('rev-parse', '--verify', 'HEAD^{commit}')
+    head_tree = git('rev-parse', head + '^{tree}')
+    real_index = Path(git('rev-parse', '--path-format=absolute', '--git-path', 'index'))
+    message = f'reviewd: source checkout saved before a forced reset (claim {claim})'
     with tempfile.TemporaryDirectory() as scratch:
         env = {**os.environ, 'GIT_INDEX_FILE': str(Path(scratch) / 'index'),
                'GIT_AUTHOR_NAME': 'reviewd', 'GIT_AUTHOR_EMAIL': 'reviewd@localhost',
                'GIT_COMMITTER_NAME': 'reviewd', 'GIT_COMMITTER_EMAIL': 'reviewd@localhost'}
-        git('read-tree', head, env=env)
+        if real_index.is_file():
+            shutil.copyfile(real_index, env['GIT_INDEX_FILE'])
+        else:
+            git('read-tree', head, env=env)
+        staged_tree = git('write-tree', env=env)
         git('add', '-A', env=env)
         tree = git('write-tree', env=env)
-        if tree == git('rev-parse', head + '^{tree}'):
+        if staged_tree == head_tree and tree == head_tree:
             return None
-        commit = git('commit-tree', tree, '-p', head, '-m',
-                     f'reviewd: source checkout saved before a forced reset (claim {claim})', env=env)
-    files = len([name for name in git('diff', '--name-only', '-z', head, commit).split('\0') if name])
+        base = head
+        if staged_tree != head_tree:
+            base = git('commit-tree', staged_tree, '-p', head, '-m', message + ' [staged]', env=env)
+        commit = git('commit-tree', tree, '-p', base, '-m', message, env=env)
+    # Paths are counted as bytes: a name that is not UTF-8 must not stop the save. A nested repository is stored as a
+    # gitlink only, which cannot bring its files back, so it is named as unsaved.
+    fields = git('diff-tree', '-r', '-z', '--no-renames', head, commit, raw=True).split(b'\0')
+    files, unsaved = 0, []
+    for meta, name in zip(fields[0::2], fields[1::2]):
+        if not name:
+            continue
+        files += 1
+        if meta.split(b' ')[1:2] == [b'160000']:
+            unsaved.append(json_safe_path(name.decode('utf-8', 'surrogateescape')))
     ref = f"{prefix}/{re.sub(r'[^A-Za-z0-9._-]', '_', claim)}"
-    git('update-ref', ref, commit, cwd=store)
-    saved = git('for-each-ref', '--sort=-committerdate', '--format=%(refname)', prefix + '/', cwd=store).splitlines()
-    for old in saved[SOURCE_SAVE_KEEP:]:
-        git('update-ref', '-d', old, cwd=store)
-    return {'ref': ref, 'commit': commit, 'files': files}
+    store = Path(pool.store).resolve()
+    common = Path(git('rev-parse', '--path-format=absolute', '--git-common-dir')).resolve()
+    with pool.store_lock(phase='reviewd-forced-save'), pool.shared_writer(phase='reviewd-forced-save'):
+        if common == store:
+            git('update-ref', ref, commit)
+        else:
+            # A checkout that is not of the shared store (a foreign one the reset will repair away) holds the only copy
+            # of the objects: bring them into the store before the ref names them.
+            transfer = f'refs/reviewd/transfer/{ref.rsplit("/", 1)[-1]}'
+            git('update-ref', transfer, commit)
+            try:
+                git('fetch', '--no-tags', '--quiet', str(source), f'+{transfer}:{ref}', cwd=store)
+            finally:
+                subprocess.run(['git', 'update-ref', '-d', transfer], cwd=source, capture_output=True)
+        saved = {'ref': ref, 'commit': commit, 'files': files}
+        if unsaved:
+            saved['unsavedNested'] = unsaved[:SOURCE_DROP_SAMPLE]
+        try:
+            others = [name for name in git('for-each-ref', '--sort=-committerdate', '--format=%(refname)', prefix + '/',
+                                           cwd=store).splitlines() if name != ref]
+            for old in others[SOURCE_SAVE_KEEP - 1:]:
+                git('update-ref', '-d', old, cwd=store)
+        except Exception as error:
+            saved['pruneError'] = short_error(error)
+    return saved
+
+
+def short_error(error):
+    detail = (getattr(error, 'stderr', None) or str(error))
+    detail = (detail.decode('utf-8', 'replace') if isinstance(detail, bytes) else detail).strip().splitlines()
+    return f"{type(error).__name__}: {detail[-1] if detail else ''}"[:300]
 
 
 def cleanup_source_decision(left, review_committed):
@@ -1135,13 +1192,18 @@ elif phase == 'cleanup':
         # prepared predecessor, and lock serialisation guarantees we never race a live in-progress prepare.
         force = bool(args.get('force') and args.get('discard'))
         overrides = []
-        disagreed = False
         if force:
             forced_path = state.prepared_slot_path(pool.repo_key, slot)
             prepared_pr = json.loads(forced_path.read_text()).get('pr') if forced_path.exists() else None
             overrides = forced_overrides(previous, args, pr, prepared_pr)
             disagreed = bool(overrides)
+            # The disagreement is gone once this marker is written, so the pending save (and later its outcome) is
+            # written with it: a retry of this claim, after a stop before the save or after a failed reset, still saves
+            # first or reports the save it made.
+            forced_save = (previous or {}).get('forcedSave') if (previous or {}).get('claimToken') == args['claimToken'] else None
             previous = owned_marker(previous, args['claimToken'], pr)
+            if disagreed or forced_save:
+                previous['forcedSave'] = forced_save or {'state': 'pending'}
             atomic_json(marker, previous)
         elif adoptable(previous, args):
             if state.prepared_slot_path(pool.repo_key, slot).exists() or writable.load_pool_run(pool.repo_key, slot, dry_run=True) is not None:
@@ -1185,26 +1247,37 @@ elif phase == 'cleanup':
         # Invoke native already-locked entry points; the exact token fence stays held through reset.
         with slot_writer_scope(writable, pool.repo_key, slot, phase='pooled-reset', reap_stale=discard):
             legacy = writable.load_pool_run(pool.repo_key, slot, dry_run=True)
-            if legacy is not None and legacy.get('pr') != pr and legacy.get('pr_number') != pr:
+            if legacy is not None and legacy_run_pr(legacy) != pr:
                 if not force:
                     raise ReviewError('Legacy native owner differs; no automatic reset allowed.')
-                disagreed = True
-                overrides.append(f"legacy pool run for PR {legacy.get('pr') or legacy.get('pr_number')}")
+                overrides.append(f"legacy pool run for PR {legacy_run_pr(legacy)}")
+                if 'forcedSave' not in previous:
+                    previous['forcedSave'] = {'state': 'pending'}
+                    atomic_json(marker, previous)
             # A forced reset that overrides a disagreement saves the source checkout first. A save that fails never
             # holds the slot (the reset still runs, as before), but the result says so.
             saved_source = None
-            if force and disagreed:
+            record = previous.get('forcedSave') if force else None
+            if record and record.get('ref'):
+                saved_source = {key: value for key, value in record.items() if key != 'state'}
+            elif record:
                 try:
-                    saved_source = save_source_checkout(source, pool.store, f'refs/reviewd/preserved/{pool.repo_key}/{slot}',
+                    saved_source = save_source_checkout(pool, source, f'refs/reviewd/preserved/{pool.repo_key}/{slot}',
                                                         args['claimToken'])
                 except Exception as error:
-                    detail = (getattr(error, 'stderr', None) or str(error)).strip().splitlines()
-                    saved_source = {'error': f"{type(error).__name__}: {detail[-1] if detail else ''}"[:300]}
-                if saved_source and 'error' in saved_source:
-                    overrides.append(f"source checkout save failed ({saved_source['error']})")
-                elif saved_source:
-                    overrides.append(f"source checkout saved at {saved_source['ref']} "
-                                     f"({saved_source['commit'][:12]}, {saved_source['files']} file(s))")
+                    saved_source = {'error': short_error(error)}
+                if saved_source and 'ref' in saved_source:
+                    previous['forcedSave'] = {'state': 'saved', **saved_source}
+                    atomic_json(marker, previous)
+            if saved_source and 'ref' in saved_source:
+                overrides.append(f"source checkout saved at {saved_source['ref']} "
+                                 f"({saved_source['commit'][:12]}, {saved_source['files']} file(s))")
+                if saved_source.get('unsavedNested'):
+                    overrides.append('nested repositories not saved: ' + ', '.join(saved_source['unsavedNested']))
+                if saved_source.get('pruneError'):
+                    overrides.append(f"old source saves not pruned ({saved_source['pruneError']})")
+            elif saved_source:
+                overrides.append(f"source checkout save failed ({saved_source['error']})")
             if prepared_path.exists():
                 result = _discard_prepared_slot(writable, pool, slot, confirm='YES')
             elif legacy is not None:

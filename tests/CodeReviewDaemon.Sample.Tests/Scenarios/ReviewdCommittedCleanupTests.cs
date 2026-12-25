@@ -246,12 +246,14 @@ public sealed class ReviewdCommittedCleanupTests
         results.Should().AllSatisfy(result => result.Should().BeTrue());
     }
 
+    private const string SavedRef = "refs/reviewd/preserved/nova/2/A";
+
     // Issue #1080: a refused legacy adoption leaves the claim held, its lease lapses, and 30 minutes on the sweep forces
     // a discard (SlotReaper.ForceAfterLapse). That reset overrides the missing native marker, so the checkout it wipes
-    // may be a newer preparation's: it first commits the changed and untracked files (not ignored build output) under a
-    // ref in the source store, keeping the newest 20 saves of the slot, and still frees the slot.
+    // may be a newer preparation's. Here the stubbed reset really wipes the checkout (git reset --hard, git clean -ffdx),
+    // so the work is recoverable only if it was saved first, under the store lock, into the shared store.
     [SkippableFact]
-    public async Task An_aged_forced_sweep_saves_the_source_checkout_under_a_ref_before_it_resets_the_slot()
+    public async Task An_aged_forced_sweep_saves_the_source_checkout_before_it_resets_the_slot()
     {
         var python = await RunnablePythonAsync();
         var root = await NativeRootWithSourceAsync(LeftByReview);
@@ -260,11 +262,14 @@ public sealed class ReviewdCommittedCleanupTests
             var slot = new Slot(root);
             await File.WriteAllTextAsync(slot.Prepared, """{"pr": 7}""");
             var source = await SourceCheckoutAsync(root);
+            await RunAsync(python, source, "-I", "-c", "open(b'bad\\xff.txt', 'wb').write(b'raw name')");
+            var store = Path.Combine(root, "store");
+            // 21 older saves of this slot, dated after this one (a clock that moved back): this save is still kept.
             for (var day = 1; day <= 21; day++)
             {
                 var old = await GitAsync(
-                    source,
-                    $"2000-01-{day:00}T00:00:00Z",
+                    store,
+                    $"2099-01-{day:00}T00:00:00Z",
                     "commit-tree",
                     "HEAD^{tree}",
                     "-p",
@@ -272,7 +277,7 @@ public sealed class ReviewdCommittedCleanupTests
                     "-m",
                     "older save"
                 );
-                await GitAsync(source, null, "update-ref", $"refs/reviewd/preserved/nova/2/old{day:00}", old);
+                await GitAsync(store, null, "update-ref", $"refs/reviewd/preserved/nova/2/old{day:00}", old);
             }
 
             var (refused, _, _) = await CleanupAsync(
@@ -283,50 +288,189 @@ public sealed class ReviewdCommittedCleanupTests
             );
             refused.Should().NotBe(0, "the adoption is refused, so the claim stays held until the sweep forces it");
 
-            var (exitCode, stdout, stderr) = await ReviewdAutoSlotTests.NativePhaseAsync(
-                python,
-                root,
-                "cleanup",
-                7,
-                "A",
-                force: true
-            );
+            var (exitCode, stdout, stderr) = await ForcedCleanupAsync(python, root);
 
             exitCode.Should().Be(0, stderr);
             var result = JsonNode.Parse(stdout)!;
-            var saved = result["savedSource"]!;
-            saved["ref"]!.GetValue<string>().Should().Be("refs/reviewd/preserved/nova/2/A");
-            saved["files"]!.GetValue<int>().Should().Be(2);
-            var commit = saved["commit"]!.GetValue<string>();
-            (await GitAsync(source, null, "rev-parse", "refs/reviewd/preserved/nova/2/A")).Should().Be(commit);
-            (await GitAsync(source, null, "show", $"{commit}:tracked.txt")).Should().Be("changed");
-            (await GitAsync(source, null, "show", $"{commit}:new.txt")).Should().Be("new");
-            (await GitAsync(source, null, "ls-tree", "-r", "--name-only", commit))
-                .Split('\n')
+            var commit = result["savedSource"]!["commit"]!.GetValue<string>();
+            JsonNode
+                .DeepEquals(
+                    result["savedSource"],
+                    new JsonObject
+                    {
+                        ["ref"] = SavedRef,
+                        ["commit"] = commit,
+                        ["files"] = 4,
+                    }
+                )
                 .Should()
-                .BeEquivalentTo(".gitignore", "new.txt", "tracked.txt");
-            result["forced"]!
-                .AsArray()
-                .Select(entry => entry!.GetValue<string>())
+                .BeTrue(result["savedSource"]!.ToJsonString());
+            Forced(result)
                 .Should()
-                .Contain("owner marker missing")
-                .And.Contain($"source checkout saved at refs/reviewd/preserved/nova/2/A ({commit[..12]}, 2 file(s))");
-            (await File.ReadAllTextAsync(slot.Calls)).Should().Contain("reset 7", "the slot is still reset and freed");
-            (await slot.MarkerStateAsync()).Should().Be("released");
-            var kept = (
-                await GitAsync(source, null, "for-each-ref", "--format=%(refname)", "refs/reviewd/preserved/nova/2/")
-            ).Split('\n');
-            kept.Should().HaveCount(20).And.Contain("refs/reviewd/preserved/nova/2/A");
-            kept.Should()
-                .NotContain("refs/reviewd/preserved/nova/2/old01")
-                .And.NotContain("refs/reviewd/preserved/nova/2/old02");
-            (await GitAsync(source, null, "status", "--porcelain"))
-                .Split('\n')
+                .Equal("owner marker missing", $"source checkout saved at {SavedRef} ({commit[..12]}, 4 file(s))");
+            (await File.ReadAllLinesAsync(slot.Calls))
                 .Should()
-                .BeEquivalentTo(
-                    [" M tracked.txt", "?? new.txt"],
-                    "the save itself touches neither the worktree nor its index"
+                .Equal(
+                    ["store-lock reviewd-forced-save", "shared-writer reviewd-forced-save", "reset 7"],
+                    "the save is made under the store lock, before the reset"
                 );
+            (await GitAsync(source, null, "status", "--porcelain", "--ignored"))
+                .Should()
+                .BeEmpty("the reset wiped the checkout");
+            var marker = JsonNode.Parse(await File.ReadAllTextAsync(slot.Marker))!;
+            marker["state"]!.GetValue<string>().Should().Be("released");
+            marker["forcedSave"]!["ref"]!.GetValue<string>().Should().Be(SavedRef);
+
+            // Recovery from a sibling checkout of the shared store.
+            var sibling = Path.Combine(root, "sibling");
+            await GitAsync(store, null, "worktree", "add", "-q", "--detach", sibling, SavedRef);
+            (await File.ReadAllTextAsync(Path.Combine(sibling, "tracked.txt"))).Should().Be("changed");
+            (await File.ReadAllTextAsync(Path.Combine(sibling, "new.txt"))).Should().Be("new");
+            (await File.ReadAllTextAsync(Path.Combine(sibling, "obj", "kept.o")))
+                .Should()
+                .Be("kept", "a force-added file stays tracked");
+            File.Exists(Path.Combine(sibling, "obj", "x.o")).Should().BeFalse("ignored build output is not saved");
+            (await GitAsync(store, null, "ls-tree", "--name-only", SavedRef))
+                .Split('\n')
+                .Should()
+                .Contain(name => name.StartsWith("\"bad\\377", StringComparison.Ordinal), "a name that is not UTF-8");
+            (await GitAsync(store, null, "show", $"{SavedRef}^:staged.txt"))
+                .Should()
+                .Be("staged", "a staged edit whose worktree bytes went back to HEAD is the save's parent");
+
+            var kept = (
+                await GitAsync(store, null, "for-each-ref", "--format=%(refname)", "refs/reviewd/preserved/nova/2/")
+            ).Split('\n');
+            kept.Should().HaveCount(20).And.Contain(SavedRef);
+            kept.Should().NotContain("refs/reviewd/preserved/nova/2/old01");
+        }
+        finally
+        {
+            // .NET cannot delete a file name that is not UTF-8.
+            await RunAsync("rm", Path.GetTempPath(), "-rf", root);
+        }
+    }
+
+    // The forced marker write ends the disagreement, so the pending save is written with it: a cleanup stopped right
+    // after that write still saves on its retry, and a retry after the save (its reset failed) reports that save.
+    [SkippableFact]
+    public async Task A_forced_reset_retried_after_its_marker_write_saves_or_reports_its_save()
+    {
+        var python = await RunnablePythonAsync();
+        var root = await NativeRootWithSourceAsync(LeftByReview);
+        try
+        {
+            var slot = new Slot(root);
+            await SourceCheckoutAsync(root);
+            await File.WriteAllTextAsync(slot.Prepared, """{"pr": 7}""");
+            await File.WriteAllTextAsync(
+                slot.Marker,
+                """{"claimToken": "A", "pr": 7, "state": "owned", "forcedSave": {"state": "pending"}}"""
+            );
+
+            var (exitCode, stdout, stderr) = await ForcedCleanupAsync(python, root);
+
+            exitCode.Should().Be(0, stderr);
+            var result = JsonNode.Parse(stdout)!;
+            result["savedSource"]!["ref"]!.GetValue<string>().Should().Be(SavedRef);
+            Forced(result).Should().ContainSingle().Which.Should().StartWith($"source checkout saved at {SavedRef} (");
+
+            await File.WriteAllTextAsync(slot.Prepared, """{"pr": 7}""");
+            await File.WriteAllTextAsync(
+                slot.Marker,
+                """
+                {"claimToken": "A", "pr": 7, "state": "owned",
+                 "forcedSave": {"state": "saved", "ref": "refs/x", "commit": "cccccccccccccccc", "files": 3}}
+                """
+            );
+            File.Delete(slot.Calls);
+
+            (exitCode, stdout, stderr) = await ForcedCleanupAsync(python, root);
+
+            exitCode.Should().Be(0, stderr);
+            result = JsonNode.Parse(stdout)!;
+            JsonNode
+                .DeepEquals(
+                    result["savedSource"],
+                    new JsonObject
+                    {
+                        ["ref"] = "refs/x",
+                        ["commit"] = "cccccccccccccccc",
+                        ["files"] = 3,
+                    }
+                )
+                .Should()
+                .BeTrue(result["savedSource"]!.ToJsonString());
+            Forced(result).Should().Equal("source checkout saved at refs/x (cccccccccccc, 3 file(s))");
+            (await File.ReadAllLinesAsync(slot.Calls)).Should().Equal(["reset 7"], "nothing is saved twice");
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    // A checkout that is not of the shared store (a foreign one the reset would repair away) holds the only copy of the
+    // save's objects: they are fetched into the store, so its ref resolves there, and the transfer ref is removed.
+    [SkippableFact]
+    public async Task A_forced_save_of_a_foreign_checkout_lands_its_objects_in_the_shared_store()
+    {
+        var python = await RunnablePythonAsync();
+        var root = await NativeRootWithSourceAsync(LeftByReview);
+        try
+        {
+            var slot = new Slot(root);
+            await File.WriteAllTextAsync(slot.Prepared, """{"pr": 7}""");
+            var source = await SourceCheckoutAsync(root, worktree: false);
+            var store = Path.Combine(root, "store");
+
+            var (exitCode, stdout, stderr) = await ForcedCleanupAsync(python, root);
+
+            exitCode.Should().Be(0, stderr);
+            var commit = JsonNode.Parse(stdout)!["savedSource"]!["commit"]!.GetValue<string>();
+            (await GitAsync(store, null, "rev-parse", SavedRef)).Should().Be(commit);
+            (await GitAsync(store, null, "show", $"{SavedRef}:tracked.txt")).Should().Be("changed");
+            (await GitAsync(source, null, "for-each-ref", "refs/reviewd/transfer/")).Should().BeEmpty();
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    // A schema-2 legacy pool run names its PR in its snapshot. One for this PR agrees (no save, no override); one for
+    // another PR is a disagreement the forced reset names and saves before.
+    [SkippableTheory]
+    [InlineData(7, false)]
+    [InlineData(9, true)]
+    public async Task A_schema_2_legacy_pool_run_is_read_by_its_snapshot_PR(int legacyPr, bool saves)
+    {
+        var python = await RunnablePythonAsync();
+        var root = await NativeRootWithSourceAsync(LeftByReview);
+        try
+        {
+            var slot = new Slot(root);
+            await SourceCheckoutAsync(root);
+            await File.WriteAllTextAsync(slot.Marker, """{"claimToken": "A", "pr": 7, "state": "owned"}""");
+            await File.WriteAllTextAsync(
+                Path.Combine(root, "state", "pool-run.json"),
+                new JsonObject { ["snapshot"] = new JsonObject { ["pr_number"] = legacyPr } }.ToJsonString()
+            );
+
+            var (exitCode, stdout, stderr) = await ForcedCleanupAsync(python, root);
+
+            exitCode.Should().Be(0, stderr);
+            var result = JsonNode.Parse(stdout)!;
+            if (saves)
+            {
+                result["savedSource"]!["ref"]!.GetValue<string>().Should().Be(SavedRef);
+                Forced(result)[0].Should().Be("legacy pool run for PR 9");
+            }
+            else
+            {
+                result["savedSource"].Should().BeNull();
+                Forced(result).Should().BeEmpty();
+            }
         }
         finally
         {
@@ -345,21 +489,12 @@ public sealed class ReviewdCommittedCleanupTests
             var slot = new Slot(root);
             await File.WriteAllTextAsync(slot.Prepared, """{"pr": 7}""");
 
-            var (exitCode, stdout, stderr) = await ReviewdAutoSlotTests.NativePhaseAsync(
-                python,
-                root,
-                "cleanup",
-                7,
-                "A",
-                force: true
-            );
+            var (exitCode, stdout, stderr) = await ForcedCleanupAsync(python, root);
 
             exitCode.Should().Be(0, stderr);
             var result = JsonNode.Parse(stdout)!;
             result["savedSource"]!["error"]!.GetValue<string>().Should().NotBeNullOrEmpty();
-            result["forced"]!
-                .AsArray()
-                .Select(entry => entry!.GetValue<string>())
+            Forced(result)
                 .Should()
                 .Contain(entry => entry.StartsWith("source checkout save failed (", StringComparison.Ordinal));
             (await File.ReadAllTextAsync(slot.Calls)).Should().Contain("reset 7");
@@ -371,53 +506,91 @@ public sealed class ReviewdCommittedCleanupTests
         }
     }
 
-    // A real Git checkout at the slot's source path, which is also its own source store: tracked.txt changed, new.txt
-    // untracked, and obj/x.o ignored.
-    private static async Task<string> SourceCheckoutAsync(string root)
+    private static Task<(int ExitCode, string Stdout, string Stderr)> ForcedCleanupAsync(string python, string root) =>
+        ReviewdAutoSlotTests.NativePhaseAsync(python, root, "cleanup", 7, "A", force: true);
+
+    private static string[] Forced(JsonNode result) =>
+        [.. result["forced"]!.AsArray().Select(entry => entry!.GetValue<string>())];
+
+    // The shared source store (store/) and the slot's source checkout, a worktree of it as the kit sets one up, or an
+    // independent clone. The checkout holds a tracked change, an untracked file, ignored build output (obj/x.o), a
+    // force-added ignored file (obj/kept.o), and a staged edit whose worktree bytes went back to HEAD (staged.txt).
+    private static async Task<string> SourceCheckoutAsync(string root, bool worktree = true)
     {
-        var source = Directory.CreateDirectory(Path.Combine(root, "slots", "2", "src", "Nova")).FullName;
-        await GitAsync(source, null, "init", "-q");
-        await File.WriteAllTextAsync(Path.Combine(source, ".gitignore"), "obj/\n");
-        await File.WriteAllTextAsync(Path.Combine(source, "tracked.txt"), "prepared");
-        await GitAsync(source, null, "add", "-A");
-        await GitAsync(source, "2000-01-01T00:00:00Z", "commit", "-q", "-m", "prepared");
+        var store = Directory.CreateDirectory(Path.Combine(root, "store")).FullName;
+        await GitAsync(store, null, "init", "-q");
+        await File.WriteAllTextAsync(Path.Combine(store, ".gitignore"), "obj/\n");
+        await File.WriteAllTextAsync(Path.Combine(store, "tracked.txt"), "prepared");
+        await File.WriteAllTextAsync(Path.Combine(store, "staged.txt"), "prepared");
+        await GitAsync(store, null, "add", "-A");
+        await GitAsync(store, "2000-01-01T00:00:00Z", "commit", "-q", "-m", "prepared");
+        var source = Path.Combine(root, "slots", "2", "src", "Nova");
+        Directory.CreateDirectory(Path.GetDirectoryName(source)!);
+        if (worktree)
+        {
+            await GitAsync(store, null, "worktree", "add", "-q", "--detach", source, "HEAD");
+        }
+        else
+        {
+            await GitAsync(root, null, "clone", "-q", store, source);
+        }
+
         await File.WriteAllTextAsync(Path.Combine(source, "tracked.txt"), "changed");
         await File.WriteAllTextAsync(Path.Combine(source, "new.txt"), "new");
         Directory.CreateDirectory(Path.Combine(source, "obj"));
         await File.WriteAllTextAsync(Path.Combine(source, "obj", "x.o"), "build output");
+        await File.WriteAllTextAsync(Path.Combine(source, "obj", "kept.o"), "kept");
+        await GitAsync(source, null, "add", "-f", "obj/kept.o");
+        await File.WriteAllTextAsync(Path.Combine(source, "staged.txt"), "staged");
+        await GitAsync(source, null, "add", "staged.txt");
+        await File.WriteAllTextAsync(Path.Combine(source, "staged.txt"), "prepared");
         return source;
     }
 
-    private static async Task<string> GitAsync(string cwd, string? date, params string[] args)
+    private static Task<string> GitAsync(string cwd, string? date, params string[] args)
     {
-        var start = new System.Diagnostics.ProcessStartInfo("git")
+        var env = new Dictionary<string, string>
+        {
+            ["GIT_AUTHOR_NAME"] = "test",
+            ["GIT_AUTHOR_EMAIL"] = "test@localhost",
+            ["GIT_COMMITTER_NAME"] = "test",
+            ["GIT_COMMITTER_EMAIL"] = "test@localhost",
+        };
+        if (date is not null)
+        {
+            env["GIT_AUTHOR_DATE"] = date;
+            env["GIT_COMMITTER_DATE"] = date;
+        }
+
+        return RunAsync("git", cwd, env, ["-c", "commit.gpgSign=false", .. args]);
+    }
+
+    private static Task<string> RunAsync(string file, string cwd, params string[] args) =>
+        RunAsync(file, cwd, [], args);
+
+    private static async Task<string> RunAsync(string file, string cwd, Dictionary<string, string> env, string[] args)
+    {
+        var start = new System.Diagnostics.ProcessStartInfo(file)
         {
             WorkingDirectory = cwd,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
-        foreach (var argument in (string[])["-c", "commit.gpgSign=false", .. args])
+        foreach (var argument in args)
         {
             start.ArgumentList.Add(argument);
         }
 
-        foreach (var (name, value) in new[] { ("NAME", "test"), ("EMAIL", "test@localhost") })
+        foreach (var (name, value) in env)
         {
-            start.Environment[$"GIT_AUTHOR_{name}"] = value;
-            start.Environment[$"GIT_COMMITTER_{name}"] = value;
-        }
-
-        if (date is not null)
-        {
-            start.Environment["GIT_AUTHOR_DATE"] = date;
-            start.Environment["GIT_COMMITTER_DATE"] = date;
+            start.Environment[name] = value;
         }
 
         using var process = System.Diagnostics.Process.Start(start)!;
         var stdout = process.StandardOutput.ReadToEndAsync();
         var stderr = await process.StandardError.ReadToEndAsync();
         await process.WaitForExitAsync();
-        process.ExitCode.Should().Be(0, $"git {string.Join(' ', args)}: {stderr}");
+        process.ExitCode.Should().Be(0, $"{file} {string.Join(' ', args)}: {stderr}");
         return (await stdout).TrimEnd('\n');
     }
 
@@ -534,7 +707,25 @@ public sealed class ReviewdCommittedCleanupTests
             def _discard_prepared_slot(state, pool, slot, confirm=None):
                 with open(state.directory / 'calls.log', 'a') as log:
                     log.write(f"reset {json.loads(state.prepared_slot_path(pool.repo_key, slot).read_text())['pr']}\n")
+                _wipe_source(slot)
                 return _discard_without_log(state, pool, slot, confirm=confirm)
+
+
+            def reset_pool_run_locked(state, repo, slot, **kwargs):
+                with open(state.directory / 'calls.log', 'a') as log:
+                    log.write('reset pool run\n')
+                _wipe_source(slot)
+                return {'status': 'reset'}
+
+
+            # A real checkout is really wiped, as the kit's reset does.
+            def _wipe_source(slot):
+                import subprocess
+                from pathlib import Path
+                source = Path.cwd() / 'slots' / str(slot) / 'src' / 'Nova'
+                if (source / '.git').exists():
+                    subprocess.run(['git', 'reset', '--hard', '-q'], cwd=source, check=True)
+                    subprocess.run(['git', 'clean', '-ffdxq'], cwd=source, check=True)
             """
         );
         await File.AppendAllTextAsync(
@@ -542,7 +733,31 @@ public sealed class ReviewdCommittedCleanupTests
             """
 
 
-            SourcePool.store = property(lambda self: Path.cwd() / 'slots' / '2' / 'src' / 'Nova')
+            # The shared source store is store/ (see SourceCheckoutAsync); its lock and writer journal log each use, and
+            # a legacy pool run is read from state/pool-run.json.
+            SourcePool.store = property(lambda self: Path.cwd() / 'store' / '.git')
+
+
+            @contextlib.contextmanager
+            def _store_lock(self, *, shared=False, phase='source-store', wait=True, check_ready=True):
+                _call(f'store-lock {phase}')
+                yield
+
+
+            @contextlib.contextmanager
+            def _shared_writer(self, *, phase):
+                _call(f'shared-writer {phase}')
+                yield
+
+
+            def _load_pool_run(self, repo_key, slot, dry_run=False):
+                path = self.directory / 'pool-run.json'
+                return json.loads(path.read_text()) if path.exists() else None
+
+
+            SourcePool.store_lock = _store_lock
+            SourcePool.shared_writer = _shared_writer
+            ReviewState.load_pool_run = _load_pool_run
             """
         );
         return root;
