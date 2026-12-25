@@ -533,10 +533,10 @@ SOURCE_SAVE_KEEP = 20
 
 
 def legacy_run_pr(legacy):
-    # The kit's own decoder decides a run with a snapshot (schema 2): it names its PR only there, as an integer (never a
-    # boolean). Only a run without one (schema 1) is read by its top-level `pr`, under the same rule. A record that
-    # names no valid PR never agrees.
-    if isinstance(legacy.get('snapshot'), dict):
+    # The kit's own decoder decides a schema-2 run (one that says so, or carries a snapshot, even a missing, null or
+    # malformed one): it names its PR only in its snapshot, as an integer (never a boolean). Only a schema-1 run is read
+    # by its top-level `pr`, under the same rule. A record that names no valid PR never agrees.
+    if 'snapshot' in legacy or legacy.get('schema_version', 1) != 1:
         return review_common._pool_run_pr_number(legacy)
     value = legacy.get('pr')
     return value if isinstance(value, int) and not isinstance(value, bool) else None
@@ -552,8 +552,13 @@ def save_source_checkout(pool, source, prefix, claim):
     # saves, always including this one. Every Git write, objects included, runs under the shared store's lock and
     # writer journal. Returns None when the checkout holds nothing beyond HEAD.
     def git(*args, cwd=source, env=None, raw=False, stdin=None):
-        out = subprocess.run(['git', '-c', 'commit.gpgSign=false', *args], cwd=cwd, env=env, check=True,
-                             capture_output=True, input=stdin).stdout
+        # Every child is the kit's owned process, journaled as a shared-store mutation, so a crash leaves no Git
+        # writing to the store behind the next lock holder.
+        result = review_common.run_owned(['git', '-C', str(cwd), '-c', 'commit.gpgSign=false', *args], timeout=300,
+                                         env=env or dict(os.environ), input_data=stdin, mutates=True)
+        out = result.stdout if isinstance(result.stdout, bytes) else (result.stdout or '').encode()
+        if result.returncode:
+            raise subprocess.CalledProcessError(result.returncode, ['git', *args], out, result.stderr)
         return out if raw else out.decode('utf-8', 'surrogateescape').strip()
 
     with pool.store_lock(phase='reviewd-forced-save'), pool.shared_writer(phase='reviewd-forced-save'):
@@ -569,11 +574,14 @@ def save_source_checkout(pool, source, prefix, claim):
             staged_tree = None
             if real_index.is_file():
                 shutil.copyfile(real_index, env['GIT_INDEX_FILE'])
-                try:
-                    staged_tree = git('write-tree', env=env)
-                except subprocess.CalledProcessError:
-                    # An unmerged index has no tree: the staged state is not saved (the worktree still is).
-                    notes['stagedNotSaved'] = 'unmerged index'
+                unmerged = sorted({line.split(b'\t', 1)[1] for line in git('ls-files', '-u', '-z', env=env,
+                                                                           raw=True).split(b'\0') if b'\t' in line})
+                if unmerged:
+                    # An unmerged entry has no tree: only those entries leave the staged state (their worktree files
+                    # are still saved below, and every other staged or force-added entry keeps its place).
+                    git('update-index', '--force-remove', '-z', '--stdin', env=env, stdin=b'\0'.join(unmerged) + b'\0')
+                    notes['stagedNotSaved'] = f'unmerged entries: {len(unmerged)}'
+                staged_tree = git('write-tree', env=env)
             if staged_tree is None:
                 git('read-tree', head, env=env)
                 staged_tree = head_tree
@@ -590,15 +598,18 @@ def save_source_checkout(pool, source, prefix, claim):
             pathspec = b'\0'.join([b'.'] + [b':(exclude,literal)' + name for name in nested]) + b'\0'
             git('add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul', env=env, stdin=pathspec)
             tree = git('write-tree', env=env)
-            if staged_tree == head_tree and tree == head_tree and not nested:
+            if staged_tree == head_tree and tree == head_tree and not nested and not notes:
                 return None
             base = head
             if staged_tree != head_tree:
                 base = git('commit-tree', staged_tree, '-p', head, '-m', message + ' [staged]', env=env)
             commit = git('commit-tree', tree, '-p', base, '-m', message, env=env)
-        # Paths are counted as bytes: a name that is not UTF-8 must not stop the save.
+        # Paths are counted as bytes: a name that is not UTF-8 must not stop the save. A nested repository already
+        # added to the index is saved as a gitlink only, which cannot bring its files back, so it is named as unsaved.
         fields = git('diff-tree', '-r', '-z', '--no-renames', head, commit, raw=True).split(b'\0')
         files = sum(1 for name in fields[1::2] if name)
+        nested = nested + [name for meta, name in zip(fields[0::2], fields[1::2])
+                           if name and meta.split(b' ')[1:2] == [b'160000'] and name not in nested]
         ref = f"{prefix}/{re.sub(r'[^A-Za-z0-9._-]', '_', claim)}"
         store = Path(pool.store).resolve()
         common = Path(git('rev-parse', '--path-format=absolute', '--git-common-dir')).resolve()
@@ -612,7 +623,10 @@ def save_source_checkout(pool, source, prefix, claim):
             try:
                 git('fetch', '--no-tags', '--quiet', str(source), f'+{transfer}:{ref}', cwd=store)
             finally:
-                subprocess.run(['git', 'update-ref', '-d', transfer], cwd=source, capture_output=True)
+                try:
+                    git('update-ref', '-d', transfer)
+                except Exception:
+                    pass
         saved = {'ref': ref, 'commit': commit, 'files': files, **notes}
         if nested:
             saved['unsavedNested'] = {'count': len(nested), 'paths': [
@@ -1291,6 +1305,8 @@ elif phase == 'cleanup':
                                  f"({saved_source['commit'][:12]}, {saved_source['files']} file(s))")
                 if saved_source.get('unsavedNested'):
                     nested = saved_source['unsavedNested']
+                    if isinstance(nested, list):  # recorded by an earlier build of this save as a plain list
+                        nested = {'count': len(nested), 'paths': nested}
                     shown = ', '.join(nested['paths'])
                     more = f" (first {len(nested['paths'])})" if nested['count'] > len(nested['paths']) else ''
                     overrides.append(f"{nested['count']} nested repositories not saved: {shown}{more}")
