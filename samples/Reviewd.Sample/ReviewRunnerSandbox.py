@@ -602,6 +602,7 @@ def save_source_checkout(pool, source, prefix, claim):
             # A repository that replaced a conflicted path is named too, even where an ignore rule hides it from
             # `ls-files` (an ignored path cannot be excluded by pathspec, and `add -A` skips it anyway).
             nested += [name for name in unmerged if name not in nested
+                       and not os.path.islink(os.path.join(os.fsencode(source), name))  # a link is saved as a link
                        and os.path.isdir(os.path.join(os.fsencode(source), name))
                        and os.path.lexists(os.path.join(os.fsencode(source), name, b'.git'))]
             if unmerged:

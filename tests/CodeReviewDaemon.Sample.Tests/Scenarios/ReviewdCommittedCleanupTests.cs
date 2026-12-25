@@ -604,8 +604,10 @@ public sealed class ReviewdCommittedCleanupTests
                 "b=$(git hash-object -w tracked.txt); "
                     + "printf '100644 %s 1\\tconf.d\\n100644 %s 2\\tconf.d\\n"
                     + "100644 %s 1\\tobj/plain\\n100644 %s 2\\tobj/plain\\n"
-                    + "100644 %s 1\\tobj/repo\\n100644 %s 2\\tobj/repo\\n' $b $b $b $b $b $b | git update-index --index-info; "
-                    + "git init -q conf.d; git init -q obj/repo; mkdir obj/plain; echo built > obj/plain/x.o"
+                    + "100644 %s 1\\tobj/repo\\n100644 %s 2\\tobj/repo\\n"
+                    + "100644 %s 1\\tobj/link\\n100644 %s 2\\tobj/link\\n' $b $b $b $b $b $b $b $b | git update-index --index-info; "
+                    + "git init -q conf.d; git init -q obj/repo; mkdir obj/plain; echo built > obj/plain/x.o; "
+                    + "ln -s ../conf.d obj/link"
             );
 
             var (exitCode, stdout, stderr) = await ForcedCleanupAsync(python, root);
@@ -629,6 +631,10 @@ public sealed class ReviewdCommittedCleanupTests
             var store = Path.Combine(root, "store");
             (await GitAsync(store, null, "show", $"{SavedRef}:tracked.txt")).Should().Be("changed");
             (await GitAsync(store, null, "show", $"{SavedRef}:new.txt")).Should().Be("new");
+            // A link at a conflicted path is saved as a link, not named as a repository.
+            (await GitAsync(store, null, "show", $"{SavedRef}:obj/link"))
+                .Should()
+                .Be("../conf.d");
         }
         finally
         {
