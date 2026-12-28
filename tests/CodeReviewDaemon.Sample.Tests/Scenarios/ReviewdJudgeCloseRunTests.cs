@@ -189,6 +189,34 @@ public sealed class ReviewdJudgeCloseRunTests : IDisposable
         phases.Closing.Should().Contain("  - shot.png (binary, round 1 at bbbbbbbbb)\n");
     }
 
+    // close-commit refuses to write a file main does not keep. vgagent !5949945's judgment.json listed 262 issues in
+    // 1.3 MB: it stays in the store, the rest is filed, and CLOSING.md says where it is.
+    [Fact]
+    public async Task A_judge_output_over_1_MiB_stays_in_the_store_and_CLOSING_md_says_so()
+    {
+        var receipt = Judged(Store, ReviewDir, 4);
+        var path = Path.Combine(Store, ReviewDir, "judgment-4", "judgment.json");
+        var judgment = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+        judgment["issues"] = new JsonArray(new string('a', 1024 * 1024));
+        File.WriteAllText(path, judgment.ToJsonString());
+        receipt["outputs"]![0]!["sha256"] = Sha(judgment.ToJsonString());
+        Save((4, receipt));
+        var phases = new Phases(Store);
+
+        var (exit, _, _) = await Close(phases);
+
+        exit.Should().Be(0);
+        phases
+            .CommitPaths.Should()
+            .Contain($"{ReviewDir}/judgment-4/judgment.md")
+            .And.NotContain($"{ReviewDir}/judgment-4/judgment.json");
+        phases
+            .Closing.Should()
+            .Contain(
+                "- Kept off main (over 1 MiB, or binary), only in the judging host's store: judgment-4/judgment.json\n"
+            );
+    }
+
     // Prepare read a round from the store (its branch is not on the remote): close tells the commit, which leaves it out
     // of the parents, and CLOSING.md says so.
     [Fact]
@@ -716,6 +744,55 @@ public sealed class ReviewdJudgeCloseRunTests : IDisposable
                 .Skip(1)
                 .Should()
                 .Equal(universe.Main, universe.Round1, universe.Round2);
+    }
+
+    // The judge reads a round only on the remote by its remote-tracking copy, and the packet names it so (Nova !5592276:
+    // origin/review/…, which close refused as no review branch). Close checks and deletes it by its name on the remote.
+    [SkippableFact]
+    public async Task Close_takes_a_round_the_packet_names_by_its_remote_tracking_copy()
+    {
+        Skip.If(await ReviewdSummaryReplyTests.FindPythonAsync() is not "python3", "no python3 on PATH");
+        using var universe = ReviewdJudgeCloseTests.Universe.Create();
+        var rounds = new JsonArray(
+            new JsonObject { ["branch"] = "origin/review/x", ["tip"] = universe.Round1 },
+            new JsonObject { ["branch"] = "review/x-2e69ca4b", ["tip"] = universe.Round2 }
+        );
+        Save("Org/Proj/X", "1", (3, Judged(universe.Store, "PRs/x", 3, rounds, pr: "1")));
+        universe.Rebaseline();
+        string[] args =
+        [
+            "judge",
+            "close",
+            "--repo",
+            "Org/Proj/X",
+            "--pr",
+            "1",
+            "--db",
+            Db,
+            "--store",
+            universe.Store,
+            "--remote",
+            universe.Origin,
+            "--judgment",
+            "3",
+            "--execute",
+        ];
+
+        var (exit, output, err) = await Captured(() => JudgeClose.RunAsync(CliOptions.Parse(args), default, null));
+
+        exit.Should().Be(0, err);
+        output.Should().Contain("\"status\":\"closed\"");
+        universe.Git(universe.Origin, "for-each-ref", "--format=%(refname)", "refs/heads/review").Should().BeEmpty();
+        universe
+            .Git(universe.Origin, "rev-list", "--parents", "-n1", "main")
+            .Split(' ')
+            .Skip(1)
+            .Should()
+            .Equal(universe.Main, universe.Round1, universe.Round2);
+        universe
+            .Git(universe.Origin, "show", "main:PRs/x/CLOSING.md")
+            .Should()
+            .Contain($"- round 1: review/x at {universe.Round1[..9]}\n");
     }
 
     // The judge names scopes in its repos' own case. Main holds MCQdbDEV beside mcqdbdev, as the ADO store does (they go

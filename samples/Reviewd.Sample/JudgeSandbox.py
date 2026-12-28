@@ -1009,6 +1009,44 @@ def take_prepared_revisions(rounds, records, after_correction=None):
     return matched
 
 
+def review_branches(store_git, leaf):
+    """The store's review/<leaf> rounds as (ref, tip, branch), and limitations: the judge reads a round's files at ref,
+    which resolves to tip in the store; branch is its name on the remote. merge-review deletes the local branch after
+    integration, so a remote-tracking copy (origin's first: close's remote unless --remote says otherwise) stands in for
+    a missing one. A local branch that lacks its remote copy (the remote moved on, or was rewritten) gives way to it:
+    close refuses any other tip. One that holds it has work not yet pushed, and is used."""
+    branch_re = re.compile(rf"^refs/(heads|remotes/[^/]+)/(review/{re.escape(leaf)}(-[0-9a-f]{{6,40}})?)$")
+    refs = git(store_git, "for-each-ref", "--format=%(refname)\t%(objectname)", "refs/").stdout.splitlines()
+    local, remote, other_refs, limitations = {}, {}, [], []
+    for line in refs:
+        name, sha = line.split("\t")
+        m = branch_re.match(name)
+        if m and m.group(1) == "heads":
+            local[m.group(2)] = sha
+        elif m:
+            remote.setdefault(m.group(2), []).append((name[len("refs/remotes/"):], sha))
+        elif re.search(rf"(^|/){re.escape(leaf)}($|[-/])", name):
+            other_refs.append(name)
+    branches = []
+    for bname in sorted(set(local) | set(remote)):
+        copies = sorted(remote.get(bname, []), key=lambda copy: not copy[0].startswith("origin/"))
+        ref, sha = bname, local.get(bname)
+        if sha is None:
+            ref, sha = copies[0]
+            limitations.append(f"{bname}: no local branch; used remote-tracking {ref}")
+        elif copies and copies[0][1] != sha and git(store_git, "merge-base", "--is-ancestor", copies[0][1], sha,
+                                                    check=False).returncode:
+            limitations.append(f"{bname}: the local branch ({sha[:9]}) lacks remote-tracking {copies[0][0]} "
+                               f"({copies[0][1][:9]}); the remote copy used")
+            ref, sha = copies[0]
+        elif differ := [r for r, other in copies if other != sha]:
+            limitations.append(f"{bname}: remote copies {differ} differ from the local branch; local used")
+        branches.append((ref, sha, bname))
+    if other_refs:
+        limitations.append(f"refs mentioning {leaf} not used for ours: {other_refs}")
+    return branches, limitations
+
+
 def judge_inputs():
     if template is None:
         die("the prompt template argument is missing")
@@ -1065,32 +1103,8 @@ def judge_inputs():
         record, wp = would_post_ours(store_git, art["commit"], review_dir, verified_would_post)
         branches = [(art["branch"], art["commit"], art["branch"])]
     else:
-        # Local review branches first; a remote-tracking copy counts only when no local branch has that name
-        # (merge-review deletes the local branch after integration).
-        branch_re = re.compile(rf"^refs/(heads|remotes/[^/]+)/(review/{re.escape(leaf)}(-[0-9a-f]{{6,40}})?)$")
-        refs = git(store_git, "for-each-ref", "--format=%(refname)\t%(objectname)", "refs/").stdout.splitlines()
-        local, remote, other_refs = {}, {}, []
-        for line in refs:
-            name, sha = line.split("\t")
-            m = branch_re.match(name)
-            if m and m.group(1) == "heads":
-                local[m.group(2)] = (m.group(2), sha, m.group(2))
-            elif m:
-                remote.setdefault(m.group(2), []).append((name[len("refs/remotes/"):], sha, m.group(2)))
-            elif re.search(rf"(^|/){re.escape(leaf)}($|[-/])", name):
-                other_refs.append(name)
-        branches = []
-        for bname in sorted(set(local) | set(remote)):
-            if bname in local:
-                branches.append(local[bname])
-                differ = [r for r, sha, _ in remote.get(bname, []) if sha != local[bname][1]]
-                if differ:
-                    limitations.append(f"{bname}: remote copies {differ} differ from the local branch; local used")
-            else:
-                branches.append(remote[bname][0])
-                limitations.append(f"{bname}: no local branch; used remote-tracking {remote[bname][0][0]}")
-        if other_refs:
-            limitations.append(f"refs mentioning {leaf} not used for ours: {other_refs}")
+        branches, found_limits = review_branches(store_git, leaf)
+        limitations += found_limits
 
     rounds, archive_evidence = [], {}
     for name, sha, canonical in branches:
@@ -1779,10 +1793,11 @@ def redact_secrets(new, old, carry_lines=True):
 
 
 def parses(text):
+    # JSON nested deeper than Python's stack parses as no JSON: close files it as text, redacted the stricter way.
     try:
         json.loads(text)
         return True
-    except ValueError:
+    except (ValueError, RecursionError):
         return False
 
 
@@ -1870,11 +1885,18 @@ def close_prepare():
                 if path in final and final[path][2] != blob and path not in overridden:
                     overridden.append(path)
                 final[path] = (mode, kind, blob, size, r["branch"])
-        # The later round's file wins. A file main does not keep stays on its round branch; CLOSING.md lists it.
+        # The later round's file wins. A file main does not keep stays on its round branch; CLOSING.md lists it. That is
+        # also a round file close_commit could not file (a private key, a credential split across lines): its round is
+        # already on the remote, or, read from the store, never leaves it. The judge's own files are still refused.
+        main_blobs = {e.split("\t", 1)[1]: e.split("\t", 1)[0].split()[2]
+                   for e in filter(None, git([], "ls-tree", "-r", "-z", main, "--", review_dir + "/").stdout.split("\0"))}
         kept, kept_on_branch = [], []
         for path, (mode, kind, blob, size, branch) in final.items():
             why = ("link" if mode == "120000" else "not a file" if mode not in ("100644", "100755")
                    else "large" if int(size) > ARCHIVE_FILE_LIMIT else "binary" if b"\0" in blob_head(blob) else None)
+            if not why and main_blobs.get(path) != blob:
+                refusal = redact_file(path, blob_text(blob), blob_text(f"{main}:{path}"))[2]
+                why = refusal and refusal[len(path) + 1:]
             if why:
                 git([], "update-index", "--force-remove", "--", path, env=index)
                 kept_on_branch.append({"path": path, "branch": branch, "kind": why, "bytes": int(size) if size.isdigit() else None})

@@ -184,14 +184,21 @@ fi
 
 # Close: for each PR whose newest judgment is a completed final one, judge close --execute files it on the store's main
 # and deletes its review branches. closed.tsv (label, repository, PR, judgment, when) lists what closed. A close that
-# fails, except "main kept moving" (exit 6, tried again next tick), goes to close-failed.tsv with its reason and alerts;
-# it is not tried again until its line is removed. close-alerted.tsv holds the failures whose alert was sent: a failed
+# fails, except "main kept moving" (exit 6) and a failure a rerun usually fixes (passing, below), goes to close-failed.tsv
+# with its reason and alerts; it is not tried again until its line is removed. Those two are tried again next tick, a
+# passing one 3 times a day at most (close-retried.tsv: label, repository, PR, judgment, when), then it fails too. close-alerted.tsv holds the failures whose alert was sent: a failed
 # send stays pending and is tried again on later close-enabled ticks, without running the close again, until notify
 # reports success (an alert may arrive twice). Nothing closes while STOPPED exists, including a STOPPED made while a
 # close runs: the rest wait.
 # pending: one "label<TAB>db<TAB>repository<TAB>PR<TAB>judgment" line per PR to close, read-only from each database;
 # with JUDGE_SHARD, only that shard's PRs, as the batch picks them (a PR id that is not a number is shard 0's). A shadow
 # review's judgment is a score that is never closed into the store (judge close refuses it), so it is never pending.
+# passing: the close's own timeout (124: a rerun says already closed if its push landed; close-sweep removes what the
+# killed close left once it is an hour old), a busy host (BlockingIOError: no process could start) or git lock file, a
+# network error, a push GitHub's ruleset check failed, or a close that landed but left a review branch or could not read
+# its push back. Never a refusal, nor git losing access (lost: HTTP 401 or 403 on any line): those wait for a person.
+passing='BlockingIOError|Unable to create .*\.lock.: File exists|unable to access|RPC failed|remote end hung up|remote rejected.*fatal error in commit_refs|[Rr]un close again|review branches were not deleted|accepted but not confirmed'
+lost='returned error: 40[13]'
 pending() {
     python3 -I - "${JUDGE_SHARD:-0/1}" targets.tsv closed.tsv close-failed.tsv <<'PY'
 import json, sqlite3, sys, urllib.request
@@ -238,6 +245,8 @@ if [ "${JUDGE_CLOSE:-0}" = 1 ]; then
 fi
 if [ "${JUDGE_CLOSE:-0}" = 1 ] && [ ! -e "$STOP" ] && [ -f "$JUDGE_CLI" ]; then
     closed=0 retry=0 failures=0 left=0
+    since=$(date -u -d '24 hours ago' +%FT%RZ)
+    touch close-retried.tsv
     while IFS=$'\t' read -r label db repo pr n; do
         if [ -e "$STOP" ] || [ $((closed + retry + failures)) -ge "${JUDGE_CLOSE_LIMIT:-30}" ]; then
             left=$((left + 1))
@@ -253,15 +262,23 @@ if [ "${JUDGE_CLOSE:-0}" = 1 ] && [ ! -e "$STOP" ] && [ -f "$JUDGE_CLI" ]; then
         elif [ "$crc" = 6 ]; then
             retry=$((retry + 1))
         else
-            # The reason: close's last stderr line (its refusal or failure), never a commit body.
-            why=$(grep . close.err | tail -n 1 | cut -c1-200)
+            # The reason: close's last stderr line (its refusal or failure), never a commit body. Matched whole: a long
+            # repository name pushes the cause past the 200 characters filed.
+            last=$(grep . close.err | tail -n 1)
+            why=$(cut -c1-200 <<< "$last")
+            key=$(printf '%s\t%s\t%s\t%s' "$label" "$repo" "$pr" "$n")
+            if { [ "$crc" = 124 ] || { grep -q -E "$passing" <<< "$last" && ! grep -q -E "$lost" close.err; }; } \
+                && [ "$(awk -F'\t' -v key="$key" -v since="$since" '$1 FS $2 FS $3 FS $4 == key && $5 >= since' close-retried.tsv | grep -c .)" -lt 3 ]; then
+                printf '%s\t%s\n' "$key" "$(date -u +%FT%RZ)" >> close-retried.tsv
+                retry=$((retry + 1))
+                continue
+            fi
             printf '%s\t%s\t%s\t%s\t%s\n' "$label" "$repo" "$pr" "$n" "exit $crc: ${why:-no error output}" >> close-failed.tsv
             failures=$((failures + 1))
         fi
     done < <(pending)
     rm -f close.out close.err
-    since=$(date -u -d '24 hours ago' +%FT%RZ)
-    closes="Closed in the last 24 h: $(awk -F'\t' -v since="$since" '$5 >= since' closed.tsv | grep -c .) PRs ($(grep -c . closed.tsv) in all). This tick: $closed closed, $retry to retry (main kept moving), $left waiting for the next tick. Close failures waiting for you: $(grep -c . close-failed.tsv) (close-failed.tsv)."
+    closes="Closed in the last 24 h: $(awk -F'\t' -v since="$since" '$5 >= since' closed.tsv | grep -c .) PRs ($(grep -c . closed.tsv) in all). This tick: $closed closed, $retry to retry (main kept moving, or a passing failure), $left waiting for the next tick. Close failures waiting for you: $(grep -c . close-failed.tsv) (close-failed.tsv)."
     echo "$closes" >&2
 fi
 if [ "${JUDGE_CLOSE:-0}" = 1 ]; then
