@@ -159,6 +159,7 @@ public static class SystemChatModes
                 SubAgentModelIntelligenceByType = m.SubAgentModelIntelligenceByType,
                 DefaultSubAgentModelIntelligence = m.DefaultSubAgentModelIntelligence,
                 Env = m.Env,
+                Tiers = m.Tiers?.ToModeTiers(),
                 IsSystemDefined = true,
                 CreatedAt = now,
                 UpdatedAt = now,
@@ -299,5 +300,37 @@ public static class SystemChatModes
         public int? DefaultSubAgentModelIntelligence { get; init; }
 
         public Dictionary<string, string>? Env { get; init; }
+
+        public SystemModeTiersDefinition? Tiers { get; init; }
+    }
+
+    // YamlDotNet cannot bind ModeTiers' IReadOnlyList properties, so the yaml binds Lists and maps them.
+    private sealed record SystemModeTiersDefinition
+    {
+        public List<string>? Loaded { get; init; }
+
+        public List<string>? Pinned { get; init; }
+
+        public SystemModeSubAgentTiersDefinition? SubAgent { get; init; }
+
+        public ModeTierCaps? Caps { get; init; }
+
+        public ModeTiers ToModeTiers() =>
+            new()
+            {
+                Loaded = Loaded,
+                Pinned = Pinned,
+                SubAgent = SubAgent is null
+                    ? null
+                    : new ModeSubAgentTiers { Loaded = SubAgent.Loaded, Pinned = SubAgent.Pinned },
+                Caps = Caps,
+            };
+    }
+
+    private sealed record SystemModeSubAgentTiersDefinition
+    {
+        public List<string>? Loaded { get; init; }
+
+        public List<string>? Pinned { get; init; }
     }
 }

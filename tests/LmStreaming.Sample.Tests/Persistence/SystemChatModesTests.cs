@@ -299,6 +299,37 @@ public class SystemChatModesTests
         mode.EnabledCapabilityTools.Should().BeEquivalentTo(["subagents:Agent"]);
         mode.SubAgentPrompt.Should().BeNull();
         mode.SubAgentPromptPlacement.Should().BeNull();
+        mode.Tiers.Should().BeNull("a mode without `tiers` stays untiered");
+    }
+
+    [Fact]
+    public void ParseModes_BindsTiers()
+    {
+        var modes = SystemChatModes.ParseModes(
+            """
+            chatModes:
+              - id: tiered
+                name: Tiered
+                systemPrompt: primary
+                tiers:
+                  loaded: ["skill:alpha:a", "plugin:mkt/beta"]
+                  pinned: ["skill:alpha:p"]
+                  subAgent:
+                    loaded: ["skill:beta:c"]
+                    pinned: ["skill:alpha:p"]
+                  caps:
+                    skill: 4
+            """
+        );
+
+        var tiers = modes.Should().ContainSingle().Subject.Tiers;
+        tiers.Should().NotBeNull();
+        tiers!.Loaded.Should().Equal("skill:alpha:a", "plugin:mkt/beta");
+        tiers.Pinned.Should().Equal("skill:alpha:p");
+        tiers.SubAgent!.Loaded.Should().Equal("skill:beta:c");
+        tiers.SubAgent.Pinned.Should().Equal("skill:alpha:p");
+        tiers.Caps!.Skill.Should().Be(4);
+        tiers.Caps.Agent.Should().BeNull();
     }
 
     [Fact]
@@ -424,6 +455,34 @@ public class SystemChatModesTests
                 },
                 "the policy contains every canonical code-reviewer agent and no stale aliases"
             );
+    }
+
+    /// <summary>
+    /// The review mode is tiered, so mid-review skills are announced, yet every agent starts with every skill
+    /// listed, root and sub-agents alike, and keeps the most-used review skills through a compaction.
+    /// </summary>
+    [Fact]
+    public void CodeReviewDaemonMode_IsTiered_StartingWithEverySkillAndPinningTheReviewSkills()
+    {
+        string[] pinned =
+        [
+            "skill:code-reviewer:codebase-search-discipline",
+            "skill:sandbox-auth:azure-devops",
+            "skill:sandbox-auth:egress-auth",
+            "skill:code-reviewer:pr-review",
+            "skill:code-reviewer:pr-context",
+            "skill:code-reviewer:post-pr-review",
+            "skill:sandbox:sandbox-workspace-bootstrap",
+        ];
+
+        var tiers = SystemChatModes.GetById(SystemChatModes.CodeReviewDaemonModeId)!.Tiers;
+
+        tiers.Should().NotBeNull();
+        tiers!.Loaded.Should().Equal("skill:*");
+        tiers.Pinned.Should().Equal(pinned);
+        tiers.SubAgent!.Loaded.Should().Equal("skill:*");
+        tiers.SubAgent.Pinned.Should().Equal(pinned);
+        tiers.Caps.Should().BeNull("skills keep the default cap; agents and tools stay untiered");
     }
 
     /// <summary>

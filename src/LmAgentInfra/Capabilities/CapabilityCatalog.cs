@@ -461,6 +461,8 @@ public sealed partial class CapabilityCatalog : IDisposable
     /// template key, or the trailing <c>:</c>-segments of only one) and <c>tool:&lt;name&gt;</c> (a tool's exact
     /// name) name one item. A selector of another of these three kinds is skipped: it belongs to that kind's
     /// call.</item>
+    /// <item><c>&lt;kind&gt;:*</c> of those three kinds loads every item of that kind, in catalog order: no name
+    /// holds <c>*</c>, and a plugin selector cannot reach a workspace skill.</item>
     /// <item><c>plugin:&lt;marketplace&gt;/&lt;plugin&gt;</c> loads every item of <paramref name="kind"/> in that
     /// plugin. An item with no marketplace (a built-in or workspace agent) matches on the plugin name alone. The
     /// selector is Unknown only when no item of any kind carries exactly that marketplace and plugin (such an
@@ -500,6 +502,9 @@ public sealed partial class CapabilityCatalog : IDisposable
             {
                 case SkillKind or AgentKind or ToolKind when selectorKind != kind:
                     continue;
+                case SkillKind or AgentKind or ToolKind when reference == "*":
+                    resolved = [.. _items.Where(i => i.Kind == kind)];
+                    break;
                 case SkillKind or AgentKind or ToolKind:
                     var matches = MatchItem(kind, reference);
                     if (matches.Count != 1)

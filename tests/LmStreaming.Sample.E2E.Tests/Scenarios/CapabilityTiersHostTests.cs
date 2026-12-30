@@ -287,6 +287,23 @@ public sealed class CapabilityTiersHostTests : IClassFixture<CapabilityTiersHost
     }
 
     /// <summary>
+    /// The built-in review mode takes its tiers from Prompts.yaml, so a skill the gateway finds mid-review is announced
+    /// to the agent whose read found it. Untiered, as it shipped before, the notice was dropped.
+    /// </summary>
+    [Fact]
+    public async Task BuiltInReviewMode_IsTiered_ItsFinderGetsTheSkillNotice()
+    {
+        const string SkillLabel = "label=\"skill:" + DemoSkillPath + "\"";
+        var review = await _host.ProvisionAsync(SystemChatModes.CodeReviewDaemonModeId);
+
+        var run = await ReadWhereCapabilitiesLiveAsync(review, SystemChatModes.CodeReviewDaemonModeId, "review");
+
+        var notices = TextsOf(run.Requests[^1].MessagesJson);
+        notices.Sum(t => Occurrences(t, SkillLabel)).Should().Be(1, "one notice for the skill");
+        string.Join('\n', notices).Should().Contain("Skill(skill=\"s6-demo\")");
+    }
+
+    /// <summary>
     /// Contract 1: a mode without tiers, never tiered or cleared, is today's Workspace Agent. The model receives
     /// byte-identical tools[] and the same system prompt (thread id masked); no capability row is logged, no
     /// view is written, and the root presents no gateway agent id.
@@ -1370,6 +1387,8 @@ public sealed class CapabilityTiersHostTests : IClassFixture<CapabilityTiersHost
                         !ctx.HasToolResult
                         && (ctx.LatestUserMessage?.Contains(CapabilityReadPrefix, StringComparison.Ordinal) ?? false)
                 )
+                // One turn per ReadWhereCapabilitiesLiveAsync in the class: SC6's two, then the review mode's.
+                .Turn(t => t.ToolCall("Read", new { file_path = ReadPath }))
                 .Turn(t => t.ToolCall("Read", new { file_path = ReadPath }))
                 .Turn(t => t.ToolCall("Read", new { file_path = ReadPath }))
                 .ForRole(

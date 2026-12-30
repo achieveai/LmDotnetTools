@@ -407,6 +407,25 @@ chatModes:
     subAgentRequiredTools:
       - tasks:*
       - subagents:*
+    # Skill tiers, so a skill the gateway finds mid-review (a repo's own skill, once the review
+    # clones it) is announced to the agent that found it; untiered, the notice is dropped. Every
+    # agent starts with every skill listed, as before tiers (skill:* also reaches repo skills,
+    # which no plugin selector does). At a compaction the list shrinks to the pinned skills plus
+    # those the agent used; the rest stay loadable by name and findable with SearchSkills. Pinned:
+    # the 7 skills behind 89% of skill loads across 60 reviews (2026-12-30).
+    tiers:
+      loaded: ["skill:*"]
+      pinned: &codeReviewDaemonPinnedSkills
+        - skill:code-reviewer:codebase-search-discipline
+        - skill:sandbox-auth:azure-devops
+        - skill:sandbox-auth:egress-auth
+        - skill:code-reviewer:pr-review
+        - skill:code-reviewer:pr-context
+        - skill:code-reviewer:post-pr-review
+        - skill:sandbox:sandbox-workspace-bootstrap
+      subAgent:
+        loaded: ["skill:*"]
+        pinned: *codeReviewDaemonPinnedSkills
 
   - id: workflow-author
     name: Workflow Author

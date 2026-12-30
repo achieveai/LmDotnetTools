@@ -571,6 +571,39 @@ public class CapabilityCatalogTests
         pluginIssues.Should().BeEquivalentTo([unknown]);
     }
 
+    // `skill:*` lists everything, workspace skills included, which no plugin selector reaches; it never loads
+    // another kind.
+    [Fact]
+    public void ResolveSelectors_Wildcard_LoadsEveryItemOfItsKindOnly()
+    {
+        var workspace = new CapabilityItem(
+            "skill:/workspace/.claude/skills/bluebird",
+            CapabilityCatalog.SkillKind,
+            "bluebird",
+            null,
+            null,
+            "Bluebird search."
+        );
+        using var catalog = CapabilityCatalog.Build([
+            Pdf,
+            Debugging,
+            workspace,
+            Agent("debugging:logging-review", "Reviews logging."),
+        ]);
+        string[] selectors = ["skill:*", "skill:debugging:systematic-debugging"];
+
+        var (skillKeys, skillIssues) = Resolve(catalog, CapabilityCatalog.SkillKind, selectors);
+        var (agentKeys, agentIssues) = Resolve(catalog, CapabilityCatalog.AgentKind, selectors);
+
+        skillKeys.Should().Equal(Pdf.Key, Debugging.Key, workspace.Key);
+        skillIssues.Should().BeEmpty();
+        agentKeys.Should().BeEmpty();
+        agentIssues.Should().BeEmpty();
+        Resolve(catalog, CapabilityCatalog.AgentKind, ["agent:*"])
+            .Keys.Should()
+            .Equal("agent:debugging:logging-review");
+    }
+
     // F-017: a plugin selector names a marketplace + plugin pair, and is Unknown only when no item of any kind
     // carries that exact pair. An agent with no marketplace never makes a misspelt marketplace real.
     [Fact]
