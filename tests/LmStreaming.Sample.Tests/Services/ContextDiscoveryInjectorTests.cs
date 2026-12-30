@@ -116,7 +116,15 @@ public class ContextDiscoveryInjectorTests
         var logger = new CapturingLogger<ContextDiscoveryInjector>();
         using var harness = new Harness(logger);
 
-        (await harness.Injector.AnnounceSkillsAsync(SessionId, [agentId], CancellationToken.None)).Should().Be(0);
+        (
+            await harness.Injector.AnnounceSkillsAsync(
+                SessionId,
+                [SkillPayload(agentId, "/workspace/.claude/skills/review/")],
+                CancellationToken.None
+            )
+        )
+            .Should()
+            .Be(0);
 
         logger
             .Entries.Where(e => e.Message.StartsWith("Capabilities skill notice skipped", StringComparison.Ordinal))
@@ -125,6 +133,40 @@ public class ContextDiscoveryInjectorTests
             .Which.Message.Should()
             .EndWith(" " + reason);
     }
+
+    /// <summary>
+    /// A skill is keyed by its directory. One that names none (the gateway always sends one) is skipped with that
+    /// reason, after its finder resolved: no catalog lookup, no notice.
+    /// </summary>
+    [Fact]
+    public async Task AnnounceSkillsAsync_ASkillWithNoDirectory_LogsThatReason()
+    {
+        var logger = new CapturingLogger<ContextDiscoveryInjector>();
+        using var harness = new Harness(logger);
+        var owner = harness.Register("owner");
+
+        (await harness.Injector.AnnounceSkillsAsync(SessionId, [SkillPayload("owner", null)], CancellationToken.None))
+            .Should()
+            .Be(0);
+
+        logger
+            .Entries.Where(e => e.Message.StartsWith("Capabilities skill notice skipped", StringComparison.Ordinal))
+            .Should()
+            .ContainSingle()
+            .Which.Message.Should()
+            .EndWith(" the discovery names no skill directory");
+        owner.RecordedContext.Should().BeEmpty();
+    }
+
+    private static ContextDiscoveryPayload SkillPayload(string? owner, string? directory) =>
+        new()
+        {
+            SessionId = SessionId,
+            Kind = "skill",
+            Name = "review",
+            Directory = directory,
+            AgentId = owner,
+        };
 
     private static ContextDiscoveryPayload Payload(string? owner, string path = "CLAUDE.md") =>
         new()

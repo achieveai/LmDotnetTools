@@ -43,6 +43,7 @@ public sealed class ContextDiscoveryBatchHandler(
                 QualifiedName = item.QualifiedName,
                 Description = item.Description,
                 Path = item.Path,
+                Directory = item.Directory,
                 Content = item.Content,
                 Truncated = item.Truncated,
                 // The gateway (v0.1.16, ADR 0040) notifies per agent: each batch belongs to ONE agent and
@@ -143,8 +144,8 @@ public sealed class ContextDiscoveryBatchHandler(
     }
 
     /// <summary>
-    /// SC6: per session, every tiered conversation on it indexes the skills new to it, and each finder's conversation
-    /// is told, one notice per skill. Best-effort like every discovery: a failure is logged and swallowed.
+    /// SC6: per session, every tiered conversation on it indexes the skills new to it, and each finder is told of the
+    /// skills it found, one notice per skill. Best-effort like every discovery: a failure is logged and swallowed.
     /// </summary>
     private async Task AnnounceSkillsInOrderAsync(
         IReadOnlyList<ContextDiscoveryPayload> skills,
@@ -153,11 +154,11 @@ public sealed class ContextDiscoveryBatchHandler(
     {
         foreach (var session in skills.GroupBy(p => p.SessionId, StringComparer.Ordinal))
         {
-            string?[] finders = [.. session.Select(p => p.AgentId).Distinct(StringComparer.Ordinal)];
+            ContextDiscoveryPayload[] found = [.. session];
             try
             {
                 _ = await contextInjector
-                    .AnnounceSkillsAsync(session.Key, finders, cancellationToken)
+                    .AnnounceSkillsAsync(session.Key, found, cancellationToken)
                     .ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -169,7 +170,7 @@ public sealed class ContextDiscoveryBatchHandler(
                 logger.LogWarning(
                     ex,
                     "ContextDiscovery skills: announcing to finders {AgentIds} on session {SessionId} failed.",
-                    finders,
+                    found.Select(p => p.AgentId).Distinct(StringComparer.Ordinal),
                     session.Key
                 );
             }

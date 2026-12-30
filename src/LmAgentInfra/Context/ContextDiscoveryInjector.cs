@@ -86,26 +86,38 @@ public sealed class ContextDiscoveryInjector
     }
 
     /// <summary>
-    /// SC6: workspace skills the sandbox found on <paramref name="sessionId"/> for the agents in
-    /// <paramref name="agentIds"/>. The gateway keeps one skill registry per session, so every tiered conversation
-    /// bound to the session takes the skills new to its catalog (searchable at once; tools[] and the view stay as they
-    /// are until a compaction, whose PATCH then names them). Only a finder's conversation is told: its first finder
-    /// gets one notice per new skill. Returns the notices delivered.
+    /// SC6: workspace skills the sandbox found on <paramref name="sessionId"/>, one payload per (finder, skill). The
+    /// gateway keeps one skill registry per session, so every tiered conversation bound to the session takes the skills
+    /// new to its catalog (searchable at once; tools[] and the view stay as they are until a compaction, whose PATCH
+    /// then names them). Each finder is told of the skills IT found, one notice per skill, keyed by the payload's
+    /// directory: not by what this refresh added, which another conversation's refresh or this conversation's own build
+    /// may already have indexed. The gateway reports a skill to an agent once (ADR 0040), so a finder hears of each skill
+    /// once. Returns the notices delivered.
     /// </summary>
-    public async Task<int> AnnounceSkillsAsync(string? sessionId, IReadOnlyList<string?> agentIds, CancellationToken ct)
+    public async Task<int> AnnounceSkillsAsync(
+        string? sessionId,
+        IReadOnlyList<ContextDiscoveryPayload> skills,
+        CancellationToken ct
+    )
     {
-        ArgumentNullException.ThrowIfNull(agentIds);
+        ArgumentNullException.ThrowIfNull(skills);
         ct.ThrowIfCancellationRequested();
         if (string.IsNullOrWhiteSpace(sessionId))
         {
-            LogNoSkillNotice(sessionId, null, string.Join(',', agentIds), "the batch names no session");
+            LogNoSkillNotice(
+                sessionId,
+                null,
+                string.Join(',', skills.Select(s => s.AgentId)),
+                "the batch names no session"
+            );
             return 0;
         }
 
-        // Each finder's root conversation, first finder first: that one hears of the skills.
-        var finders = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var agentId in agentIds)
+        // Each finder's root conversation, and the catalog key of every skill a finder in it found.
+        var found = new Dictionary<string, List<(string Finder, string Key)>>(StringComparer.Ordinal);
+        foreach (var skill in skills)
         {
+            var agentId = skill.AgentId;
             if (string.IsNullOrWhiteSpace(agentId))
             {
                 // The agent row's reason for the same finder (ContextDiscoveryBatchHandler).
@@ -119,19 +131,28 @@ public sealed class ContextDiscoveryInjector
             {
                 LogNoSkillNotice(sessionId, null, agentId, "the finder has no root thread on the session");
             }
+            else if (string.IsNullOrWhiteSpace(skill.Directory))
+            {
+                LogNoSkillNotice(sessionId, rootThreadId, agentId, "the discovery names no skill directory");
+            }
             else
             {
-                _ = finders.TryAdd(rootThreadId, agentId);
+                if (!found.TryGetValue(rootThreadId, out var finds))
+                {
+                    found[rootThreadId] = finds = [];
+                }
+
+                finds.Add((agentId, CapabilityCatalog.SkillKeyPrefix + skill.Directory.TrimEnd('/')));
             }
         }
 
         var delivered = 0;
         foreach (var threadId in _registry.GetBoundThreads(sessionId))
         {
-            var finder = finders.GetValueOrDefault(threadId);
+            var finds = found.GetValueOrDefault(threadId);
             if (_pool.GetCapabilityTiers(threadId) is not { IsActive: true } tiers)
             {
-                if (finder is not null)
+                foreach (var (finder, _) in finds ?? [])
                 {
                     LogNoSkillNotice(sessionId, threadId, finder, "the finder's conversation is not tiered");
                 }
@@ -140,7 +161,7 @@ public sealed class ContextDiscoveryInjector
             }
 
             var added = await tiers.RefreshSkillsAfterDiscoveryAsync(ct).ConfigureAwait(false);
-            if (finder is null)
+            if (finds is null)
             {
                 if (added.Count > 0)
                 {
@@ -150,8 +171,14 @@ public sealed class ContextDiscoveryInjector
                 continue;
             }
 
-            foreach (var skill in added)
+            foreach (var (finder, key) in finds)
             {
+                if (tiers.FindSkill(key) is not { } skill)
+                {
+                    LogNoSkillNotice(sessionId, threadId, finder, "the conversation's catalog lacks the skill");
+                    continue;
+                }
+
                 delivered += await AnnounceAsync(
                         sessionId,
                         threadId,

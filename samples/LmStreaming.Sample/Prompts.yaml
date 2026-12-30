@@ -411,8 +411,9 @@ chatModes:
     # clones it) is announced to the agent that found it; untiered, the notice is dropped. Every
     # agent starts with every skill listed, as before tiers (skill:* also reaches repo skills,
     # which no plugin selector does). At a compaction the list shrinks to the pinned skills plus
-    # those the agent used; the rest stay loadable by name and findable with SearchSkills. Pinned:
-    # the 7 skills behind 89% of skill loads across 60 reviews (2026-12-30).
+    # those the agent used; the rest stay loadable by name and findable with search: SearchSkills
+    # when the session offers it, else SearchSkill. Pinned: the 7 skills behind 89% of skill
+    # loads across 60 reviews (2026-12-30).
     tiers:
       loaded: ["skill:*"]
       pinned: &codeReviewDaemonPinnedSkills

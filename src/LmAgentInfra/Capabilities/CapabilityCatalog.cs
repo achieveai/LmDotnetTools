@@ -469,11 +469,15 @@ public sealed partial class CapabilityCatalog : IDisposable
     /// agent's plugin name alone does not count); a real plugin with nothing of this kind loads nothing and is not
     /// an issue.</item>
     /// </list>
-    /// A selector that resolves to nothing goes to <paramref name="issues"/> and loads nothing. Any other
-    /// kind is <see cref="SelectorProblem.Malformed"/>.
+    /// A named selector that matches no item or more than one, or a plugin selector naming no plugin, goes to
+    /// <paramref name="issues"/> and loads nothing. A <c>&lt;kind&gt;:*</c> is never an issue: it loads every item
+    /// of its kind, which may be none. Any other kind is <see cref="SelectorProblem.Malformed"/>.
     /// </summary>
     /// <param name="selectors">The selectors, in config order.</param>
-    /// <param name="issues">Receives one issue per selector that loads nothing.</param>
+    /// <param name="issues">
+    /// Receives one issue per malformed selector, named selector that matches no item or more than one, and plugin
+    /// selector naming no plugin. Never one for a <c>&lt;kind&gt;:*</c>.
+    /// </param>
     /// <param name="kind">The kind to resolve for.</param>
     public IReadOnlyList<string> ResolveSelectors(
         IEnumerable<string> selectors,

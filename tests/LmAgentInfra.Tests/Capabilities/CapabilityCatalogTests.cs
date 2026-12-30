@@ -1,4 +1,5 @@
 using AchieveAi.LmDotnetTools.LmAgentInfra.Capabilities;
+using AchieveAi.LmDotnetTools.LmCore.Core;
 using AchieveAi.LmDotnetTools.LmMultiTurn.SubAgents;
 using AchieveAi.LmDotnetTools.Sandbox;
 
@@ -602,6 +603,35 @@ public class CapabilityCatalogTests
         Resolve(catalog, CapabilityCatalog.AgentKind, ["agent:*"])
             .Keys.Should()
             .Equal("agent:debugging:logging-review");
+    }
+
+    // `tool:*` returns every tool in catalog order, not name order, and nothing of another kind. A wildcard whose
+    // kind has no item loads nothing and is not an issue.
+    [Fact]
+    public void ResolveSelectors_ToolWildcard_EveryToolInCatalogOrder_OtherKindsExcluded_NoneIsNoIssue()
+    {
+        var tools = CapabilityCatalog.FromTools([
+            new FunctionContract { Name = "Bash", Description = "Runs a command." },
+            new FunctionContract { Name = "Grep", Description = "Searches files." },
+            new FunctionContract { Name = "Read", Description = "Reads a file." },
+        ]);
+        using var catalog = CapabilityCatalog.Build([
+            tools[2],
+            Pdf,
+            tools[0],
+            Agent("debugging:logging-review", "Reviews logging."),
+            tools[1],
+        ]);
+
+        var (keys, issues) = Resolve(catalog, CapabilityCatalog.ToolKind, ["tool:*"]);
+
+        keys.Should().Equal("tool:Read", "tool:Bash", "tool:Grep");
+        issues.Should().BeEmpty();
+
+        using var noTools = CapabilityCatalog.Build([Pdf, Agent("debugging:logging-review", "Reviews logging.")]);
+        var (noKeys, noIssues) = Resolve(noTools, CapabilityCatalog.ToolKind, ["tool:*"]);
+        noKeys.Should().BeEmpty();
+        noIssues.Should().BeEmpty("a wildcard is never an issue, even when its kind has no item");
     }
 
     // F-017: a plugin selector names a marketplace + plugin pair, and is Unknown only when no item of any kind

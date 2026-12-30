@@ -30,6 +30,14 @@ public sealed record ContextDiscoveryPayload
     public string? Path { get; init; }
 
     /// <summary>
+    /// A discovered skill's sandbox directory, with a trailing slash: the path the gateway's skill catalog lists it
+    /// under (<c>skill:&lt;directory&gt;</c> without the slash is its catalog key). Skills only; they carry no
+    /// <see cref="Path"/>.
+    /// </summary>
+    [JsonPropertyName("directory")]
+    public string? Directory { get; init; }
+
+    /// <summary>
     /// Body of a discovered context file (CLAUDE.md / AGENTS.md). Sent by the gateway only for
     /// <c>kind == "context_file"</c> deliveries; the sub-agent path resolves the markdown by
     /// reading it from the workspace host directory instead and ignores this field.

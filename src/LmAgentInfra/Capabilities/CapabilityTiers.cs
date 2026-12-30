@@ -466,7 +466,26 @@ public sealed class CapabilityTiers : IDisposable, IAsyncDisposable
     }
 
     /// <summary>
-    /// The notice a conversation's agent gets for a skill <see cref="RefreshSkillsAfterDiscoveryAsync"/> added: the
+    /// The skill keyed <paramref name="key"/> (<c>skill:&lt;path&gt;</c>) in this conversation's catalog; null while
+    /// inert, before the first commit, or when the catalog lacks it.
+    /// </summary>
+    public CapabilityItem? FindSkill(string key)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        lock (_catalogSwap)
+        {
+            return
+                _active
+                && _catalog is { } catalog
+                && catalog.TryGet(key, out var item)
+                && item.Kind == CapabilityCatalog.SkillKind
+                ? item
+                : null;
+        }
+    }
+
+    /// <summary>
+    /// The notice an agent gets for a skill it found (<see cref="FindSkill"/>): the
     /// kind, the key, how to load it and the first sentence of its description.
     /// </summary>
     public static string SkillNotice(CapabilityItem skill)

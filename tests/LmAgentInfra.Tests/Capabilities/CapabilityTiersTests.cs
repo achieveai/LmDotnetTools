@@ -1038,6 +1038,53 @@ public class CapabilityTiersTests
         gw.ListedNames(childId).Should().Equal("alpha:p", "beta:d");
     }
 
+    // The shipped review mode's shape (SystemChatModesTests pins Prompts.yaml to it): `skill:*` loaded and the same
+    // pins for the root and each sub-agent. Both start listing every skill. At its own checkpoint each lists its pins
+    // plus what it used; a skill it no longer lists is still searchable, marked available, and PATCHed available, so
+    // it loads by name.
+    [Fact]
+    public async Task ReviewModeShape_RootAndChild_ListEverySkill_ThenPinnedPlusUsedAfterTheirCheckpoints()
+    {
+        string[] every =
+        [
+            .. FakeSkillGateway.DefaultSkills.Select(s => $"{s.Plugin}:{s.Skill}").Order(StringComparer.Ordinal),
+        ];
+        var child = SubAgentThreadIds.For(T, "agent-1");
+        var childId = SandboxSubAgentIdentity.ForSubAgent(T, "agent-1");
+        var store = await StoreAsync(T);
+        var gw = new FakeSkillGateway();
+        using var tiers = new CapabilityTiers(T, store, NullLogger.Instance);
+        (await BuildAsync(tiers, new TierSettings(["skill:*"], [PinP], ["skill:*"], [PinP]), gw, T)).Should().BeTrue();
+        var childTools = await SpawnAsync(tiers, gw, "agent-1");
+
+        gw.ListedNames(T).Should().Equal(every);
+        gw.ListedNames(childId).Should().Equal(every);
+        ChildSkillDescription(childTools).Should().Be(FakeSkillGateway.SkillText(every));
+
+        (await tiers.OnCheckpointActivatedAsync(Activation(child, 9, 8, SkillCall(3, "beta:d")), default))
+            .Should()
+            .BeTrue();
+        (await tiers.OnCheckpointActivatedAsync(Activation(T, 9, 8, SkillCall(3, "beta:c")), default))
+            .Should()
+            .BeTrue();
+
+        gw.ListedNames(T).Should().Equal("alpha:p", "beta:c");
+        gw.ListedNames(childId).Should().Equal("alpha:p", "beta:d");
+        ChildSkillDescription(childTools).Should().Be(FakeSkillGateway.SkillText(["alpha:p", "beta:d"]));
+        var marks = await ChildSearchMarksAsync(childTools);
+        marks["alpha:p"].Should().Be("loaded", "pinned");
+        marks["beta:d"].Should().Be("loaded", "used");
+        marks["alpha:a"].Should().Be("available", "unused: dropped from the list, still found by search");
+        gw.Patches.Last(p => p.AgentId == childId)
+            .Set[FakeSkillGateway.PathOf("alpha", "a")]
+            .Should()
+            .Be(SandboxSkillTier.Available, "an omitted skill stays loadable by name");
+        gw.Patches.Last(p => p.AgentId == T)
+            .Set[FakeSkillGateway.PathOf("alpha", "a")]
+            .Should()
+            .Be(SandboxSkillTier.Available);
+    }
+
     // F8: each agent has its own gate. A root rotation held inside its PATCH does not hold up a sub-agent's
     // spawn, and a second root rotation waits for the first instead of interleaving with it.
     [Fact]

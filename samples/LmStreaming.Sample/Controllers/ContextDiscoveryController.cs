@@ -144,8 +144,7 @@ public sealed record ContextDiscoveryEnvelope
 /// <summary>
 /// One discovered item inside a <see cref="ContextDiscoveryEnvelope"/>, discriminated by
 /// <see cref="Kind"/>. Only the fields the app acts on are bound here; the gateway's richer
-/// per-kind fields (<c>frontmatter</c>/<c>prompt</c>/<c>directory</c>/<c>plugin</c>/…) are
-/// tolerated and ignored.
+/// per-kind fields (<c>frontmatter</c>/<c>prompt</c>/<c>plugin</c>/…) are tolerated and ignored.
 /// </summary>
 public sealed record ContextDiscoveryItem
 {
@@ -163,6 +162,11 @@ public sealed record ContextDiscoveryItem
 
     [JsonPropertyName("path")]
     public string? Path { get; init; }
+
+    /// <summary>A skill's sandbox directory (<c>kind == "skill"</c>, with a trailing slash): the path the
+    /// gateway's skill catalog lists it under. A skill item carries no <c>path</c>.</summary>
+    [JsonPropertyName("directory")]
+    public string? Directory { get; init; }
 
     /// <summary>Body of a discovered context file (CLAUDE.md / AGENTS.md). Present for
     /// <c>kind == "context_file"</c> items; other kinds resolve their content elsewhere.</summary>

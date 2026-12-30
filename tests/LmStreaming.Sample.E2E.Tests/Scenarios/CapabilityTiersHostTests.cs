@@ -90,6 +90,20 @@ public sealed class CapabilityTiersHostTests : IClassFixture<CapabilityTiersHost
     private const string DemoSkillDescription = "Use when the sixth scenario needs a demo. It shows discovery.";
     private const string DemoAgentDescription = "Runs the sixth scenario demo. It reports what it found.";
 
+    /// <summary>A user message that makes the root call <c>Skill(beta:c)</c> and spawn one <see cref="WorkerTemplate"/>, in one turn.</summary>
+    private const string UseAndSpawnPrefix = "use-skill-beta-and-spawn-a-worker ";
+
+    /// <summary>
+    /// A user message that makes the root search for <c>code-reviewer:deep-review</c> and load it, in one turn.
+    /// </summary>
+    private const string SearchOmittedPrefix = "find-and-load-the-deep-review ";
+
+    /// <summary>A user message that makes the root spawn one <see cref="WorkerTemplate"/> told <see cref="ChildReadPrefix"/>.</summary>
+    private const string SpawnReaderPrefix = "spawn-a-reading-reviewer ";
+
+    /// <summary>A sub-agent prompt that makes the sub-agent read once where the demo skill lives.</summary>
+    private const string ChildReadPrefix = "child-reads-the-review-notes ";
+
     /// <summary>SC2: a user message that makes a tool-tiered root run <see cref="AvailableTool"/> through <c>ExecuteTool</c>.</summary>
     private const string ExecuteAvailablePrefix = "run-an-available-tool ";
 
@@ -301,6 +315,165 @@ public sealed class CapabilityTiersHostTests : IClassFixture<CapabilityTiersHost
         var notices = TextsOf(run.Requests[^1].MessagesJson);
         notices.Sum(t => Occurrences(t, SkillLabel)).Should().Be(1, "one notice for the skill");
         string.Join('\n', notices).Should().Contain("Skill(skill=\"s6-demo\")");
+    }
+
+    /// <summary>
+    /// Two review roots share one workspace, so one gateway session. The first one's read indexes the skill into
+    /// both catalogs, quietly for the other. The other's own read still gets it its notice: notices follow the
+    /// finder, not what its catalog lacked when the batch arrived.
+    /// </summary>
+    [Fact]
+    public async Task BuiltInReviewMode_TwoRootsOnOneWorkspace_EachFinderGetsOneNotice_ThoughTheFirstReadIndexedItForBoth()
+    {
+        const string SkillLabel = "label=\"skill:" + DemoSkillPath + "\"";
+        const string Mode = SystemChatModes.CodeReviewDaemonModeId;
+        var workspaceId = await _host.CreateWorkspaceAsync();
+        var first = await _host.ProvisionAsync(Mode, workspaceId);
+        var second = await _host.ProvisionAsync(Mode, workspaceId);
+        await using var firstClient = new WebSocketTestClient(await _host.ConnectAsync(first, Mode));
+        await using var secondClient = new WebSocketTestClient(await _host.ConnectAsync(second, Mode));
+        // Both are built before either read, so neither catalog lists the skill yet.
+        await TakeTurnAsync(firstClient, "plain " + first);
+        await TakeTurnAsync(secondClient, "plain " + second);
+        var session = _host.SessionOf(first);
+        _host.SessionOf(second).Should().Be(session, "guard: one workspace, one gateway session");
+        _host.ReportCapabilitiesOn(session);
+
+        var firstNotices = await SkillNoticesAfterAReadAsync(firstClient, "first", SkillLabel);
+        var secondNotices = await SkillNoticesAfterAReadAsync(secondClient, "second", SkillLabel);
+
+        firstNotices.Should().Be(1);
+        secondNotices.Should().Be(1, "its own read found the skill, though the first read had indexed it already");
+    }
+
+    /// <summary>
+    /// The shipped review mode's Skill listings. The root and its sub-agent start listing every skill. After the
+    /// root's checkpoint it lists the skill it pins (<c>code-reviewer:pr-review</c>) plus the one it used
+    /// (<c>beta:c</c>); an unused one (<c>code-reviewer:deep-review</c>) is PATCHed available, found by
+    /// <c>SearchSkill</c> and loads by name. A sub-agent's own checkpoint is not reachable here (a host compacts
+    /// only a root on request); <c>CapabilityTiersTests</c> covers it with this mode's shape.
+    /// </summary>
+    [Fact]
+    public async Task BuiltInReviewMode_RootAndChildListEverySkill_AfterACheckpointPinnedPlusUsed_UnusedStillFoundAndLoaded()
+    {
+        const string Mode = SystemChatModes.CodeReviewDaemonModeId;
+        string[] every = ["alpha:a", "alpha:p", "beta:c", "code-reviewer:deep-review", "code-reviewer:pr-review"];
+        string threadId;
+        LlmRequest first;
+        var before = _host.Llm.Count;
+        _host.Gateway.ServeReviewSkillsToNewSessions(true);
+        try
+        {
+            threadId = await _host.ProvisionAsync(Mode);
+            first = await TurnAsync(threadId, UseAndSpawnPrefix + threadId, Mode);
+        }
+        finally
+        {
+            _host.Gateway.ServeReviewSkillsToNewSessions(false);
+        }
+
+        DescriptionOf(first, "Skill")
+            .Should()
+            .Be(SandboxToolsProvider.SkillListing(every), "the root lists every skill");
+        var session = _host.SessionOf(threadId);
+        var childPatch = _host
+            .Gateway.Patches.Where(p =>
+                p.SessionId == session && SandboxSubAgentIdentity.TryGetSubAgentId(p.AgentId, threadId, out _)
+            )
+            .Should()
+            .ContainSingle("the child is its own gateway agent")
+            .Subject;
+        _host.Gateway.IncludedNames(childPatch).Should().Equal(every);
+        var child = _host
+            .Llm.Skip(before)
+            .Should()
+            .ContainSingle(r => r.SystemPrompt.Contains(WorkerPrompt, StringComparison.Ordinal))
+            .Subject;
+        DescriptionOf(child, "Skill").Should().Be(SandboxToolsProvider.SkillListing(every), "so does the child");
+
+        _host.ModelGate.AnswerRequestsContaining([SummaryMarker, UseAndSpawnPrefix + threadId], SummaryJson);
+        try
+        {
+            using var accepted = await _host.RequestCompactionAsync(threadId);
+            accepted.StatusCode.Should().Be(HttpStatusCode.Accepted);
+
+            // The compaction runs on the loop's own task, so this turn starts after it ends.
+            await using var client = new WebSocketTestClient(await _host.ConnectAsync(threadId, Mode));
+            before = _host.Llm.Count;
+            await TakeTurnAsync(client, SearchOmittedPrefix + threadId);
+            var requests = _host.RootRequestsSince(before).ToList();
+            requests.Should().HaveCount(2, "guard: the search and the load, then one answer");
+
+            _host.Logs.Count("Capabilities rotated", "ThreadId", threadId).Should().Be(1);
+            var rotation = _host.Gateway.Patches.Last(p => p.AgentId == threadId);
+            _host.Gateway.IncludedNames(rotation).Should().Equal("beta:c", "code-reviewer:pr-review");
+            using (var body = JsonDocument.Parse(rotation.Body))
+            {
+                body.RootElement.GetProperty("set")
+                    .GetProperty("/marketplaces/mk/code-reviewer/skills/deep-review")
+                    .GetString()
+                    .Should()
+                    .Be("available", "an unused skill leaves the list but stays loadable by name");
+            }
+
+            DescriptionOf(requests[0], "Skill")
+                .Should()
+                .Be(SandboxToolsProvider.SkillListing("beta:c", "code-reviewer:pr-review"), "pinned plus used");
+            var results = string.Join('\n', TextsOf(requests[^1].MessagesJson));
+            results.Should().Contain("code-reviewer:deep-review (plugin: code-reviewer) [available]");
+            results.Should().Contain("Skill ok", "the sandbox loaded the unused skill by name");
+            _host
+                .Mcp.Calls.Where(c => c.SessionId == session && c.Method == "tools/call" && c.ToolName == "Skill")
+                .Select(c => c.AgentId)
+                .Should()
+                .Equal([threadId, threadId], "the root loaded beta:c, then the unused skill, each as itself");
+        }
+        finally
+        {
+            _host.ModelGate.AnswerRequestsContaining(null);
+        }
+    }
+
+    /// <summary>
+    /// A review sub-agent's read finds a skill: the notice goes to that sub-agent, once, and never to the root.
+    /// </summary>
+    [Fact]
+    public async Task BuiltInReviewMode_ChildsReadFindsASkill_NoticeOnThatChildOnly()
+    {
+        const string SkillLabel = "label=\"skill:" + DemoSkillPath + "\"";
+        const string Mode = SystemChatModes.CodeReviewDaemonModeId;
+        var threadId = await _host.ProvisionAsync(Mode);
+        await using var client = new WebSocketTestClient(await _host.ConnectAsync(threadId, Mode));
+        await TakeTurnAsync(client, "plain " + threadId);
+        var session = _host.SessionOf(threadId);
+        _host.ReportCapabilitiesOn(session);
+
+        var before = _host.Llm.Count;
+        await TakeTurnAsync(client, SpawnReaderPrefix + threadId);
+        await TakeTurnAsync(client, "plain after the spawn " + threadId);
+
+        var read = _host
+            .Mcp.Calls.Should()
+            .ContainSingle(c => c.SessionId == session && c.Method == "tools/call" && c.ToolName == "Read")
+            .Subject;
+        SandboxSubAgentIdentity
+            .TryGetSubAgentId(read.AgentId, threadId, out _)
+            .Should()
+            .BeTrue("guard: the child read as its own gateway agent");
+        var childRequests = _host
+            .Llm.Skip(before)
+            .Where(r => r.SystemPrompt.Contains(WorkerPrompt, StringComparison.Ordinal))
+            .ToList();
+        childRequests.Should().HaveCount(2, "guard: the child's read, then its answer");
+        TextsOf(childRequests[^1].MessagesJson)
+            .Sum(t => Occurrences(t, SkillLabel))
+            .Should()
+            .Be(1, "one notice, on the child that found the skill");
+        _host
+            .RootRequestsSince(before)
+            .Should()
+            .NotBeEmpty("guard: the root's requests were seen")
+            .And.AllSatisfy(r => TextsOf(r.MessagesJson).Sum(t => Occurrences(t, SkillLabel)).Should().Be(0));
     }
 
     /// <summary>
@@ -1124,6 +1297,34 @@ public sealed class CapabilityTiersHostTests : IClassFixture<CapabilityTiersHost
         return new CapabilityReadRun(requests, viewBefore, await _host.ViewJsonAsync(threadId));
     }
 
+    /// <summary>
+    /// One turn on an open conversation whose one read finds the demo skill: the skill notices in the turn's last
+    /// root request.
+    /// </summary>
+    private async Task<int> SkillNoticesAfterAReadAsync(WebSocketTestClient client, string tag, string skillLabel)
+    {
+        var before = _host.Llm.Count;
+        await TakeTurnAsync(client, CapabilityReadPrefix + tag);
+        var requests = _host.RootRequestsSince(before).ToList();
+        requests.Should().HaveCount(2, "guard: one read, then one answer");
+        return TextsOf(requests[^1].MessagesJson).Sum(t => Occurrences(t, skillLabel));
+    }
+
+    /// <summary>Whether the request's last message is the user's text and holds <paramref name="prefix"/>.</summary>
+    private static bool LastMessageIsUserText(ScriptedRequestContext ctx, string prefix)
+    {
+        if (!ctx.RequestBody.TryGetProperty("messages", out var messages) || messages.GetArrayLength() == 0)
+        {
+            return false;
+        }
+
+        var last = messages[messages.GetArrayLength() - 1];
+        var raw = last.GetRawText();
+        return last.GetProperty("role").GetString() == "user"
+            && raw.Contains(prefix, StringComparison.Ordinal)
+            && !raw.Contains("\"tool_result\"", StringComparison.Ordinal);
+    }
+
     /// <summary>Every string in a request's messages JSON (texts, tool results), in order.</summary>
     private static IReadOnlyList<string> TextsOf(string messagesJson)
     {
@@ -1387,7 +1588,10 @@ public sealed class CapabilityTiersHostTests : IClassFixture<CapabilityTiersHost
                         !ctx.HasToolResult
                         && (ctx.LatestUserMessage?.Contains(CapabilityReadPrefix, StringComparison.Ordinal) ?? false)
                 )
-                // One turn per ReadWhereCapabilitiesLiveAsync in the class: SC6's two, then the review mode's.
+                // One turn per capability read in the class: SC6's two, the review mode's, then the two review
+                // roots sharing a workspace.
+                .Turn(t => t.ToolCall("Read", new { file_path = ReadPath }))
+                .Turn(t => t.ToolCall("Read", new { file_path = ReadPath }))
                 .Turn(t => t.ToolCall("Read", new { file_path = ReadPath }))
                 .Turn(t => t.ToolCall("Read", new { file_path = ReadPath }))
                 .Turn(t => t.ToolCall("Read", new { file_path = ReadPath }))
@@ -1408,6 +1612,8 @@ public sealed class CapabilityTiersHostTests : IClassFixture<CapabilityTiersHost
                         !ctx.HasToolResult
                         && (ctx.LatestUserMessage?.Contains(SkillUsePrefix, StringComparison.Ordinal) ?? false)
                 )
+                // One turn per use in the class: SC6's bystander's, then the tiered rotation's.
+                .Turn(t => t.ToolCall("Skill", new { skill = "beta:c" }))
                 .Turn(t => t.ToolCall("Skill", new { skill = "beta:c" }))
                 .ForRole(
                     "spawn",
@@ -1534,6 +1740,60 @@ public sealed class CapabilityTiersHostTests : IClassFixture<CapabilityTiersHost
                         new { tool = RemoteTool, arguments = new { query = "order-7" } }
                     )
                 )
+                // A request counts any tool result in its history, so a later turn's role reads the last message.
+                .ForRole(
+                    "use-and-spawn",
+                    ctx =>
+                        !ctx.HasToolResult
+                        && (ctx.LatestUserMessage?.Contains(UseAndSpawnPrefix, StringComparison.Ordinal) ?? false)
+                )
+                .Turn(t =>
+                    t.ToolCalls(
+                        ("Skill", new { skill = "beta:c" }),
+                        (
+                            "Agent",
+                            new
+                            {
+                                subagent_type = WorkerTemplate,
+                                prompt = "check your skills",
+                                role = "tiers worker",
+                                description = "Checks which skills it lists.",
+                            }
+                        )
+                    )
+                )
+                .ForRole("search-omitted", ctx => LastMessageIsUserText(ctx, SearchOmittedPrefix))
+                .Turn(t =>
+                    t.ToolCalls(
+                        (CapabilityTiers.SearchSkillToolName, new { query = "deep review" }),
+                        ("Skill", new { skill = "code-reviewer:deep-review" })
+                    )
+                )
+                .ForRole(
+                    "spawn-reader",
+                    ctx =>
+                        !ctx.HasToolResult
+                        && (ctx.LatestUserMessage?.Contains(SpawnReaderPrefix, StringComparison.Ordinal) ?? false)
+                )
+                .Turn(t =>
+                    t.ToolCall(
+                        "Agent",
+                        new
+                        {
+                            subagent_type = WorkerTemplate,
+                            prompt = ChildReadPrefix + "read the notes",
+                            role = "reading reviewer",
+                            description = "Reads the review notes.",
+                        }
+                    )
+                )
+                .ForRole(
+                    "child-read",
+                    ctx =>
+                        !ctx.HasToolResult
+                        && (ctx.LatestUserMessage?.Contains(ChildReadPrefix, StringComparison.Ordinal) ?? false)
+                )
+                .Turn(t => t.ToolCall("Read", new { file_path = ReadPath }))
                 .Build();
             ModelGate = new LlmGate(responder.AsAnthropicHandler());
 
@@ -1853,12 +2113,13 @@ public sealed class CapabilityTiersHostTests : IClassFixture<CapabilityTiersHost
                         AgentId = read.AgentId ?? "",
                         Discoveries =
                         [
+                            // As the gateway does, a skill is named by its directory, with a trailing slash.
                             new ContextDiscoveryItem
                             {
                                 Kind = "skill",
                                 Name = "s6-demo",
                                 Description = DemoSkillDescription,
-                                Path = DemoSkillPath + "/SKILL.md",
+                                Directory = DemoSkillPath + "/",
                             },
                             new ContextDiscoveryItem
                             {
@@ -1927,8 +2188,9 @@ public sealed class CapabilityTiersHostTests : IClassFixture<CapabilityTiersHost
 
     /// <summary>
     /// The gateway's lifecycle, env and skills surface. Every create mints a new session; the skills routes
-    /// answer one fixed catalog (marketplace <c>mk</c>: <c>alpha:a</c>, <c>alpha:p</c>, <c>beta:c</c>) for the
-    /// agent asked about and record each PATCH. Unmodelled routes fail closed.
+    /// answer one fixed catalog (marketplace <c>mk</c>: <c>alpha:a</c>, <c>alpha:p</c>, <c>beta:c</c>, plus the
+    /// <c>code-reviewer</c> plugin on a session created while <see cref="ServeReviewSkillsToNewSessions"/> is on) for
+    /// the agent asked about and record each PATCH. Unmodelled routes fail closed.
     /// </summary>
     public sealed class FakeGateway : HttpMessageHandler
     {
@@ -1943,6 +2205,20 @@ public sealed class CapabilityTiersHostTests : IClassFixture<CapabilityTiersHost
         private readonly Dictionary<string, string> _mcpServers = new(StringComparer.Ordinal);
         private readonly Dictionary<string, int> _mcpServerFetches = new(StringComparer.Ordinal);
         private string? _mcpServersForNewSessions;
+        private readonly HashSet<string> _reviewSkillSessions = new(StringComparer.Ordinal);
+        private bool _reviewSkillsForNewSessions;
+
+        /// <summary>
+        /// While on, each session created also lists plugin <c>code-reviewer</c> in <c>mk</c>: <c>pr-review</c>,
+        /// which the shipped review mode pins, and <c>deep-review</c>, which it does not.
+        /// </summary>
+        public void ServeReviewSkillsToNewSessions(bool on)
+        {
+            lock (_gate)
+            {
+                _reviewSkillsForNewSessions = on;
+            }
+        }
 
         /// <summary>
         /// SC7: each session created from now on lists the plugin MCP servers <paramref name="rowsJson"/> (a JSON
@@ -2094,6 +2370,11 @@ public sealed class CapabilityTiersHostTests : IClassFixture<CapabilityTiersHost
                         _mcpServers[created] = rows;
                     }
 
+                    if (_reviewSkillsForNewSessions)
+                    {
+                        _ = _reviewSkillSessions.Add(created);
+                    }
+
                     return SessionResponse(created);
                 }
 
@@ -2132,7 +2413,15 @@ public sealed class CapabilityTiersHostTests : IClassFixture<CapabilityTiersHost
                             }
                         }
 
-                        return Json(Catalog(session, agent, patch, _workspaceSkills.GetValueOrDefault(session) ?? []));
+                        return Json(
+                            Catalog(
+                                session,
+                                agent,
+                                patch,
+                                _workspaceSkills.GetValueOrDefault(session) ?? [],
+                                _reviewSkillSessions.Contains(session)
+                            )
+                        );
                     }
 
                     if (path.EndsWith(prefix + "/env", StringComparison.Ordinal))
@@ -2200,7 +2489,8 @@ public sealed class CapabilityTiersHostTests : IClassFixture<CapabilityTiersHost
             string sessionId,
             string agentId,
             bool patch,
-            IReadOnlyList<(string Name, string Path, string Description)> workspaceSkills
+            IReadOnlyList<(string Name, string Path, string Description)> workspaceSkills,
+            bool reviewSkills
         )
         {
             static JsonObject Skill(string plugin, string skill) =>
@@ -2223,6 +2513,17 @@ public sealed class CapabilityTiersHostTests : IClassFixture<CapabilityTiersHost
                     ["skills"] = new JsonArray(skills),
                 };
 
+            var plugins = new JsonArray(
+                Plugin("alpha", Skill("alpha", "a"), Skill("alpha", "p")),
+                Plugin("beta", Skill("beta", "c"))
+            );
+            if (reviewSkills)
+            {
+                plugins.Add(
+                    Plugin("code-reviewer", Skill("code-reviewer", "deep-review"), Skill("code-reviewer", "pr-review"))
+                );
+            }
+
             var catalog = new JsonObject
             {
                 ["session_id"] = sessionId,
@@ -2235,16 +2536,7 @@ public sealed class CapabilityTiersHostTests : IClassFixture<CapabilityTiersHost
                     ["unavailable"] = 0,
                     ["loaded"] = 0,
                 },
-                ["marketplaces"] = new JsonArray(
-                    new JsonObject
-                    {
-                        ["alias"] = "mk",
-                        ["plugins"] = new JsonArray(
-                            Plugin("alpha", Skill("alpha", "a"), Skill("alpha", "p")),
-                            Plugin("beta", Skill("beta", "c"))
-                        ),
-                    }
-                ),
+                ["marketplaces"] = new JsonArray(new JsonObject { ["alias"] = "mk", ["plugins"] = plugins }),
                 ["workspace"] = new JsonObject
                 {
                     ["skills"] = new JsonArray([
