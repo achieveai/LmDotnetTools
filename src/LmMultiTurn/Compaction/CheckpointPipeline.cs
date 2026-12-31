@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using AchieveAi.LmDotnetTools.LmCore.Http;
 using AchieveAi.LmDotnetTools.LmCore.Messages;
 using AchieveAi.LmDotnetTools.LmCore.Models;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Persistence;
@@ -41,6 +42,15 @@ internal sealed record CheckpointBuildRequest
 
     /// <summary>Passed to <see cref="CheckpointSummaryRequest.MaxOutputTokens" />.</summary>
     public int? SummaryMaxOutputTokens { get; init; }
+
+    /// <summary>The output limit of the call after a cut-off answer; null keeps <see cref="SummaryMaxOutputTokens" />.</summary>
+    public int? SummaryRetryOutputTokens { get; init; }
+
+    /// <summary>
+    ///     Told what each summary call used, as soon as it is over: a call that failed, or whose checkpoint is rejected
+    ///     or never written, was paid for too.
+    /// </summary>
+    public Action<UsageMessage>? RecordUsage { get; init; }
 
     /// <summary>Passed to <see cref="CheckpointSummaryRequest.RowCharCap" />.</summary>
     public int? SummaryRowCharCap { get; init; }
@@ -146,7 +156,10 @@ internal sealed record CheckpointPipelineOptions
     /// <summary>How the envelope is rendered for the size estimate; must match what the projection dispatches.</summary>
     public CheckpointRenderOptions Render { get; init; } = CheckpointRenderOptions.Default;
 
-    /// <summary>How long one summary call may take; null waits as long as the caller's token allows.</summary>
+    /// <summary>
+    ///     How long one summary call may take; null waits as long as the caller's token allows. A retry with a larger
+    ///     output limit gets proportionally longer.
+    /// </summary>
     public TimeSpan? SummaryTimeout { get; init; }
 
     /// <summary>Summary calls per build: a call that throws, times out or returns nothing is retried until this many were made.</summary>
@@ -233,7 +246,7 @@ internal sealed class CheckpointPipeline(
         var build = Assemble(
             request,
             response.Summary,
-            Stamp(response.Usage, request),
+            response.Usage,
             stopwatch.ElapsedMilliseconds,
             summaryFallback: null
         );
@@ -654,8 +667,10 @@ internal sealed class CheckpointPipeline(
     }
 
     /// <summary>
-    ///     The summary call with its timeout and retries: the first response carrying a summary, or null when
-    ///     every attempt threw, timed out or came back empty. Only the caller's own cancellation propagates.
+    ///     The summary call with its timeout and retries: the first response carrying a summary, its usage stamped, or
+    ///     null when every attempt threw, timed out or came back empty. After an answer that was cut off, the next attempt, if
+    ///     one is left, has more room and time and a note to be brief; a second cut-off ends the pass, since nothing is
+    ///     left to change. Only the caller's own cancellation propagates.
     /// </summary>
     private async Task<CheckpointSummaryResponse?> SummarizeAsync(
         CheckpointSummaryRequest summaryRequest,
@@ -664,26 +679,41 @@ internal sealed class CheckpointPipeline(
     )
     {
         var attempts = Math.Max(1, _options.SummaryAttempts);
+        var timeout = _options.SummaryTimeout;
         for (var attempt = 1; attempt <= attempts; attempt++)
         {
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            if (_options.SummaryTimeout is { } timeout)
+            if (timeout is { } limit)
             {
-                linked.CancelAfter(timeout);
+                linked.CancelAfter(limit);
             }
 
+            UsageMessage? paid = null;
+            var cutOff = false;
             try
             {
                 var call = summarizer.SummarizeAsync(summaryRequest, linked.Token);
                 // WaitAsync bounds a summarizer that ignores its token, too. The wait ends only through the linked
                 // token, so the summarizer always sees the cancel: a separate timer or caller registration could end
                 // it first and dispose the source before it cancels.
-                var response = await (
-                    _options.SummaryTimeout is not null ? call.WaitAsync(linked.Token) : call
-                ).ConfigureAwait(false);
+                var response = await (timeout is not null ? call.WaitAsync(linked.Token) : call).ConfigureAwait(false);
+                paid = Stamp(response?.Usage, request, attempt);
                 if (response?.Summary is not null)
                 {
-                    return response;
+                    if (response.DroppedFields.Count > 0)
+                    {
+                        _options.Logger.LogInformation(
+                            "Checkpoint summary for thread {ThreadId} checkpoint {CheckpointId} was used without the malformed parts of {DroppedFields}",
+                            request.ThreadId,
+                            request.CheckpointId,
+                            string.Join(", ", response.DroppedFields)
+                        );
+                    }
+
+                    return response with
+                    {
+                        Usage = paid,
+                    };
                 }
 
                 _options.Logger.LogWarning(
@@ -703,13 +733,36 @@ internal sealed class CheckpointPipeline(
                     attempts,
                     request.ThreadId,
                     request.CheckpointId,
-                    _options.SummaryTimeout?.TotalMilliseconds
+                    timeout?.TotalMilliseconds
+                );
+            }
+            catch (CheckpointSummaryException ex)
+            {
+                paid = Stamp(ex.Usage, request, attempt);
+                cutOff = ex.Failure == CheckpointSummaryFailures.CutOff;
+                // Sizes only: the reply quotes the rows being summarised.
+                _options.Logger.LogWarning(
+                    "Checkpoint summary attempt {Attempt} of {Attempts} for thread {ThreadId} checkpoint {CheckpointId} was unusable: {SummaryFailure} ({OutputTokens} output tokens of at most {MaxOutputTokens}; {ReplyChars} chars of answer, {ThinkingChars} of thinking)",
+                    attempt,
+                    attempts,
+                    request.ThreadId,
+                    request.CheckpointId,
+                    ex.Failure,
+                    ex.Usage?.Usage.CompletionTokens,
+                    summaryRequest.MaxOutputTokens,
+                    ex.ReplyChars,
+                    ex.ThinkingChars
                 );
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 // The type and status only: a provider's exception message can carry its response body, which
                 // quotes the rows being summarised.
+                if (ex is ProviderResponseFailedException { Usage: { } charged })
+                {
+                    paid = Stamp(new UsageMessage { Usage = charged }, request, attempt);
+                }
+
                 _options.Logger.LogWarning(
                     "Checkpoint summary attempt {Attempt} of {Attempts} for thread {ThreadId} checkpoint {CheckpointId} failed: {ExceptionType} (HTTP {HttpStatus})",
                     attempt,
@@ -720,9 +773,57 @@ internal sealed class CheckpointPipeline(
                     ProviderErrorClassifier.HttpStatusOf(ex)
                 );
             }
+            finally
+            {
+                RecordUsage(paid, request);
+            }
+
+            if (!cutOff)
+            {
+                continue;
+            }
+
+            if (summaryRequest.RetryAfterCutOff)
+            {
+                return null;
+            }
+
+            var room = summaryRequest.MaxOutputTokens;
+            summaryRequest = summaryRequest with
+            {
+                RetryAfterCutOff = true,
+                MaxOutputTokens = request.SummaryRetryOutputTokens ?? room,
+            };
+            if (room > 0 && summaryRequest.MaxOutputTokens > room)
+            {
+                timeout *= (double)summaryRequest.MaxOutputTokens.Value / room.Value;
+            }
         }
 
         return null;
+    }
+
+    /// <summary>Hands a call's usage to the host. A host that throws here loses the figure, never the summary.</summary>
+    private void RecordUsage(UsageMessage? paid, CheckpointBuildRequest request)
+    {
+        if (paid is null)
+        {
+            return;
+        }
+
+        try
+        {
+            request.RecordUsage?.Invoke(paid);
+        }
+        catch (Exception ex)
+        {
+            _options.Logger.LogError(
+                "The usage of a checkpoint summary call for thread {ThreadId} checkpoint {CheckpointId} was not recorded: {ExceptionType}",
+                request.ThreadId,
+                request.CheckpointId,
+                ex.GetType().Name
+            );
+        }
     }
 
     private static CheckpointRunResult Rejected(CheckpointBuildResult build, string reason) =>
@@ -737,18 +838,21 @@ internal sealed class CheckpointPipeline(
         };
 
     /// <summary>
-    ///     Gives the summary pass's usage the ids the usage projection keys on: the thread, the run, and a
-    ///     generation id (<c>{checkpointId}:summary</c> when the provider minted none), so the attempt id
-    ///     <c>{threadId}:{generationId}</c> is what <c>UsageRecordMapper</c> derives for the same message.
+    ///     Gives a summary call's usage the ids the usage projection keys on: the thread, the run, and a
+    ///     generation id (when the provider minted none, <c>{checkpointId}:summary</c>, with the attempt's number from the
+    ///     second one on), so the attempt id <c>{threadId}:{generationId}</c> is what <c>UsageRecordMapper</c> derives for
+    ///     the same message and two calls never share one.
     /// </summary>
-    private static UsageMessage? Stamp(UsageMessage? usage, CheckpointBuildRequest request) =>
+    private static UsageMessage? Stamp(UsageMessage? usage, CheckpointBuildRequest request, int attempt) =>
         usage is null
             ? null
             : usage with
             {
                 ThreadId = usage.ThreadId ?? request.ThreadId,
                 RunId = usage.RunId ?? request.RunId,
-                GenerationId = usage.GenerationId ?? $"{request.CheckpointId}:summary",
+                GenerationId = string.IsNullOrEmpty(usage.GenerationId)
+                    ? request.CheckpointId + ":summary" + (attempt == 1 ? "" : $":{attempt}")
+                    : usage.GenerationId,
                 FromAgent = usage.FromAgent ?? request.FromAgent,
             };
 }

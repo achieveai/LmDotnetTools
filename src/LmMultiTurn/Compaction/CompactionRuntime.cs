@@ -70,7 +70,10 @@ internal sealed record CompactionRuntimeHost
     /// </summary>
     public Func<IReadOnlyList<KeyValuePair<string, long>>> PinSentTools { get; init; } = () => [];
 
-    /// <summary>Records the summary pass's usage under the compaction execution kind.</summary>
+    /// <summary>
+    ///     Records one summary call's usage under the compaction execution kind, as soon as the call is over: whether or
+    ///     not a checkpoint comes of it, the provider was paid.
+    /// </summary>
     public Action<UsageMessage, string, string?>? RecordSummaryUsage { get; init; }
 
     public RunTurnLifecycleFinalizer? Lifecycle { get; init; }
@@ -849,11 +852,17 @@ internal sealed class CompactionRuntime
                         host.DefaultOptions.ModelId,
                         _setup.SummarySystemPrompt
                     )
+                    {
+                        ShapeOptions = _setup.ShapeSummaryOptions,
+                    }
                     : new ProviderCheckpointSummarizer(
                         providerAgent,
                         options.SummaryModelId ?? host.DefaultOptions.ModelId,
                         _setup.SummarySystemPrompt
                     )
+                    {
+                        ShapeOptions = _setup.ShapeSummaryOptions,
+                    }
             );
 
         // A loop without a store has nowhere to append a checkpoint, so it can observe but never compact.
@@ -2731,6 +2740,7 @@ internal sealed class CompactionRuntime
 
         var checkpointId = "cp-" + Guid.NewGuid().ToString("N");
         var summaryModel = Options.SummaryModelId ?? _host.DefaultOptions.ModelId;
+        var summaryWindow = _setup.ResolveWindowTokens?.Invoke(summaryModel);
         var request = new CheckpointBuildRequest
         {
             ThreadId = _host.ThreadId,
@@ -2746,8 +2756,10 @@ internal sealed class CompactionRuntime
             SummaryModelId = summaryModel,
             FromAgent = _host.AgentId,
             SummaryMaxOutputTokens = Options.SummaryMaxOutputTokens,
+            SummaryRetryOutputTokens = Options.SummaryRetryOutputTokens(summaryWindow),
+            RecordUsage = usage => _host.RecordSummaryUsage?.Invoke(usage, checkpointId, summaryModel),
             SummaryRowCharCap = Options.SummaryRowCharCap,
-            SummaryPromptCharBudget = Options.SummaryPromptCharBudget(_setup.ResolveWindowTokens?.Invoke(summaryModel)),
+            SummaryPromptCharBudget = Options.SummaryPromptCharBudget(summaryWindow),
             Focus = manual?.Focus,
             RequestTokensBefore = requestTokens,
             ViewFixedTokens = fixedTokens,
@@ -2822,10 +2834,6 @@ internal sealed class CompactionRuntime
         }
 
         _compactionsThisRun++;
-        if (result.Usage is { } usage)
-        {
-            _host.RecordSummaryUsage?.Invoke(usage, checkpointId, request.SummaryModelId);
-        }
 
         // A fallback checkpoint says the summarizer is still unhealthy: a summary call it just made counts as a
         // failure, and the backoff it earned keeps gating the automatic attempts.

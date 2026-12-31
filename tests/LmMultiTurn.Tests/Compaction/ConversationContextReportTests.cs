@@ -476,7 +476,7 @@ public sealed class ConversationContextReportTests : IAsyncLifetime
         );
         var limit = ConversationContextReportOptions.DefaultInFlightAbandonedAfter;
         var defaults = new CompactionOptions();
-        limit.Should().BeGreaterThan(defaults.SummaryTimeout * defaults.SummaryAttempts);
+        limit.Should().BeGreaterThan(defaults.SummaryTimeout * 3, "a call and its retry with twice the time");
 
         async Task<AgentCompactionStatus> ChildAt(DateTimeOffset now, TimeSpan? abandonedAfter = null) =>
             (

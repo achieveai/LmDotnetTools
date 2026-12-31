@@ -234,7 +234,7 @@ public sealed record ConversationContextReportOptions
     public static TimeSpan InFlightAbandonedAfterFor(CompactionOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
-        return (options.SummaryTimeout * options.SummaryAttempts) + TimeSpan.FromMinutes(1);
+        return options.LongestSummaryPass + TimeSpan.FromMinutes(1);
     }
 }
 

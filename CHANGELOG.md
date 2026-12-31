@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Compaction: a summary that is cut off or badly shaped no longer fails the same way twice, and every summary call is
+  paid for in the ledger.**
+  - *Less thinking.* New `CompactionSetup.ShapeSummaryOptions` lets a host change the options of the summary call, for
+    example to ask for low effort. Thinking counts toward `SummaryMaxOutputTokens`, so a thinking model could use up the
+    whole answer before it wrote the summary.
+  - *A cut-off answer.* The next call gets up to twice `SummaryMaxOutputTokens`, proportionally more time and a note to be
+    brief, instead of the same request again. A second cut-off ends the pass. Other failures are retried unchanged.
+    `ConversationContextReportOptions.DefaultInFlightAbandonedAfter` grows with it, from 5 to 7 minutes.
+  - *A badly shaped answer.* A section or list item of the wrong shape is left out alone
+    (`CheckpointSummaryResponse.DroppedFields`, and a log line that names it). It used to fail the whole summary. An
+    answer without a narrative is now a failed call; it used to make a checkpoint that lost it silently.
+  - *Cost.* Usage is recorded when a call ends, so failed calls, rejected checkpoints, shadow builds and stopped passes
+    now count too. Expect a higher `Compaction` cost than before for the same work: it was missing.
+  - *Reason.* New `CheckpointSummaryException` (an `InvalidOperationException`) says why an answer was unusable
+    (`CheckpointSummaryFailures`) and carries its usage. The log has the reason, token counts and sizes, never the text. A
+    host's own `ICheckpointSummarizer` should throw it to get the same retry and accounting.
+
 - **`MultiTurnAgentLoop`: a host can ask an agent a question as its run ends, out of view, and leave it a note as a
   run starts.**
   - *Run-end check.* `MultiTurnAgentLoop.RunEndCheck` (`RunEndCheckOptions`, an init property) is asked when a turn

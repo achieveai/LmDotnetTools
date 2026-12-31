@@ -315,13 +315,35 @@ public sealed class ProviderCheckpointSummarizerTests
         prompt.Should().Contain("Runs needing a headline: run-1");
     }
 
-    [Fact]
-    public void ParseSummary_ToleratesFencesAndProse_AndMapsEveryField()
-    {
-        var summary = ProviderCheckpointSummarizer.ParseSummary($"Here you go:\n```json\n{Json}\n```\nDone.");
+    private static TextMessage Reply(string text) => new() { Text = text, Role = Role.Assistant };
 
-        summary.Should().NotBeNull();
-        summary!.Instructions.Should().Equal(new QuotedItem { Seq = 1, Quote = "flaky" });
+    private static UsageMessage Spent(int outputTokens, string? incompleteReason = null)
+    {
+        var usage = new Usage { PromptTokens = 10, CompletionTokens = outputTokens };
+        return new UsageMessage
+        {
+            Usage = incompleteReason is null
+                ? usage
+                : usage.SetExtraProperty(Usage.IncompleteReasonExtraProperty, incompleteReason),
+        };
+    }
+
+    private static Task<CheckpointSummaryResponse> SummarizeAsync(int? maxOutputTokens, params IMessage[] reply) =>
+        new ProviderCheckpointSummarizer(new FakeAgent((_, _) => reply)).SummarizeAsync(
+            Request(new ThreadFixture().Human("go")) with
+            {
+                MaxOutputTokens = maxOutputTokens,
+            }
+        );
+
+    [Fact]
+    public async Task SummarizeAsync_ToleratesFencesAndProse_AndMapsEveryField()
+    {
+        var response = await SummarizeAsync(null, Reply($"Here you go:\n```json\n{Json}\n```\nDone."));
+
+        response.DroppedFields.Should().BeEmpty();
+        var summary = response.Summary;
+        summary.Instructions.Should().Equal(new QuotedItem { Seq = 1, Quote = "flaky" });
         summary.Goals.Should().Equal("green");
         summary.Tasks.Should().Equal(new TaskRef { Title = "rerun", Status = "open" });
         summary.Artifacts.Should().Equal(new ArtifactRef { Path = "src/a.cs", OriginSeq = 2 });
@@ -331,12 +353,158 @@ public sealed class ProviderCheckpointSummarizerTests
     }
 
     [Theory]
-    [InlineData("")]
-    [InlineData("no json here")]
-    [InlineData("{not: valid json")]
-    public void ParseSummary_ReturnsNull_WhenThereIsNoObject(string text)
+    [InlineData("", CheckpointSummaryFailures.NoText)]
+    [InlineData("I cannot do that.", CheckpointSummaryFailures.NoJson)]
+    [InlineData("{\"narrative\":\"Did it.\"", CheckpointSummaryFailures.NoJson)]
+    [InlineData("{not: valid json}", CheckpointSummaryFailures.InvalidJson)]
+    [InlineData("{\"goals\":[\"green\"]}", CheckpointSummaryFailures.NoNarrative)]
+    [InlineData("{\"goals\":[\"green\"],\"narrative\":[\"Did it.\"]}", CheckpointSummaryFailures.NoNarrative)]
+    [InlineData("{\"goals\":[\"green\"],\"narrative\":\" \"}", CheckpointSummaryFailures.NoNarrative)]
+    public async Task SummarizeAsync_AnUnusableAnswer_SaysWhy_AndKeepsWhatTheCallUsed(string text, string failure)
     {
-        ProviderCheckpointSummarizer.ParseSummary(text).Should().BeNull();
+        var usage = Spent(500);
+
+        var act = () => SummarizeAsync(8_000, Reply(text), usage);
+
+        var thrown = (await act.Should().ThrowAsync<CheckpointSummaryException>()).Which;
+        thrown.Failure.Should().Be(failure);
+        thrown.Usage.Should().BeSameAs(usage);
+        thrown.ReplyChars.Should().Be(text.Length);
+        if (text.Length > 0)
+        {
+            thrown.ToString().Should().NotContain(text, "a reply quotes the conversation");
+        }
+    }
+
+    [Theory]
+    [InlineData(8_000, null)] // The provider counted up to the limit.
+    [InlineData(7_100, "max_output_tokens")] // Or says that it cut the answer, at a lower limit of its own.
+    public async Task SummarizeAsync_AnAnswerThatRanOutOfRoom_IsCutOff(int outputTokens, string? incompleteReason)
+    {
+        // The nested object closes, so there is a first and a last brace, but not a whole object.
+        const string half = "{\"tasks\":[{\"title\":\"rerun\",\"status\":\"open\"}";
+
+        var act = () => SummarizeAsync(8_000, Reply(half), Spent(outputTokens, incompleteReason));
+
+        (await act.Should().ThrowAsync<CheckpointSummaryException>())
+            .Which.Failure.Should()
+            .Be(CheckpointSummaryFailures.CutOff);
+    }
+
+    [Fact]
+    public async Task SummarizeAsync_ThinkingThatUsedUpTheAnswer_IsCutOff_AndIsMeasured()
+    {
+        var act = () => SummarizeAsync(8_000, new ReasoningMessage { Reasoning = "Let me see {a} plan" }, Spent(8_000));
+
+        var thrown = (await act.Should().ThrowAsync<CheckpointSummaryException>()).Which;
+        thrown.Failure.Should().Be(CheckpointSummaryFailures.CutOff);
+        (thrown.ReplyChars, thrown.ThinkingChars).Should().Be((0, 19));
+    }
+
+    [Fact]
+    public async Task SummarizeAsync_AWholeAnswerAtTheLimit_IsUsed()
+    {
+        var response = await SummarizeAsync(8_000, Reply(Json), Spent(8_000));
+
+        response.Summary.Narrative.Should().Be("Did it.");
+    }
+
+    [Fact]
+    public async Task SummarizeAsync_IgnoresBracesInTheThinking()
+    {
+        var response = await SummarizeAsync(
+            null,
+            new ReasoningMessage { Reasoning = "The shape is {instructions, goals}." },
+            Reply(Json)
+        );
+
+        response.Summary.Narrative.Should().Be("Did it.");
+    }
+
+    [Fact]
+    public async Task SummarizeAsync_MalformedParts_CostOnlyThemselves_AndAreNamed()
+    {
+        var response = await SummarizeAsync(
+            null,
+            Reply(
+                """
+                {"instructions":[{"seq":"1","quote":"flaky"},{"seq":"one","quote":"x"},{"quote":"no seq"},"text"],
+                 "goals":"green","decisions":[{"seq":2,"quote":null}],
+                 "tasks":[{"title":"rerun"},{"title":"ship","status":"open"}],"artifacts":null,
+                 "headlines":{"run-1":"the fix","run-2":{"text":"nested"}},"agent_outcomes":["linted"],
+                 "extra":1,"narrative":"Did it."}
+                """
+            )
+        );
+
+        var summary = response.Summary;
+        summary.Instructions.Should().Equal(new QuotedItem { Seq = 1, Quote = "flaky" });
+        summary.Goals.Should().BeEmpty();
+        summary.Decisions.Should().BeEmpty();
+        summary.Tasks.Should().Equal(new TaskRef { Title = "ship", Status = "open" });
+        summary.Headlines.Should().Equal(new Dictionary<string, string> { ["run-1"] = "the fix" });
+        summary.AgentOutcomes.Should().BeEmpty();
+        summary.Narrative.Should().Be("Did it.");
+        response
+            .DroppedFields.Should()
+            .Equal("agent_outcomes", "decisions", "goals", "headlines", "instructions", "tasks");
+    }
+
+    [Fact]
+    public async Task SummarizeAsync_HalfASurrogatePair_CostsOnlyItsItem()
+    {
+        var response = await SummarizeAsync(
+            null,
+            Reply("""{"goals":["green","\ud83d"],"headlines":{"\ud83d":"x"},"narrative":"Did it."}""")
+        );
+
+        response.Summary.Goals.Should().Equal("green");
+        response.Summary.Headlines.Should().BeEmpty();
+        response.DroppedFields.Should().Equal("goals", "headlines");
+    }
+
+    [Fact]
+    public async Task SummarizeAsync_TextWithHalfASurrogatePair_IsUnusable_AndKeepsWhatTheCallUsed()
+    {
+        var text = "{\"goals\":[\"" + '\ud83d' + "\"],\"narrative\":\"Did it.\"}";
+        var usage = new UsageMessage { Usage = new Usage { CompletionTokens = 7 } };
+
+        var act = () => SummarizeAsync(null, Reply(text), usage);
+
+        var thrown = (await act.Should().ThrowAsync<CheckpointSummaryException>()).Which;
+        thrown.Failure.Should().Be(CheckpointSummaryFailures.InvalidJson);
+        thrown.Usage!.Usage.CompletionTokens.Should().Be(7);
+    }
+
+    [Fact]
+    public async Task SummarizeAsync_SendsTheOptionsTheHostShaped()
+    {
+        var agent = new FakeAgent((_, _) => [Reply(Json)]);
+        var summarizer = new ProviderCheckpointSummarizer(agent)
+        {
+            ShapeOptions = o => o with { Temperature = 0.5f, MaxToken = o.MaxToken + 1 },
+        };
+
+        _ = await summarizer.SummarizeAsync(Request(new ThreadFixture().Human("go")) with { MaxOutputTokens = 100 });
+
+        (agent.Options!.ModelId, agent.Options.Temperature, agent.Options.MaxToken)
+            .Should()
+            .Be(("summary-model", 0.5f, 101));
+    }
+
+    [Fact]
+    public void BuildPrompt_AfterACutOff_OnlyAddsTheNoteAtTheEnd()
+    {
+        var request = Request(new ThreadFixture().Human("go").ToolTurns(1));
+
+        var first = ProviderCheckpointSummarizer.BuildPrompt(request);
+        var retry = ProviderCheckpointSummarizer.BuildPrompt(request with { RetryAfterCutOff = true });
+
+        first.Should().NotContain(ProviderCheckpointSummarizer.CutOffNote);
+        retry
+            .Should()
+            .StartWith(first, "a prompt cache still serves the first call's prefix")
+            .And.EndWith(ProviderCheckpointSummarizer.CutOffNote + "\n");
     }
 
     [Fact]

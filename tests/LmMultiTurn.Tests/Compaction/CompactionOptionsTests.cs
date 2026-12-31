@@ -79,6 +79,18 @@ public class CompactionOptionsTests
         (o.SummaryMaxOutputTokens, o.SummaryRowCharCap, o.SummaryPromptMaxChars).Should().Be((8_000, 4_000, 400_000));
     }
 
+    [Theory]
+    [InlineData(null, 16_000)] // Window unknown: the prompt budget is at its ceiling, not at the window.
+    [InlineData(200_000L, 16_000)]
+    [InlineData(40_000L, 16_000)] // A quarter of the other 32,000 is exactly 8,000.
+    [InlineData(20_000L, 11_000)]
+    [InlineData(8_000L, 8_000)]
+    [InlineData(4_000L, 8_000)]
+    public void SummaryRetryOutputTokens_TakesOnlyWhatThePromptBudgetLeaves(long? window, int expected)
+    {
+        new CompactionOptions().SummaryRetryOutputTokens(window).Should().Be(expected);
+    }
+
     [Fact]
     public void Defaults_LeaveEveryEvalCheckOff()
     {

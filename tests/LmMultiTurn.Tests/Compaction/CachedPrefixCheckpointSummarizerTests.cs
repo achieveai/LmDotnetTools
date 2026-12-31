@@ -103,7 +103,9 @@ public sealed class CachedPrefixCheckpointSummarizerTests
 
         var act = () => summarizer.SummarizeAsync(Request(new ThreadFixture().Human("go").Assistant("ok")));
 
-        await act.Should().ThrowAsync<InvalidOperationException>().WithMessage("*called a tool*");
+        (await act.Should().ThrowAsync<CheckpointSummaryException>())
+            .Which.Failure.Should()
+            .Be(CheckpointSummaryFailures.ToolCalled);
     }
 
     [Fact]

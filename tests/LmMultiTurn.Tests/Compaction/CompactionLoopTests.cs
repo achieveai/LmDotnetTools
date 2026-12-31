@@ -19,6 +19,7 @@ using AchieveAi.LmDotnetTools.LmMultiTurn.Messages;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Persistence;
 using AchieveAi.LmDotnetTools.LmMultiTurn.SubAgents;
 using AchieveAi.LmDotnetTools.LmMultiTurn.TodoBoard;
+using AchieveAi.LmDotnetTools.LmMultiTurn.UsageAccounting;
 using AchieveAi.LmDotnetTools.LmTestUtils;
 using FluentAssertions;
 using LmMultiTurn.Tests.Lifecycle;
@@ -203,6 +204,13 @@ public class CompactionLoopTests
         /// <summary>The requests made off the streaming path: the summary pass calls the agent directly.</summary>
         public List<IReadOnlyList<IMessage>> SummaryRequests { get; } = [];
 
+        /// <summary>The options of those requests, in call order.</summary>
+        public List<GenerateReplyOptions?> SummaryOptions { get; } = [];
+
+        /// <summary>What a summary request answers, by its number; the smallest valid summary unless set.</summary>
+        public Func<int, IReadOnlyList<IMessage>> SummaryReply { get; set; } =
+            _ => [new TextMessage { Text = SummaryJson, Role = Role.Assistant }];
+
         public Task<IEnumerable<IMessage>> GenerateReplyAsync(
             IEnumerable<IMessage> messages,
             GenerateReplyOptions? options = null,
@@ -210,9 +218,8 @@ public class CompactionLoopTests
         )
         {
             SummaryRequests.Add([.. messages]);
-            return Task.FromResult<IEnumerable<IMessage>>([
-                new TextMessage { Text = SummaryJson, Role = Role.Assistant },
-            ]);
+            SummaryOptions.Add(options);
+            return Task.FromResult<IEnumerable<IMessage>>(SummaryReply(SummaryRequests.Count));
         }
 
         private static async IAsyncEnumerable<IMessage> Stream(
@@ -331,7 +338,8 @@ public class CompactionLoopTests
             string? systemPrompt = null,
             int maxTurnsPerRun = 50,
             FunctionContract[]? optionFunctions = null,
-            MutableSubAgentTemplateSource? templateSource = null
+            MutableSubAgentTemplateSource? templateSource = null,
+            Func<GenerateReplyOptions, GenerateReplyOptions>? shapeSummaryOptions = null
         )
         {
             Agent = new ScriptedAgent(script);
@@ -385,6 +393,7 @@ public class CompactionLoopTests
                 IsContextOverflow = overflowVerdict,
                 TextTokens = textTokens,
                 OnCheckpointActivated = onCheckpointActivated,
+                ShapeSummaryOptions = shapeSummaryOptions,
             };
             KillSwitch = killSwitch;
             Loop = new MultiTurnAgentLoop(
@@ -1016,6 +1025,11 @@ public class CompactionLoopTests
 
         completed.IsError.Should().BeFalse();
         h.Summarizer.Requests.Should().NotBeEmpty("shadow runs the summary pass");
+        ((UsageLedger)h.Loop.UsageSink!)
+            .SnapshotRecords()
+            .Count(r => r.ExecutionKind == UsageExecutionKind.Compaction)
+            .Should()
+            .Be(h.Summarizer.Requests.Count, "a shadow pass is paid for too");
         h.Agent.Requests.Should().OnlyContain(r => !HasEnvelope(r));
         h.Agent.Requests.Select(r => r.Count).Should().BeInAscendingOrder();
         h.Decisions.Select(d => d.Decision).Should().Contain(CompactionDecisionKinds.Shadow);
@@ -1079,6 +1093,54 @@ public class CompactionLoopTests
         var act = () => new Harness(EchoThenDone(1), options, _ => Window, start: false);
 
         act.Should().Throw<ArgumentException>().WithMessage("*CachedPrefix needs the same model as the loop*");
+    }
+
+    [Theory]
+    [InlineData(SummaryPrefixMode.Cold)]
+    [InlineData(SummaryPrefixMode.CachedPrefix)]
+    public async Task ACutOffSummary_IsPaidFor_AndTheRetryMakesTheCheckpoint(SummaryPrefixMode mode)
+    {
+        static UsageMessage Used(int outputTokens) =>
+            new()
+            {
+                Usage = new Usage { PromptTokens = 50, CompletionTokens = outputTokens },
+            };
+
+        var options = Options(CompactionMode.Compact) with { SummaryPrefixMode = mode };
+        await using var h = new Harness(
+            EchoThenDone(7),
+            options,
+            _ => Window,
+            realSummarizer: true,
+            shapeSummaryOptions: o => o with { Temperature = 0.25f }
+        );
+        h.Agent.SummaryReply = call =>
+            call == 1
+                ?
+                [
+                    new TextMessage { Text = "{\"goals\":[", Role = Role.Assistant },
+                    Used(options.SummaryMaxOutputTokens),
+                ]
+                : [new TextMessage { Text = SummaryJson, Role = Role.Assistant }, Used(10)];
+
+        var completed = await h.RunAsync("start");
+
+        completed.IsError.Should().BeFalse(completed.ErrorMessage);
+        h.Agent.SummaryRequests.Should().HaveCount(2);
+        h.Agent.SummaryOptions.Should().OnlyContain(o => o!.Temperature == 0.25f, "the host shapes every call");
+        h.Agent.SummaryRequests[1][^1]
+            .Should()
+            .BeOfType<TextMessage>()
+            .Which.Text.Should()
+            .Contain(ProviderCheckpointSummarizer.CutOffNote);
+        var checkpoint = (await h.StoredRowsAsync()).OfType<CompactionCheckpointMessage>().Single();
+        checkpoint.Stats.SummaryFallback.Should().BeNull();
+        var paid = ((UsageLedger)h.Loop.UsageSink!)
+            .SnapshotRecords()
+            .Where(r => r.ExecutionKind == UsageExecutionKind.Compaction)
+            .ToList();
+        paid.Select(r => r.OutputTokens).Should().BeEquivalentTo([options.SummaryMaxOutputTokens, 10]);
+        paid.Should().OnlyContain(r => r.CompactionCheckpointId == checkpoint.CheckpointId);
     }
 
     [Fact]
