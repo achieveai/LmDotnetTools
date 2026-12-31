@@ -66,7 +66,7 @@ internal sealed record UsageRecordRow
     /// </summary>
     public long? CostMicros { get; init; }
 
-    /// <summary>The checkpoint a compaction summary pass produced; null for every other kind.</summary>
+    /// <summary>The checkpoint a compaction summary call was made for; null for every other kind.</summary>
     public string? CompactionCheckpointId { get; init; }
 
     /// <summary>

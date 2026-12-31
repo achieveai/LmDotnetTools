@@ -56,6 +56,12 @@ public sealed record CheckpointSummaryRequest
     ///     validation checks quotes against rows exactly as without it.
     /// </summary>
     public string? Focus { get; init; }
+
+    /// <summary>
+    ///     The call before this one reached its output limit before the JSON was complete. The prompt then says so and
+    ///     asks for a shorter answer; <see cref="MaxOutputTokens" /> is already the larger limit.
+    /// </summary>
+    public bool RetryAfterCutOff { get; init; }
 }
 
 /// <summary>
@@ -88,11 +94,17 @@ public sealed record CheckpointSummary
 }
 
 /// <summary>The summary plus the usage the pass consumed, when the summarizer made a model call.</summary>
-public sealed record CheckpointSummaryResponse(CheckpointSummary Summary, UsageMessage? Usage);
+public sealed record CheckpointSummaryResponse(CheckpointSummary Summary, UsageMessage? Usage)
+{
+    /// <summary>The fields that lost an item, or everything, because the model gave them another shape than asked.</summary>
+    public IReadOnlyList<string> DroppedFields { get; init; } = [];
+}
 
 /// <summary>
 ///     The seam the checkpoint pipeline calls to get the model's half of a manifest (spec 679 §3.2).
-///     <see cref="ProviderCheckpointSummarizer" /> is the default; tests substitute a deterministic one.
+///     <see cref="ProviderCheckpointSummarizer" /> is the default; tests substitute a deterministic one. An
+///     implementation whose model answered with nothing usable throws <see cref="CheckpointSummaryException" />, so the
+///     call's usage is still counted and a cut-off answer is not asked for again in the same way.
 /// </summary>
 public interface ICheckpointSummarizer
 {

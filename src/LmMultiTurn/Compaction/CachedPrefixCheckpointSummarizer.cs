@@ -32,6 +32,9 @@ public sealed class CachedPrefixCheckpointSummarizer(
         ? ProviderCheckpointSummarizer.SystemPrompt
         : instruction;
 
+    /// <summary><see cref="CompactionSetup.ShapeSummaryOptions" />; null sends the options as they are.</summary>
+    public Func<GenerateReplyOptions, GenerateReplyOptions>? ShapeOptions { get; init; }
+
     public async Task<CheckpointSummaryResponse> SummarizeAsync(
         CheckpointSummaryRequest request,
         CancellationToken ct = default
@@ -54,19 +57,15 @@ public sealed class CachedPrefixCheckpointSummarizer(
             Functions = functions(),
             ToolChoice = "none",
             MaxToken = request.MaxOutputTokens,
-        };
+        }.Shaped(ShapeOptions);
 
         var reply = (await providerAgent.GenerateReplyAsync(messages, options, ct).ConfigureAwait(false)).ToList();
         if (reply.Any(m => m is ToolCallMessage or ICanGetToolCalls))
         {
-            throw new InvalidOperationException(
-                "The cached-prefix summary pass called a tool; the checkpoint is not built from it."
-            );
+            // The checkpoint is not built from it.
+            throw CheckpointSummaryReply.Unusable(CheckpointSummaryFailures.ToolCalled, reply);
         }
 
-        return new CheckpointSummaryResponse(
-            ProviderCheckpointSummarizer.RequireSummary(ProviderCheckpointSummarizer.ReplyText(reply)),
-            reply.OfType<UsageMessage>().LastOrDefault()
-        );
+        return CheckpointSummaryReply.Read(reply, options.MaxToken);
     }
 }

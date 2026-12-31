@@ -303,7 +303,13 @@ public sealed record IndexEntry(long FromSeq, long ToSeq, string RunId, string H
 
 `ICheckpointSummarizer` is called by the policy with `(manifest of previous checkpoint or empty, raw rows previousBoundary+1…cut, todo board snapshot, roster)`. It produces `ContextManifest` + `Narrative`. Default implementation: one provider call through the loop's `providerAgent` (the object passed to the ctor at `MultiTurnAgentLoop.cs:593`), **not** through `_agent`'s tool middleware, with a fixed prompt and no tools. Model = `CompactionOptions.SummaryModelId ?? DefaultOptions.ModelId`. The prompt lets the model quote only rows whose text it is shown in full: every tool call, tool result, checkpoint and truncated row is tagged `[not quotable]` on its line, and the rules say to copy only the text after the row's label.
 
-The pass's `UsageMessage` is mapped with `UsageExecutionKind.Compaction` (§4.5). Latency is recorded in `CheckpointStats`.
+**Room and thinking.** The call is sent with `SummaryMaxOutputTokens`. A thinking model's thinking counts toward it, so at its default effort it can use the whole answer before it writes a word. `CompactionSetup.ShapeSummaryOptions` lets the host change the call's options, for example to ask for low effort; how that is said differs per provider.
+
+**An answer that cannot be used.** Both built-in summarizers read the reply the same way. Thinking text is left out. A section or list item with another shape than asked is dropped alone, and the log names the section. No JSON object, or no narrative (it is in no row, so nothing else holds it), fails the call with a `CheckpointSummaryException`: a reason, the usage and sizes, never reply text.
+
+**Retry.** `SummaryAttempts` bounds the calls of one pass. A failed call is repeated unchanged, except after a cut-off answer (the output limit was reached before the JSON was complete). The same request would be cut off again, so the next one, if an attempt is left, has up to twice the output limit, proportionally more time, and a last prompt line that asks for a short answer. In a small window the extra room is only what the prompt budget and the first call's measured input leave unused. A provider that refuses the larger limit (400 or 422) gets the first one again, once, not counted as an attempt. A second cut-off ends the pass, and so does a window without room for the first limit and that line.
+
+**Cost.** Each call's `UsageMessage` is mapped with `UsageExecutionKind.Compaction` (§4.5) and recorded as soon as the call is over. A failed call, a rejected checkpoint, a shadow build and a pass that is stopped were paid for too. Each call gets a generation id of its own (`{checkpointId}:summary`, then `:summary:2`) instead of the provider's, so two calls never share a ledger row. A call that timed out reports no usage and is not counted. Latency is recorded in `CheckpointStats`.
 
 ## 3.3 Manifest sources (deterministic parts do not come from the model)
 
@@ -544,6 +550,7 @@ Cut candidate: the latest completed generation boundary such that the projection
 | `ExpectedFutureGenerations` | 3 | economic guess |
 | `CorrectionLookbackRuns` | 3 | R4 |
 | `CacheTtl` | 5 min | Anthropic default |
+| `SummaryMaxOutputTokens / SummaryTimeout / SummaryAttempts` | 8,000 / 2 min / 2; after a cut-off answer up to 16,000 / 4 min | §3.2 |
 | `WarnAbsoluteTokens` | 100k | today's inline constant `MultiTurnAgentLoop.cs:851` |
 
 ## 5.5 Every decision is recorded

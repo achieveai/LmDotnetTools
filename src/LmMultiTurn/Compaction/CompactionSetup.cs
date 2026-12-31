@@ -1,3 +1,4 @@
+using AchieveAi.LmDotnetTools.LmCore.Core;
 using AchieveAi.LmDotnetTools.LmCore.Messages;
 
 namespace AchieveAi.LmDotnetTools.LmMultiTurn.Compaction;
@@ -26,6 +27,20 @@ public sealed record CompactionSetup
     ///     <see cref="Summarizer"/> is supplied.
     /// </summary>
     public string? SummarySystemPrompt { get; init; }
+
+    /// <summary>
+    ///     Changes the options a built-in summarizer sends its call with; null sends them as they are. A host uses it to
+    ///     ask for little thinking: how that is said differs per provider, and thinking counts toward
+    ///     <see cref="CompactionOptions.SummaryMaxOutputTokens" />, so a model left at its default can use up the whole
+    ///     answer before it writes a word of it. <see cref="GenerateReplyOptions.ModelId" /> names the model the call goes
+    ///     to. The model, <see cref="GenerateReplyOptions.MaxToken" /> and the tools (<see cref="GenerateReplyOptions.Functions" />,
+    ///     <see cref="GenerateReplyOptions.BuiltInTools" />, <see cref="GenerateReplyOptions.ToolChoice" />) stay as
+    ///     <see cref="CompactionOptions" /> and the loop set them: a change to them is ignored, and the tools are not in
+    ///     what the hook gets. With
+    ///     <see cref="SummaryPrefixMode.CachedPrefix" />, a change the provider's prompt cache depends on costs the cached
+    ///     prefix. Ignored when <see cref="Summarizer"/> is supplied.
+    /// </summary>
+    public Func<GenerateReplyOptions, GenerateReplyOptions>? ShapeSummaryOptions { get; init; }
 
     /// <summary>
     ///     Context window in tokens for a model id, or null when unknown (§5.3 row 2). The capacity
@@ -65,7 +80,8 @@ public sealed record CompactionSetup
     ///     shadow, skipped or failed attempt. Return true when the hook changed the tools this loop sends: the
     ///     loop then re-estimates its tool-definition tokens from the registry, so the next request's estimate
     ///     includes them. Null (the default) changes nothing. An exception is logged and swallowed: the
-    ///     checkpoint stays applied and the run continues; only the caller's cancellation propagates.
+    ///     checkpoint stays applied and the run continues. It is called for a run that is being stopped too, with a
+    ///     token that is never cancelled, so a hook that can take long needs a time limit of its own.
     /// </summary>
     public Func<CheckpointActivation, CancellationToken, ValueTask<bool>>? OnCheckpointActivated { get; init; }
 }

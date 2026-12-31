@@ -3685,7 +3685,7 @@ public sealed class MultiTurnAgentLoop
     /// which the Anthropic provider stamps on every response — 0 included — precisely so a full cache hit
     /// still counts its read here.
     /// </summary>
-    private static long MeasuredInputTokens(Usage usage)
+    internal static long MeasuredInputTokens(Usage usage)
     {
         var additiveCacheAccounting = usage.ExtraProperties.ContainsKey("cache_creation_input_tokens");
         return usage.PromptTokens

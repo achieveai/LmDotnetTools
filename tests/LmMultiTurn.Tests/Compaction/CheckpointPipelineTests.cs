@@ -1,3 +1,6 @@
+using System.Net;
+using System.Text.Json;
+using AchieveAi.LmDotnetTools.LmCore.Http;
 using AchieveAi.LmDotnetTools.LmCore.Messages;
 using AchieveAi.LmDotnetTools.LmCore.Models;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Compaction;
@@ -1613,6 +1616,518 @@ public sealed class CheckpointPipelineTests : IAsyncLifetime
             .Match<CheckpointSummaryRequest>(r =>
                 r.MaxOutputTokens == 1_234 && r.RowCharCap == 500 && r.PromptCharBudget == 9_000
             );
+    }
+
+    private static CheckpointSummaryException CutOff(string? generationId = null) =>
+        new(CheckpointSummaryFailures.CutOff, SummaryUsage() with { GenerationId = generationId });
+
+    private async Task<(CheckpointRunResult Result, List<string?> Recorded)> RunAsync(
+        ICheckpointSummarizer summarizer,
+        int attempts = 2,
+        ILogger? logger = null,
+        TimeSpan? timeout = null,
+        bool fallback = false,
+        Action<UsageMessage>? record = null,
+        long? window = null,
+        CancellationToken ct = default
+    )
+    {
+        var store = _harness.Open("memory");
+        await SeedAsync(store);
+        var rows = await RowsAsync(store);
+        var recorded = new List<string?>();
+        _recorded = recorded;
+        var result = await new CheckpointPipeline(
+            summarizer,
+            new CheckpointPipelineOptions
+            {
+                Estimator = ThreadFixture.RowTokens,
+                SummaryAttempts = attempts,
+                SummaryTimeout = timeout,
+                Logger = logger ?? NullLogger.Instance,
+            },
+            new FixedClock(T0)
+        ).RunAsync(
+            store,
+            Request(rows, CutAt(rows, ThreadFixture.TurnEnd(3))) with
+            {
+                SummaryMaxOutputTokens = 1_000,
+                SummaryRetryOutputTokens = 2_000,
+                SummaryWindowTokens = window,
+                SummaryFallback = fallback,
+                RecordUsage = record ?? (u => recorded.Add(u.GenerationId)),
+            },
+            ct
+        );
+        return (result, recorded);
+    }
+
+    /// <summary>What the last <see cref="RunAsync" /> recorded, for a run that ends in an exception.</summary>
+    private List<string?> _recorded = [];
+
+    [Fact]
+    public async Task Run_ACutOffAnswer_IsAskedForAgainWithMoreRoom_AndBothCallsAreRecorded()
+    {
+        var calls = 0;
+        var summarizer = new ScriptedSummarizer(_ => ++calls == 1 ? throw CutOff() : Task.FromResult(GoodSummary()));
+
+        var (result, recorded) = await RunAsync(summarizer);
+
+        result.Outcome.Should().Be(CheckpointOutcome.Activated, result.Reason);
+        summarizer
+            .Requests.Select(r => (r.MaxOutputTokens, r.RetryAfterCutOff))
+            .Should()
+            .Equal((1_000, false), (2_000, true));
+        recorded.Should().Equal("cp-1:summary", "cp-1:summary:2");
+        result.Checkpoint!.Stats.SummaryUsageAttemptId.Should().Be($"{Thread}:cp-1:summary:2", "the call it came from");
+    }
+
+    [Fact]
+    public async Task Run_ASecondCutOff_EndsThePass_WithCallsToSpare()
+    {
+        // A provider that gives both calls one id must not have them counted as one.
+        var summarizer = new ScriptedSummarizer(_ => throw CutOff("gen-a"));
+
+        var (result, recorded) = await RunAsync(summarizer, attempts: 5);
+
+        result.Reason.Should().Be(CompactionReasons.SummaryCallFailed);
+        summarizer.Requests.Should().HaveCount(2, "a third call would be the second one again");
+        recorded.Should().Equal("cp-1:summary", "cp-1:summary:2");
+    }
+
+    [Theory]
+    [InlineData(null, 100, 2_000)] // Window unknown.
+    [InlineData(10_000L, 100, 2_000)]
+    [InlineData(10_000L, 8_000, 1_500)] // What 8,000 of input and the note leave.
+    [InlineData(10_000L, 8_500, 1_000)] // Just the limit the provider accepted.
+    [InlineData(10_000L, 8_501, null)] // No room for that limit and the note: no retry.
+    [InlineData(10_000L, 0, 1_000)] // The input was not counted.
+    public async Task Run_TheRetryAfterACutOff_GetsNoMoreThanTheWindowLeaves(long? window, int input, int? expected)
+    {
+        var used = new UsageMessage
+        {
+            Usage = new Usage { PromptTokens = input, CompletionTokens = 1_000 },
+        };
+        var summarizer = new ScriptedSummarizer(_ =>
+            throw new CheckpointSummaryException(CheckpointSummaryFailures.CutOff, used)
+        );
+
+        var (result, _) = await RunAsync(summarizer, window: window, fallback: true);
+
+        summarizer
+            .Requests.Select(r => r.MaxOutputTokens)
+            .Should()
+            .BeEquivalentTo<int?>(expected is null ? [1_000] : [1_000, expected], o => o.WithStrictOrdering());
+        result.Checkpoint!.Stats.SummaryFallback.Should().Be(CompactionReasons.SummaryCallFailed);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.BadRequest, 1, 2, new[] { 1_000, 2_000, 1_000 }, true)]
+    [InlineData(HttpStatusCode.UnprocessableEntity, 1, 2, new[] { 1_000, 2_000, 1_000 }, true)]
+    [InlineData(HttpStatusCode.BadRequest, 9, 2, new[] { 1_000, 2_000, 1_000 }, false)] // Refused again: that was the last one.
+    [InlineData(HttpStatusCode.InternalServerError, 1, 2, new[] { 1_000, 2_000 }, false)] // Says nothing about the limit.
+    [InlineData(HttpStatusCode.InternalServerError, 1, 3, new[] { 1_000, 2_000, 2_000 }, true)]
+    public async Task Run_TheProviderRefusesTheLargerLimit_CallsAgainWithTheFirstOne(
+        HttpStatusCode answer,
+        int refusals,
+        int attempts,
+        int[] limits,
+        bool summarised
+    )
+    {
+        var calls = 0;
+        var summarizer = new ScriptedSummarizer(_ =>
+            calls++ == 0 ? throw new CheckpointSummaryException(CheckpointSummaryFailures.CutOff, null)
+            : calls <= 1 + refusals ? throw new HttpRequestException("refused", null, answer)
+            : Task.FromResult(GoodSummary())
+        );
+
+        var (result, _) = await RunAsync(summarizer, attempts, fallback: true);
+
+        summarizer.Requests.Select(r => r.MaxOutputTokens!.Value).Should().Equal(limits);
+        summarizer.Requests.Skip(1).Should().OnlyContain(r => r.RetryAfterCutOff);
+        result.Checkpoint!.Stats.SummaryFallback.Should().Be(summarised ? null : CompactionReasons.SummaryCallFailed);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.BadRequest)]
+    [InlineData(HttpStatusCode.UnprocessableEntity)]
+    public async Task Run_CancelledWhileTheProviderRefusesTheLargerLimit_CallsNoMore(HttpStatusCode answer)
+    {
+        using var stop = new CancellationTokenSource();
+        var store = _harness.Open("memory");
+        await SeedAsync(store);
+        var rows = await RowsAsync(store);
+        var calls = 0;
+        var summarizer = new ScriptedSummarizer(async _ =>
+        {
+            if (calls++ == 0)
+            {
+                throw new CheckpointSummaryException(CheckpointSummaryFailures.CutOff, null);
+            }
+
+            await stop.CancelAsync();
+            throw new HttpRequestException("refused", null, answer);
+        });
+        var pipeline = new CheckpointPipeline(
+            summarizer,
+            new CheckpointPipelineOptions { Estimator = ThreadFixture.RowTokens, SummaryAttempts = 2 },
+            new FixedClock(T0)
+        );
+        var request = Request(rows, CutAt(rows, ThreadFixture.TurnEnd(3))) with
+        {
+            SummaryMaxOutputTokens = 1_000,
+            SummaryRetryOutputTokens = 2_000,
+        };
+
+        var act = () => pipeline.RunAsync(store, request, stop.Token);
+
+        _ = await act.Should().ThrowAsync<OperationCanceledException>();
+        summarizer.Requests.Select(r => r.MaxOutputTokens).Should().Equal(1_000, 2_000);
+    }
+
+    [Fact]
+    public async Task Run_CancelledAndTheEntryCannotBeAbandoned_StillReportsTheCancel()
+    {
+        using var stop = new CancellationTokenSource();
+        var inner = _harness.Open("memory");
+        await SeedAsync(inner);
+        var rows = await RowsAsync(inner);
+        var store = new CancellingStore(
+            inner,
+            CheckpointStatus.Validated,
+            stop.CancelAsync,
+            throws: true,
+            failures: int.MaxValue
+        );
+        var pipeline = new CheckpointPipeline(
+            new ScriptedSummarizer(_ => Task.FromResult(GoodSummary())),
+            new CheckpointPipelineOptions { Estimator = ThreadFixture.RowTokens },
+            new FixedClock(T0)
+        );
+
+        var act = () => pipeline.RunAsync(store, Request(rows, CutAt(rows, ThreadFixture.TurnEnd(3))), stop.Token);
+
+        _ = await act.Should().ThrowAsync<OperationCanceledException>();
+    }
+
+    [Theory]
+    [InlineData(CheckpointStatus.Prepared, true, 0, CheckpointStatus.Rejected)]
+    [InlineData(CheckpointStatus.Validated, false, 0, CheckpointStatus.Rejected)]
+    [InlineData(CheckpointStatus.Prepared, true, 2, CheckpointStatus.Rejected)] // The store fails for a moment, too.
+    [InlineData(CheckpointStatus.Validated, true, 1, CheckpointStatus.Rejected)]
+    [InlineData(CheckpointStatus.Committed, true, 1, CheckpointStatus.Active)]
+    [InlineData(CheckpointStatus.Committed, true, 0, CheckpointStatus.Active)] // Committed: the pass is finished.
+    [InlineData(CheckpointStatus.Committed, false, 0, CheckpointStatus.Active)]
+    public async Task Run_CancelledAfterItsStatusWasSaved_LeavesNoCheckpointInFlight(
+        CheckpointStatus saved,
+        bool storeThrows,
+        int failures,
+        CheckpointStatus expected
+    )
+    {
+        using var stop = new CancellationTokenSource();
+        var inner = _harness.Open("memory");
+        await SeedAsync(inner);
+        var rows = await RowsAsync(inner);
+        var store = new CancellingStore(inner, saved, stop.CancelAsync, storeThrows, failures);
+        var pipeline = new CheckpointPipeline(
+            new ScriptedSummarizer(_ => Task.FromResult(GoodSummary())),
+            new CheckpointPipelineOptions { Estimator = ThreadFixture.RowTokens },
+            new FixedClock(T0)
+        );
+
+        var act = () => pipeline.RunAsync(store, Request(rows, CutAt(rows, ThreadFixture.TurnEnd(3))), stop.Token);
+
+        if (expected == CheckpointStatus.Rejected)
+        {
+            _ = await act.Should().ThrowAsync<OperationCanceledException>();
+        }
+        else
+        {
+            (await act()).Outcome.Should().Be(CheckpointOutcome.Activated);
+        }
+
+        var entry = (await CompactionStateProjection.LoadAsync(inner, Thread))!.Find("cp-1")!;
+        (entry.Status, entry.Reason)
+            .Should()
+            .Be((expected, expected == CheckpointStatus.Rejected ? CheckpointReasons.Abandoned : null));
+    }
+
+    /// <summary>
+    ///     Calls <paramref name="stop" /> once an entry with the status <paramref name="saved" /> is stored, and then notices
+    ///     the cancel (<paramref name="throws" />) and fails its next metadata calls (<paramref name="failures" />).
+    /// </summary>
+    internal sealed class CancellingStore(
+        IConversationStore inner,
+        CheckpointStatus saved,
+        Func<Task> stop,
+        bool throws = false,
+        int failures = 0
+    ) : IConversationStore
+    {
+        private bool _stopped;
+        private int _failuresLeft = failures;
+
+        public async Task UpdateMetadataAsync(
+            string threadId,
+            Func<ThreadMetadata?, ThreadMetadata> update,
+            CancellationToken ct = default
+        )
+        {
+            ct.ThrowIfCancellationRequested();
+            FailIfDue();
+            await inner.UpdateMetadataAsync(threadId, update, ct);
+            var state = await CompactionStateProjection.LoadAsync(inner, threadId, CancellationToken.None);
+            if (!_stopped && state?.History.Any(e => e.Status == saved) == true)
+            {
+                _stopped = true;
+                await stop();
+                if (throws)
+                {
+                    ct.ThrowIfCancellationRequested();
+                }
+            }
+        }
+
+        public Task AppendMessagesAsync(
+            string threadId,
+            IReadOnlyList<PersistedMessage> messages,
+            CancellationToken ct = default
+        )
+        {
+            ct.ThrowIfCancellationRequested();
+            return inner.AppendMessagesAsync(threadId, messages, ct);
+        }
+
+        public Task SaveMetadataAsync(string threadId, ThreadMetadata metadata, CancellationToken ct = default) =>
+            inner.SaveMetadataAsync(threadId, metadata, ct);
+
+        public Task<ThreadMetadata?> LoadMetadataAsync(string threadId, CancellationToken ct = default)
+        {
+            FailIfDue();
+            return inner.LoadMetadataAsync(threadId, ct);
+        }
+
+        private void FailIfDue()
+        {
+            if (_stopped && _failuresLeft > 0)
+            {
+                _failuresLeft--;
+                throw new IOException("the store does not answer");
+            }
+        }
+
+        public Task<IReadOnlyList<PersistedMessage>> LoadMessagesAsync(
+            string threadId,
+            CancellationToken ct = default
+        ) => inner.LoadMessagesAsync(threadId, ct);
+
+        public Task<long> GetMessageWatermarkAsync(string threadId, CancellationToken ct = default) =>
+            inner.GetMessageWatermarkAsync(threadId, ct);
+
+        public Task<IReadOnlyList<PersistedMessage>> LoadMessageRangeAsync(
+            string threadId,
+            long fromSeq,
+            long toSeq,
+            int limit,
+            CancellationToken ct = default
+        ) => inner.LoadMessageRangeAsync(threadId, fromSeq, toSeq, limit, ct);
+
+        public Task ReplaceMessageAsync(
+            string threadId,
+            PersistedMessage replacement,
+            CancellationToken ct = default
+        ) => inner.ReplaceMessageAsync(threadId, replacement, ct);
+
+        public Task NumberLegacyMessagesAsync(string threadId, CancellationToken ct = default) =>
+            inner.NumberLegacyMessagesAsync(threadId, ct);
+
+        public Task DeleteThreadAsync(string threadId, CancellationToken ct = default) =>
+            inner.DeleteThreadAsync(threadId, ct);
+
+        public Task<IReadOnlyList<ThreadMetadata>> ListThreadsAsync(
+            int limit = 50,
+            int offset = 0,
+            ConversationListOptions? options = null,
+            CancellationToken ct = default
+        ) => inner.ListThreadsAsync(limit, offset, options, ct);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Run_StoppedByTheHostWhileItRecordsTheUsage_LeavesNoCheckpointInFlight(bool usable)
+    {
+        using var stop = new CancellationTokenSource();
+        var summarizer = new ScriptedSummarizer(_ => usable ? Task.FromResult(GoodSummary()) : throw CutOff());
+
+        var act = () => RunAsync(summarizer, attempts: 1, record: _ => stop.Cancel(), ct: stop.Token);
+
+        await act.Should().ThrowAsync<OperationCanceledException>();
+        var entry = (await CompactionStateProjection.LoadAsync(_harness.Reopen("memory"), Thread))!.Find("cp-1")!;
+        (entry.Status, entry.Reason).Should().Be((CheckpointStatus.Rejected, CheckpointReasons.Abandoned));
+    }
+
+    [Fact]
+    public async Task Run_NamesFromAHostsSummarizer_AreNotLogged()
+    {
+        const string secret = "SECRET-CONVERSATION-TEXT";
+        var logger = new ListLogger();
+        var calls = 0;
+        var summarizer = new ScriptedSummarizer(_ =>
+            ++calls == 1
+                ? throw new CheckpointSummaryException(secret, SummaryUsage() with { GenerationId = secret })
+                : Task.FromResult(GoodSummary() with { DroppedFields = ["goals", secret] })
+        );
+
+        _ = await RunAsync(summarizer, logger: logger);
+
+        logger.Entries.Should().Contain(e => Equals(e.Properties.GetValueOrDefault("SummaryFailure"), "other"));
+        logger.Entries.Should().Contain(e => Equals(e.Properties.GetValueOrDefault("DroppedFields"), "goals, other"));
+        logger.Entries.Should().NotContain(e => e.Message.Contains(secret));
+    }
+
+    [Fact]
+    public async Task Run_AFallbackCheckpoint_StillRecordsTheFailedCalls()
+    {
+        var summarizer = new ScriptedSummarizer(_ =>
+            throw new CheckpointSummaryException(CheckpointSummaryFailures.InvalidJson, SummaryUsage())
+        );
+
+        var (result, recorded) = await RunAsync(summarizer, fallback: true);
+
+        result.Checkpoint!.Stats.SummaryFallback.Should().Be(CompactionReasons.SummaryCallFailed);
+        summarizer.Requests.Should().OnlyContain(r => r.MaxOutputTokens == 1_000 && !r.RetryAfterCutOff);
+        recorded.Should().Equal("cp-1:summary", "cp-1:summary:2");
+    }
+
+    [Fact]
+    public async Task Run_AFailureThatReportsItsUsage_IsRecorded()
+    {
+        using var error = JsonDocument.Parse("{}");
+        var summarizer = new ScriptedSummarizer(r =>
+            throw new ProviderResponseFailedException(error.RootElement, SummaryUsage().Usage)
+        );
+
+        var (result, recorded) = await RunAsync(summarizer);
+
+        result.Outcome.Should().Be(CheckpointOutcome.Rejected);
+        recorded.Should().Equal("cp-1:summary", "cp-1:summary:2");
+    }
+
+    [Fact]
+    public async Task Run_ACheckpointThatFailsValidation_StillRecordsItsCall()
+    {
+        var summarizer = new ScriptedSummarizer(_ =>
+            Task.FromResult(
+                new CheckpointSummaryResponse(
+                    new CheckpointSummary { Narrative = new string('n', 20_000) },
+                    SummaryUsage()
+                )
+            )
+        );
+
+        var (result, recorded) = await RunAsync(summarizer);
+
+        result.Reason.Should().Be("validation_failed:V7");
+        recorded.Should().Equal("cp-1:summary");
+    }
+
+    [Fact]
+    public async Task Run_AHostThatCannotRecordTheUsage_KeepsTheSummary()
+    {
+        var logger = new ListLogger();
+
+        var (result, _) = await RunAsync(
+            new ScriptedSummarizer(_ => Task.FromResult(GoodSummary())),
+            logger: logger,
+            record: _ => throw new InvalidOperationException("secret")
+        );
+
+        result.Outcome.Should().Be(CheckpointOutcome.Activated);
+        logger
+            .Entries.Should()
+            .ContainSingle(e => e.Level == LogLevel.Error)
+            .Which.Message.Should()
+            .NotContain("secret");
+    }
+
+    [Fact]
+    public async Task Run_StoppedDuringTheRetry_KeepsTheFirstCallsUsage()
+    {
+        using var stop = new CancellationTokenSource();
+        var summarizer = new ScriptedSummarizer(async r =>
+        {
+            if (!r.RetryAfterCutOff)
+            {
+                throw CutOff();
+            }
+
+            await stop.CancelAsync();
+            stop.Token.ThrowIfCancellationRequested();
+            return GoodSummary();
+        });
+
+        var act = () => RunAsync(summarizer, ct: stop.Token);
+
+        await act.Should().ThrowAsync<OperationCanceledException>();
+        _recorded.Should().Equal("cp-1:summary");
+    }
+
+    [Fact]
+    public async Task Run_TheRetryAfterACutOff_GetsTimeForItsLargerAnswer()
+    {
+        var logger = new ListLogger();
+        var summarizer = new ScriptedSummarizer(r =>
+            r.RetryAfterCutOff ? new TaskCompletionSource<CheckpointSummaryResponse>().Task : throw CutOff()
+        );
+
+        _ = await RunAsync(summarizer, logger: logger, timeout: TimeSpan.FromMilliseconds(50));
+
+        logger
+            .Entries.Should()
+            .ContainSingle(e => e.Properties.ContainsKey("SummaryTimeoutMs"))
+            .Which.Properties["SummaryTimeoutMs"]
+            .Should()
+            .Be(100d);
+    }
+
+    [Fact]
+    public async Task Run_AnUnusableAnswer_LogsItsReasonAndSizes()
+    {
+        var logger = new ListLogger();
+        var summarizer = new ScriptedSummarizer(_ =>
+            throw new CheckpointSummaryException(CheckpointSummaryFailures.NoText, SummaryUsage())
+            {
+                ThinkingChars = 77,
+            }
+        );
+
+        _ = await RunAsync(summarizer, attempts: 1, logger: logger);
+
+        var logged = logger.Entries.Should().ContainSingle(e => e.Properties.ContainsKey("SummaryFailure")).Subject;
+        logged.Level.Should().Be(LogLevel.Warning);
+        logged.Properties.Should().Contain("SummaryFailure", CheckpointSummaryFailures.NoText);
+        logged.Properties.Should().Contain("OutputTokens", 20);
+        logged.Properties.Should().Contain("MaxOutputTokens", 1_000);
+        logged.Properties.Should().Contain("ThinkingChars", 77);
+    }
+
+    [Fact]
+    public async Task Run_ASummaryWithDroppedParts_ActivatesAndNamesThem()
+    {
+        var logger = new ListLogger();
+
+        var (result, _) = await RunAsync(
+            Summarizer(_ => GoodSummary() with { DroppedFields = ["goals", "tasks"] }),
+            logger: logger
+        );
+
+        result.Outcome.Should().Be(CheckpointOutcome.Activated, result.Reason);
+        logger
+            .Entries.Should()
+            .ContainSingle(e => Equals(e.Properties.GetValueOrDefault("DroppedFields"), "goals, tasks"));
     }
 
     [Theory]

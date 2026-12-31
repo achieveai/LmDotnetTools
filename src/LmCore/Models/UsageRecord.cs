@@ -210,8 +210,8 @@ public sealed record UsageRecord
     public long? PreferredCostMicros => ProviderReportedCostMicros ?? EstimatedPublicCostMicros;
 
     /// <summary>
-    ///     For a <see cref="UsageExecutionKind.Compaction" /> attempt, the checkpoint the summarization pass
-    ///     produced; null for every other kind.
+    ///     For a <see cref="UsageExecutionKind.Compaction" /> attempt, the checkpoint the summarization call was
+    ///     made for, which may never have come to use; null for every other kind.
     /// </summary>
     public string? CompactionCheckpointId { get; init; }
 

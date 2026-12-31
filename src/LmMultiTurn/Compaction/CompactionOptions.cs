@@ -367,13 +367,20 @@ public sealed record CompactionOptions
     /// <summary>The longest failure backoff, in generations.</summary>
     public const int MaxFailureBackoffGenerations = 32;
 
-    /// <summary>How long one summary call may take before it counts as failed.</summary>
+    /// <summary>
+    ///     How long one summary call may take before it counts as failed. A call with a larger output limit after a
+    ///     cut-off answer gets proportionally longer, at most twice this.
+    /// </summary>
     public TimeSpan SummaryTimeout { get; init; } = TimeSpan.FromMinutes(2);
 
     /// <summary>Summary calls per checkpoint: a failed or timed-out call is retried until this many were made.</summary>
     public int SummaryAttempts { get; init; } = 2;
 
-    /// <summary>The output-token limit the summary call is sent with.</summary>
+    /// <summary>
+    ///     The output-token limit the summary call is sent with, the model's thinking included. After an answer that
+    ///     is cut off at it, the next of the <see cref="SummaryAttempts" />, if one is left, gets
+    ///     <see cref="SummaryRetryOutputTokens" />.
+    /// </summary>
     public int SummaryMaxOutputTokens { get; init; } = 8_000;
 
     /// <summary>Longest text one non-human row contributes to the summary prompt; longer rows are truncated.</summary>
@@ -438,6 +445,24 @@ public sealed record CompactionOptions
         var chars = (long)((window - SummaryMaxOutputTokens) * DefaultCharsPerToken * 0.75);
         return (int)Math.Clamp(chars, Math.Min(SummaryPromptMinChars, SummaryPromptMaxChars), SummaryPromptMaxChars);
     }
+
+    /// <summary>
+    ///     The most the call after a cut-off answer may write: twice <see cref="SummaryMaxOutputTokens" />, or less in a
+    ///     small window, where it takes only what <see cref="SummaryPromptCharBudget" /> leaves unused. That budget bounds
+    ///     the prompt of <see cref="SummaryPrefixMode.Cold" /> only, so in a known window the call also gets no more than
+    ///     the cut-off call's measured input left free.
+    /// </summary>
+    public int SummaryRetryOutputTokens(long? summaryWindowTokens)
+    {
+        var unused = summaryWindowTokens is { } window ? (window - SummaryMaxOutputTokens) / 4 : long.MaxValue;
+        return (int)Math.Min(int.MaxValue, SummaryMaxOutputTokens + Math.Clamp(unused, 0, SummaryMaxOutputTokens));
+    }
+
+    /// <summary>
+    ///     The longest the summary calls of one checkpoint can take: every one timing out, all but the first with the
+    ///     longer time a retry after a cut-off answer gets, and one more call where the provider refused the larger limit.
+    /// </summary>
+    internal TimeSpan LongestSummaryPass => SummaryTimeout * (2 * SummaryAttempts);
 
     /// <summary>The per-result view cap in characters for a usable window of <paramref name="usableTokens"/>.</summary>
     public int ToolResultViewCapChars(long? usableTokens)

@@ -1,7 +1,6 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using AchieveAi.LmDotnetTools.LmCore.Agents;
 using AchieveAi.LmDotnetTools.LmCore.Core;
 using AchieveAi.LmDotnetTools.LmCore.Messages;
@@ -16,7 +15,8 @@ namespace AchieveAi.LmDotnetTools.LmMultiTurn.Compaction;
 /// <remarks>
 ///     The prompt asks for quotes by <c>seq</c> and says they will be checked byte for byte; the
 ///     validator, not this class, is what makes a paraphrase fail (V3). A reply that carries no
-///     parseable JSON object is a failed call (<c>summary_call_failed</c>), never an empty manifest.
+///     parseable JSON object, or no narrative, is a failed call (<c>summary_call_failed</c>), never an empty
+///     manifest; any other field of the wrong shape is left out (<see cref="CheckpointSummaryResponse.DroppedFields" />).
 /// </remarks>
 /// <param name="providerAgent">The loop's provider agent, called directly.</param>
 /// <param name="defaultModelId">The model a request without its own <c>ModelId</c> runs on.</param>
@@ -30,6 +30,9 @@ public sealed class ProviderCheckpointSummarizer(
     string? systemPrompt = null
 ) : ICheckpointSummarizer
 {
+    /// <summary><see cref="CompactionSetup.ShapeSummaryOptions" />; null sends the options as they are.</summary>
+    public Func<GenerateReplyOptions, GenerateReplyOptions>? ShapeOptions { get; init; }
+
     private readonly string _systemPrompt = string.IsNullOrWhiteSpace(systemPrompt) ? SystemPrompt : systemPrompt;
 
     /// <summary>
@@ -71,13 +74,6 @@ public sealed class ProviderCheckpointSummarizer(
         the stated cap. Do not invent tasks, agents or artifacts the rows do not show.
         """;
 
-    private static readonly JsonSerializerOptions ReadOptions = new()
-    {
-        PropertyNameCaseInsensitive = true,
-        ReadCommentHandling = JsonCommentHandling.Skip,
-        AllowTrailingCommas = true,
-    };
-
     private static readonly JsonSerializerOptions WriteOptions = new() { WriteIndented = false };
 
     public async Task<CheckpointSummaryResponse> SummarizeAsync(
@@ -97,28 +93,11 @@ public sealed class ProviderCheckpointSummarizer(
             ModelId = request.ModelId ?? defaultModelId ?? string.Empty,
             Functions = null,
             MaxToken = request.MaxOutputTokens,
-        };
+        }.Shaped(ShapeOptions);
 
         var reply = (await providerAgent.GenerateReplyAsync(messages, options, ct).ConfigureAwait(false)).ToList();
-        return new CheckpointSummaryResponse(
-            RequireSummary(ReplyText(reply)),
-            reply.OfType<UsageMessage>().LastOrDefault()
-        );
+        return CheckpointSummaryReply.Read(reply, options.MaxToken);
     }
-
-    /// <summary>The visible text of a summary reply: everything but the usage row and the model's thinking.</summary>
-    internal static string ReplyText(IEnumerable<IMessage> reply) =>
-        string.Concat(
-            reply
-                .Where(m => m is not (UsageMessage or TextMessage { IsThinking: true }))
-                .OfType<ICanGetText>()
-                .Select(m => m.GetText())
-        );
-
-    /// <summary>The summary the reply carries; a reply with no parseable JSON object is a failed pass.</summary>
-    internal static CheckpointSummary RequireSummary(string? text) =>
-        ParseSummary(text)
-        ?? throw new InvalidOperationException("The summary pass returned no parseable JSON object.");
 
     /// <summary>The user turn: previous manifest, state to mirror, then the rows, one per line with their seq.</summary>
     internal static string BuildPrompt(CheckpointSummaryRequest request) => BuildPromptCore(request, indexOnly: false);
@@ -224,8 +203,19 @@ public sealed class ProviderCheckpointSummarizer(
             _ = sb.Append(quotable ? "" : NotQuotable).Append(shown).Append('\n');
         }
 
+        // Last, so everything before it is the same text as in the first call and a prompt cache still serves it.
+        if (request.RetryAfterCutOff)
+        {
+            _ = sb.Append('\n').Append(CutOffNote).Append('\n');
+        }
+
         return sb.ToString();
     }
+
+    /// <summary>What the prompt ends with when the answer to it was cut off once.</summary>
+    internal const string CutOffNote =
+        "Your previous answer to this was cut off before its JSON was complete. Answer without long deliberation, keep "
+        + "every section short, and make sure the JSON object is complete.";
 
     /// <summary>The characters of a row an index line shows.</summary>
     internal const int IndexHeadChars = 80;
@@ -290,49 +280,6 @@ public sealed class ProviderCheckpointSummarizer(
         );
     }
 
-    /// <summary>Parses the model's JSON object, tolerating code fences and prose around it.</summary>
-    internal static CheckpointSummary? ParseSummary(string? text)
-    {
-        if (string.IsNullOrWhiteSpace(text))
-        {
-            return null;
-        }
-
-        var start = text.IndexOf('{', StringComparison.Ordinal);
-        var end = text.LastIndexOf('}');
-        if (start < 0 || end <= start)
-        {
-            return null;
-        }
-
-        SummaryDto? dto;
-        try
-        {
-            dto = JsonSerializer.Deserialize<SummaryDto>(text.AsSpan(start, end - start + 1), ReadOptions);
-        }
-        catch (JsonException)
-        {
-            return null;
-        }
-
-        if (dto is null)
-        {
-            return null;
-        }
-
-        return new CheckpointSummary
-        {
-            Instructions = dto.Instructions ?? [],
-            Goals = dto.Goals ?? [],
-            Decisions = dto.Decisions ?? [],
-            Tasks = dto.Tasks ?? [],
-            Artifacts = dto.Artifacts ?? [],
-            Headlines = dto.Headlines ?? new Dictionary<string, string>(StringComparer.Ordinal),
-            AgentOutcomes = dto.AgentOutcomes ?? new Dictionary<string, string>(StringComparer.Ordinal),
-            Narrative = dto.Narrative ?? string.Empty,
-        };
-    }
-
     private static string Describe(IMessage message) =>
         message switch
         {
@@ -357,31 +304,4 @@ public sealed class ProviderCheckpointSummarizer(
             ICanGetText text => $"{message.Role.ToString().ToLowerInvariant()}: {text.GetText()}",
             _ => $"{message.Role.ToString().ToLowerInvariant()}: <{message.GetType().Name}>",
         };
-
-    private sealed record SummaryDto
-    {
-        [JsonPropertyName("instructions")]
-        public List<QuotedItem>? Instructions { get; init; }
-
-        [JsonPropertyName("goals")]
-        public List<string>? Goals { get; init; }
-
-        [JsonPropertyName("decisions")]
-        public List<QuotedItem>? Decisions { get; init; }
-
-        [JsonPropertyName("tasks")]
-        public List<TaskRef>? Tasks { get; init; }
-
-        [JsonPropertyName("artifacts")]
-        public List<ArtifactRef>? Artifacts { get; init; }
-
-        [JsonPropertyName("headlines")]
-        public Dictionary<string, string>? Headlines { get; init; }
-
-        [JsonPropertyName("agent_outcomes")]
-        public Dictionary<string, string>? AgentOutcomes { get; init; }
-
-        [JsonPropertyName("narrative")]
-        public string? Narrative { get; init; }
-    }
 }
