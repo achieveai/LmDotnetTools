@@ -351,6 +351,43 @@ public class ConversationsControllerContextTests
             .Contain(new KeyValuePair<string, object?>("RequestId", controller.HttpContext.TraceIdentifier));
     }
 
+    [Theory]
+    [InlineData(2, CompactionStates.Rejected)]
+    [InlineData(10, CompactionStates.InFlight)]
+    public async Task GetContext_JudgesAnUnfinishedCompaction_ByTheHostsOwnSummaryTimeout(
+        int summaryTimeoutMinutes,
+        string expected
+    )
+    {
+        var store = new InMemoryConversationStore();
+        await SeedRootAsync(store);
+        _ = await CompactionStateProjection.PrepareAsync(
+            store,
+            ThreadId,
+            "cp-1",
+            1,
+            0,
+            CompactionTrigger.Preemptive,
+            DateTimeOffset.UtcNow.AddMinutes(-10)
+        );
+        await using var pool = ConversationsControllerTests.CreatePool();
+
+        var result = await ConversationsControllerTests
+            .CreateController(
+                store,
+                pool,
+                ConversationsControllerTests.ModeStoreResolvingSystemModes(),
+                compactionOptions: new CompactionOptions
+                {
+                    SummaryTimeout = TimeSpan.FromMinutes(summaryTimeoutMinutes),
+                }
+            )
+            .GetContext(ThreadId);
+
+        var report = Assert.IsType<ConversationContextReport>(Assert.IsType<OkObjectResult>(result).Value);
+        report.Agents.Should().ContainSingle().Which.Compaction.State.Should().Be(expected);
+    }
+
     [Fact]
     public async Task GetContext_ReturnsTheExistenceHiding404_ForAThreadNobodyKnows()
     {

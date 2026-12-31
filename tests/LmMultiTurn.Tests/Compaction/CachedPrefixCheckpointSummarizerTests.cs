@@ -86,11 +86,37 @@ public sealed class CachedPrefixCheckpointSummarizerTests
     }
 
     [Fact]
+    public async Task SummarizeAsync_TheHostShapesTheOptions_ButNotTheModelTheLimitOrTheTools()
+    {
+        var agent = new FakeAgent((_, _) => [new TextMessage { Text = Json, Role = Role.Assistant }]);
+        var summarizer = new CachedPrefixCheckpointSummarizer(agent, _ => Prefix, () => [Tool])
+        {
+            // A host that builds its own options keeps none of ours.
+            ShapeOptions = _ => new GenerateReplyOptions { ModelId = "other", Temperature = 0.5f },
+        };
+
+        _ = await summarizer.SummarizeAsync(
+            Request(new ThreadFixture().Human("go").Assistant("ok")) with
+            {
+                ModelId = "summary-model",
+            }
+        );
+
+        var sent = agent.Options!;
+        (sent.ModelId, sent.Temperature, sent.MaxToken, sent.ToolChoice)
+            .Should()
+            .Be(("summary-model", 0.5f, 500, "none"));
+        sent.Functions.Should().Equal(Tool);
+    }
+
+    [Fact]
     public async Task SummarizeAsync_FailsWhenTheModelCallsATool()
     {
         var agent = new FakeAgent(
             (_, _) =>
                 [
+                    new ReasoningMessage { Reasoning = "Read it" },
+                    new TextMessage { Text = "Sure.", Role = Role.Assistant },
                     new ToolCallMessage
                     {
                         ToolCallId = "x",
@@ -103,9 +129,9 @@ public sealed class CachedPrefixCheckpointSummarizerTests
 
         var act = () => summarizer.SummarizeAsync(Request(new ThreadFixture().Human("go").Assistant("ok")));
 
-        (await act.Should().ThrowAsync<CheckpointSummaryException>())
-            .Which.Failure.Should()
-            .Be(CheckpointSummaryFailures.ToolCalled);
+        var thrown = (await act.Should().ThrowAsync<CheckpointSummaryException>()).Which;
+        thrown.Failure.Should().Be(CheckpointSummaryFailures.ToolCalled);
+        (thrown.ReplyChars, thrown.ThinkingChars).Should().Be((5, 7));
     }
 
     [Fact]

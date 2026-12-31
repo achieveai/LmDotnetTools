@@ -16,16 +16,39 @@ internal static class CheckpointSummaryReply
     /// <summary>The value of <see cref="Usage.IncompleteReasonExtraProperty" /> for an answer that ran out of room.</summary>
     private const string OutOfTokens = "max_output_tokens";
 
+    /// <summary>The fields the prompt asks for: the only names <see cref="CheckpointSummaryResponse.DroppedFields" /> gets here.</summary>
+    public static readonly IReadOnlySet<string> FieldNames = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "instructions",
+        "goals",
+        "decisions",
+        "tasks",
+        "artifacts",
+        "headlines",
+        "agent_outcomes",
+        "narrative",
+    };
+
     private static readonly JsonDocumentOptions DocumentOptions = new()
     {
         CommentHandling = JsonCommentHandling.Skip,
         AllowTrailingCommas = true,
     };
 
+    // An item is read again from its own text, so it needs the document's tolerance too.
     private static readonly JsonSerializerOptions ItemOptions = new()
     {
         PropertyNameCaseInsensitive = true,
-        // "seq": "12" is a seq; the validator still checks the quote against that row.
+        ReadCommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true,
+    };
+
+    /// <summary>
+    ///     Also takes <c>"seq": "12"</c>. For quotes only: the validator checks each against the row it names, and nothing
+    ///     checks an artifact's origin.
+    /// </summary>
+    private static readonly JsonSerializerOptions QuoteOptions = new(ItemOptions)
+    {
         NumberHandling = JsonNumberHandling.AllowReadingFromString,
     };
 
@@ -38,15 +61,22 @@ internal static class CheckpointSummaryReply
         var summary = Parse(text, out var dropped, out var failure);
         return summary is not null
             ? new CheckpointSummaryResponse(summary, usage) { DroppedFields = dropped }
-            : throw new CheckpointSummaryException(
-                WasCutOff(usage?.Usage, maxOutputTokens) ? CheckpointSummaryFailures.CutOff : failure,
-                usage
-            )
-            {
-                ReplyChars = text.Length,
-                ThinkingChars = reply.Where(IsThinking).OfType<ICanGetText>().Sum(m => m.GetText()?.Length ?? 0),
-            };
+            // A whole object without a narrative was not cut off, whatever the call used.
+            : throw Unusable(
+                failure != CheckpointSummaryFailures.NoNarrative && WasCutOff(usage?.Usage, maxOutputTokens)
+                    ? CheckpointSummaryFailures.CutOff
+                    : failure,
+                reply
+            );
     }
+
+    /// <summary>The exception for <paramref name="reply" />, with what the call used and the reply's sizes.</summary>
+    public static CheckpointSummaryException Unusable(string failure, IReadOnlyList<IMessage> reply) =>
+        new(failure, reply.OfType<UsageMessage>().LastOrDefault())
+        {
+            ReplyChars = VisibleText(reply).Length,
+            ThinkingChars = reply.Where(IsThinking).OfType<ICanGetText>().Sum(m => m.GetText()?.Length ?? 0),
+        };
 
     /// <summary>The reply without its usage row and the model's thinking, which may hold braces of its own.</summary>
     private static string VisibleText(IEnumerable<IMessage> reply) =>
@@ -94,9 +124,9 @@ internal static class CheckpointSummaryReply
             var narrative = fields.Text("narrative");
             var summary = new CheckpointSummary
             {
-                Instructions = fields.List<QuotedItem>("instructions", q => q.Quote is not null),
+                Instructions = fields.List<QuotedItem>("instructions", q => q.Quote is not null, QuoteOptions),
                 Goals = fields.List<string>("goals", _ => true),
-                Decisions = fields.List<QuotedItem>("decisions", q => q.Quote is not null),
+                Decisions = fields.List<QuotedItem>("decisions", q => q.Quote is not null, QuoteOptions),
                 Tasks = fields.List<TaskRef>("tasks", t => t.Title is not null && t.Status is not null),
                 Artifacts = fields.List<ArtifactRef>("artifacts", a => a.Path is not null),
                 Headlines = fields.Map("headlines"),
@@ -122,20 +152,24 @@ internal static class CheckpointSummaryReply
 
         public IReadOnlyList<string> Dropped => [.. _dropped];
 
-        public string? Text(string field) => Find(field) is { } value ? Read<string>(field, value) : null;
+        /// <summary>The last readable text of the field that is not blank.</summary>
+        public string? Text(string field) =>
+            Find(field, JsonValueKind.String)
+                .Select(value => Read<string>(field, value))
+                .LastOrDefault(text => !string.IsNullOrWhiteSpace(text));
 
-        public List<T> List<T>(string field, Func<T, bool> isWhole)
+        public List<T> List<T>(string field, Func<T, bool> isWhole, JsonSerializerOptions? options = null)
             where T : class
         {
             var items = new List<T>();
-            if (Find(field, JsonValueKind.Array) is not { } array)
+            if (Find(field, JsonValueKind.Array) is not [.., var array])
             {
                 return items;
             }
 
             foreach (var element in array.EnumerateArray())
             {
-                if (Read<T>(field, element) is not { } item)
+                if (Read<T>(field, element, options) is not { } item)
                 {
                     continue;
                 }
@@ -157,7 +191,7 @@ internal static class CheckpointSummaryReply
         public Dictionary<string, string> Map(string field)
         {
             var entries = new Dictionary<string, string>(StringComparer.Ordinal);
-            if (Find(field, JsonValueKind.Object) is not { } map)
+            if (Find(field, JsonValueKind.Object) is not [.., var map])
             {
                 return entries;
             }
@@ -177,38 +211,39 @@ internal static class CheckpointSummaryReply
             return entries;
         }
 
-        /// <summary>The field's value; null when it is absent or null, or, noted as dropped, of another kind.</summary>
-        private JsonElement? Find(string field, JsonValueKind? kind = null)
+        /// <summary>
+        ///     The field's values of the asked kind, in order: a model may write a field twice, and the last one it wrote
+        ///     well is the one to use. One of another kind is noted as dropped; null is like absent.
+        /// </summary>
+        private List<JsonElement> Find(string field, JsonValueKind kind)
         {
-            JsonElement? found = null;
+            var found = new List<JsonElement>();
             foreach (var property in root.EnumerateObject())
             {
-                if (string.Equals(NameOf(property), field, StringComparison.OrdinalIgnoreCase))
+                if (!string.Equals(NameOf(property), field, StringComparison.OrdinalIgnoreCase))
                 {
-                    found = property.Value;
+                    continue;
+                }
+
+                if (property.Value.ValueKind == kind)
+                {
+                    found.Add(property.Value);
+                }
+                else if (property.Value.ValueKind != JsonValueKind.Null)
+                {
+                    _ = _dropped.Add(field);
                 }
             }
 
-            if (found is not { ValueKind: not JsonValueKind.Null } value)
-            {
-                return null;
-            }
-
-            if (kind is null || value.ValueKind == kind)
-            {
-                return value;
-            }
-
-            _ = _dropped.Add(field);
-            return null;
+            return found;
         }
 
-        private T? Read<T>(string field, JsonElement element)
+        private T? Read<T>(string field, JsonElement element, JsonSerializerOptions? options = null)
             where T : class
         {
             try
             {
-                if (element.Deserialize<T>(ItemOptions) is { } value)
+                if (element.Deserialize<T>(options ?? ItemOptions) is { } value)
                 {
                     return value;
                 }

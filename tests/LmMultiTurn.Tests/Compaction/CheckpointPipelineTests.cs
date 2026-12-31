@@ -1627,6 +1627,7 @@ public sealed class CheckpointPipelineTests : IAsyncLifetime
         TimeSpan? timeout = null,
         bool fallback = false,
         Action<UsageMessage>? record = null,
+        long? window = null,
         CancellationToken ct = default
     )
     {
@@ -1651,6 +1652,7 @@ public sealed class CheckpointPipelineTests : IAsyncLifetime
             {
                 SummaryMaxOutputTokens = 1_000,
                 SummaryRetryOutputTokens = 2_000,
+                SummaryWindowTokens = window,
                 SummaryFallback = fallback,
                 RecordUsage = record ?? (u => recorded.Add(u.GenerationId)),
             },
@@ -1682,13 +1684,69 @@ public sealed class CheckpointPipelineTests : IAsyncLifetime
     [Fact]
     public async Task Run_ASecondCutOff_EndsThePass_WithCallsToSpare()
     {
-        var summarizer = new ScriptedSummarizer(r => throw CutOff(r.RetryAfterCutOff ? "gen-b" : "gen-a"));
+        // A provider that gives both calls one id must not have them counted as one.
+        var summarizer = new ScriptedSummarizer(_ => throw CutOff("gen-a"));
 
         var (result, recorded) = await RunAsync(summarizer, attempts: 5);
 
         result.Reason.Should().Be(CompactionReasons.SummaryCallFailed);
         summarizer.Requests.Should().HaveCount(2, "a third call would be the second one again");
-        recorded.Should().Equal("gen-a", "gen-b");
+        recorded.Should().Equal("cp-1:summary", "cp-1:summary:2");
+    }
+
+    [Theory]
+    [InlineData(null, 100, 2_000)] // Window unknown.
+    [InlineData(10_000L, 100, 2_000)]
+    [InlineData(10_000L, 8_000, 1_500)] // What 8,000 of input and the note leave.
+    [InlineData(10_000L, 8_900, 1_000)] // No room: the limit the provider just accepted.
+    [InlineData(10_000L, 0, 1_000)] // The input was not counted.
+    public async Task Run_TheRetryAfterACutOff_GetsNoMoreThanTheWindowLeaves(long? window, int input, int expected)
+    {
+        var used = new UsageMessage
+        {
+            Usage = new Usage { PromptTokens = input, CompletionTokens = 1_000 },
+        };
+        var summarizer = new ScriptedSummarizer(_ =>
+            throw new CheckpointSummaryException(CheckpointSummaryFailures.CutOff, used)
+        );
+
+        _ = await RunAsync(summarizer, window: window);
+
+        summarizer.Requests.Select(r => r.MaxOutputTokens).Should().Equal(1_000, expected);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Run_StoppedByTheHostWhileItRecordsTheUsage_LeavesNoCheckpointInFlight(bool usable)
+    {
+        using var stop = new CancellationTokenSource();
+        var summarizer = new ScriptedSummarizer(_ => usable ? Task.FromResult(GoodSummary()) : throw CutOff());
+
+        var act = () => RunAsync(summarizer, attempts: 1, record: _ => stop.Cancel(), ct: stop.Token);
+
+        await act.Should().ThrowAsync<OperationCanceledException>();
+        var entry = (await CompactionStateProjection.LoadAsync(_harness.Reopen("memory"), Thread))!.Find("cp-1")!;
+        (entry.Status, entry.Reason).Should().Be((CheckpointStatus.Rejected, CheckpointReasons.Abandoned));
+    }
+
+    [Fact]
+    public async Task Run_NamesFromAHostsSummarizer_AreNotLogged()
+    {
+        const string secret = "SECRET-CONVERSATION-TEXT";
+        var logger = new ListLogger();
+        var calls = 0;
+        var summarizer = new ScriptedSummarizer(_ =>
+            ++calls == 1
+                ? throw new CheckpointSummaryException(secret, SummaryUsage())
+                : Task.FromResult(GoodSummary() with { DroppedFields = ["goals", secret] })
+        );
+
+        _ = await RunAsync(summarizer, logger: logger);
+
+        logger.Entries.Should().Contain(e => Equals(e.Properties.GetValueOrDefault("SummaryFailure"), "other"));
+        logger.Entries.Should().Contain(e => Equals(e.Properties.GetValueOrDefault("DroppedFields"), "goals, other"));
+        logger.Entries.Should().NotContain(e => e.Message.Contains(secret));
     }
 
     [Fact]
@@ -1726,10 +1784,7 @@ public sealed class CheckpointPipelineTests : IAsyncLifetime
             Task.FromResult(
                 new CheckpointSummaryResponse(
                     new CheckpointSummary { Narrative = new string('n', 20_000) },
-                    SummaryUsage() with
-                    {
-                        GenerationId = "",
-                    }
+                    SummaryUsage()
                 )
             )
         );
@@ -1737,7 +1792,7 @@ public sealed class CheckpointPipelineTests : IAsyncLifetime
         var (result, recorded) = await RunAsync(summarizer);
 
         result.Reason.Should().Be("validation_failed:V7");
-        recorded.Should().Equal(["cp-1:summary"], "an empty generation id is none");
+        recorded.Should().Equal("cp-1:summary");
     }
 
     [Fact]

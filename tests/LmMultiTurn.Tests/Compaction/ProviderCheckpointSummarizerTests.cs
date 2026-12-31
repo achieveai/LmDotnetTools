@@ -360,9 +360,14 @@ public sealed class ProviderCheckpointSummarizerTests
     [InlineData("{\"goals\":[\"green\"]}", CheckpointSummaryFailures.NoNarrative)]
     [InlineData("{\"goals\":[\"green\"],\"narrative\":[\"Did it.\"]}", CheckpointSummaryFailures.NoNarrative)]
     [InlineData("{\"goals\":[\"green\"],\"narrative\":\" \"}", CheckpointSummaryFailures.NoNarrative)]
-    public async Task SummarizeAsync_AnUnusableAnswer_SaysWhy_AndKeepsWhatTheCallUsed(string text, string failure)
+    [InlineData("{\"goals\":[\"green\"]}", CheckpointSummaryFailures.NoNarrative, 8_000)] // Whole, so not cut off.
+    public async Task SummarizeAsync_AnUnusableAnswer_SaysWhy_AndKeepsWhatTheCallUsed(
+        string text,
+        string failure,
+        int outputTokens = 500
+    )
     {
-        var usage = Spent(500);
+        var usage = Spent(outputTokens);
 
         var act = () => SummarizeAsync(8_000, Reply(text), usage);
 
@@ -451,6 +456,64 @@ public sealed class ProviderCheckpointSummarizerTests
     }
 
     [Fact]
+    public async Task SummarizeAsync_AnItemWithACommentOrATrailingComma_IsKept_BesideAMalformedOne()
+    {
+        var response = await SummarizeAsync(
+            null,
+            Reply(
+                """
+                {"instructions":[{"seq":1,/* the ask */"quote":"flaky",},{"seq":2,"quote":"green",},{"seq":"one","quote":"x"}],
+                 "goals":["green",],"narrative":"Did it.",}
+                """
+            )
+        );
+
+        response
+            .Summary.Instructions.Should()
+            .Equal(new QuotedItem { Seq = 1, Quote = "flaky" }, new QuotedItem { Seq = 2, Quote = "green" });
+        response.DroppedFields.Should().Equal("instructions");
+    }
+
+    [Fact]
+    public async Task SummarizeAsync_ANumberInQuotes_IsASeqForAQuoteOnly()
+    {
+        var response = await SummarizeAsync(
+            null,
+            Reply(
+                """
+                {"decisions":[{"seq":"2","quote":"q"}],"narrative":"Did it.",
+                 "artifacts":[{"path":"a.cs","origin_seq":"0"},{"path":"b.cs","origin_seq":3}]}
+                """
+            )
+        );
+
+        response.Summary.Decisions.Should().Equal(new QuotedItem { Seq = 2, Quote = "q" });
+        response
+            .Summary.Artifacts.Should()
+            .Equal([new ArtifactRef { Path = "b.cs", OriginSeq = 3 }], "nothing checks an artifact's origin later");
+        response.DroppedFields.Should().Equal("artifacts");
+    }
+
+    [Fact]
+    public async Task SummarizeAsync_AFieldWrittenTwice_KeepsTheLastReadableOne_AndNamesTheOther()
+    {
+        var response = await SummarizeAsync(
+            null,
+            Reply(
+                """
+                {"goals":["old"],"goals":["green"],"goals":"text","tasks":[{"title":"rerun","status":"open"}],"tasks":null,
+                 "narrative":"Did it.","narrative":["list"]}
+                """
+            )
+        );
+
+        response.Summary.Goals.Should().Equal("green");
+        response.Summary.Tasks.Should().Equal(new TaskRef { Title = "rerun", Status = "open" });
+        response.Summary.Narrative.Should().Be("Did it.");
+        response.DroppedFields.Should().Equal("goals", "narrative");
+    }
+
+    [Fact]
     public async Task SummarizeAsync_HalfASurrogatePair_CostsOnlyItsItem()
     {
         var response = await SummarizeAsync(
@@ -477,19 +540,27 @@ public sealed class ProviderCheckpointSummarizerTests
     }
 
     [Fact]
-    public async Task SummarizeAsync_SendsTheOptionsTheHostShaped()
+    public async Task SummarizeAsync_SendsTheOptionsTheHostShaped_ButItsOwnModelLimitAndTools()
     {
         var agent = new FakeAgent((_, _) => [Reply(Json)]);
         var summarizer = new ProviderCheckpointSummarizer(agent)
         {
-            ShapeOptions = o => o with { Temperature = 0.5f, MaxToken = o.MaxToken + 1 },
+            ShapeOptions = o =>
+                o with
+                {
+                    Temperature = 0.5f,
+                    ModelId = "other",
+                    MaxToken = o.MaxToken + 1,
+                    Functions = [new FunctionContract { Name = "Read" }],
+                },
         };
 
         _ = await summarizer.SummarizeAsync(Request(new ThreadFixture().Human("go")) with { MaxOutputTokens = 100 });
 
         (agent.Options!.ModelId, agent.Options.Temperature, agent.Options.MaxToken)
             .Should()
-            .Be(("summary-model", 0.5f, 101));
+            .Be(("summary-model", 0.5f, 100));
+        agent.Options.Functions.Should().BeNull();
     }
 
     [Fact]

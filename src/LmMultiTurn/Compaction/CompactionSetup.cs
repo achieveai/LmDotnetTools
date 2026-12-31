@@ -33,9 +33,11 @@ public sealed record CompactionSetup
     ///     ask for little thinking: how that is said differs per provider, and thinking counts toward
     ///     <see cref="CompactionOptions.SummaryMaxOutputTokens" />, so a model left at its default can use up the whole
     ///     answer before it writes a word of it. <see cref="GenerateReplyOptions.ModelId" /> names the model the call goes
-    ///     to. Leave <see cref="GenerateReplyOptions.MaxToken" /> to <see cref="CompactionOptions" />, which the retry, the
-    ///     timeout and the log go by. With <see cref="SummaryPrefixMode.CachedPrefix" />, a change the provider's prompt cache depends on costs the
-    ///     cached prefix. Ignored when <see cref="Summarizer"/> is supplied.
+    ///     to. The model, <see cref="GenerateReplyOptions.MaxToken" /> and the tools (<see cref="GenerateReplyOptions.Functions" />,
+    ///     <see cref="GenerateReplyOptions.BuiltInTools" />, <see cref="GenerateReplyOptions.ToolChoice" />) stay as
+    ///     <see cref="CompactionOptions" /> and the loop set them: a change to them is ignored. With
+    ///     <see cref="SummaryPrefixMode.CachedPrefix" />, a change the provider's prompt cache depends on costs the cached
+    ///     prefix. Ignored when <see cref="Summarizer"/> is supplied.
     /// </summary>
     public Func<GenerateReplyOptions, GenerateReplyOptions>? ShapeSummaryOptions { get; init; }
 

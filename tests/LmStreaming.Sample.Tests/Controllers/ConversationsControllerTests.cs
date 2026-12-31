@@ -6,6 +6,7 @@ using AchieveAi.LmDotnetTools.LmCore.Identity;
 using AchieveAi.LmDotnetTools.LmCore.Middleware;
 using AchieveAi.LmDotnetTools.LmCore.Models;
 using AchieveAi.LmDotnetTools.LmMultiTurn.ClientTools;
+using AchieveAi.LmDotnetTools.LmMultiTurn.Compaction;
 using AchieveAi.LmDotnetTools.LmMultiTurn.SubAgents;
 using AchieveAi.LmDotnetTools.LmMultiTurn.Triggers;
 using AchieveAi.LmDotnetTools.LmMultiTurn.UsageAccounting;
@@ -40,7 +41,8 @@ public class ConversationsControllerTests
         SandboxSessionRegistry? sandboxSessionRegistry = null,
         SandboxEnvApplier? envApplier = null,
         ConversationAuthorizer? authorizer = null,
-        TimeProvider? timeProvider = null
+        TimeProvider? timeProvider = null,
+        CompactionOptions? compactionOptions = null
     )
     {
         return new ConversationsController(
@@ -60,6 +62,7 @@ public class ConversationsControllerTests
             new ConversationDescendantScanner(store, NullLogger<ConversationDescendantScanner>.Instance),
             // Named, not positional: the controller has more than one optional trailing parameter, so a
             // positional argument here silently binds to whichever one happens to come first.
+            compactionOptions: compactionOptions,
             sandboxSessionRegistry: sandboxSessionRegistry,
             envApplier: envApplier
         );

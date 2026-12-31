@@ -57,17 +57,13 @@ public sealed class CachedPrefixCheckpointSummarizer(
             Functions = functions(),
             ToolChoice = "none",
             MaxToken = request.MaxOutputTokens,
-        };
+        }.Shaped(ShapeOptions);
 
-        options = ShapeOptions?.Invoke(options) ?? options;
         var reply = (await providerAgent.GenerateReplyAsync(messages, options, ct).ConfigureAwait(false)).ToList();
         if (reply.Any(m => m is ToolCallMessage or ICanGetToolCalls))
         {
             // The checkpoint is not built from it.
-            throw new CheckpointSummaryException(
-                CheckpointSummaryFailures.ToolCalled,
-                reply.OfType<UsageMessage>().LastOrDefault()
-            );
+            throw CheckpointSummaryReply.Unusable(CheckpointSummaryFailures.ToolCalled, reply);
         }
 
         return CheckpointSummaryReply.Read(reply, options.MaxToken);

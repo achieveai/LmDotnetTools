@@ -447,9 +447,10 @@ public sealed record CompactionOptions
     }
 
     /// <summary>
-    ///     The output-token limit of the call after a cut-off answer: twice <see cref="SummaryMaxOutputTokens" />, or less
-    ///     in a small window, where it takes only what <see cref="SummaryPromptCharBudget" /> leaves unused. That budget
-    ///     bounds the prompt of <see cref="SummaryPrefixMode.Cold" /> only; a cached prefix is as long as the chat's own.
+    ///     The most the call after a cut-off answer may write: twice <see cref="SummaryMaxOutputTokens" />, or less in a
+    ///     small window, where it takes only what <see cref="SummaryPromptCharBudget" /> leaves unused. That budget bounds
+    ///     the prompt of <see cref="SummaryPrefixMode.Cold" /> only, so in a known window the call also gets no more than
+    ///     the cut-off call's measured input left free.
     /// </summary>
     public int SummaryRetryOutputTokens(long? summaryWindowTokens)
     {

@@ -93,9 +93,8 @@ public sealed class ProviderCheckpointSummarizer(
             ModelId = request.ModelId ?? defaultModelId ?? string.Empty,
             Functions = null,
             MaxToken = request.MaxOutputTokens,
-        };
+        }.Shaped(ShapeOptions);
 
-        options = ShapeOptions?.Invoke(options) ?? options;
         var reply = (await providerAgent.GenerateReplyAsync(messages, options, ct).ConfigureAwait(false)).ToList();
         return CheckpointSummaryReply.Read(reply, options.MaxToken);
     }

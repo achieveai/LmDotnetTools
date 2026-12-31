@@ -1106,13 +1106,13 @@ public class CompactionLoopTests
                 Usage = new Usage { PromptTokens = 50, CompletionTokens = outputTokens },
             };
 
-        var options = Options(CompactionMode.Compact) with { SummaryPrefixMode = mode };
+        var options = Options(CompactionMode.Compact) with { SummaryPrefixMode = mode, SummaryMaxOutputTokens = 200 };
         await using var h = new Harness(
             EchoThenDone(7),
             options,
             _ => Window,
             realSummarizer: true,
-            shapeSummaryOptions: o => o with { Temperature = 0.25f }
+            shapeSummaryOptions: o => o with { Temperature = 0.25f, MaxToken = 7 }
         );
         h.Agent.SummaryReply = call =>
             call == 1
@@ -1128,6 +1128,9 @@ public class CompactionLoopTests
         completed.IsError.Should().BeFalse(completed.ErrorMessage);
         h.Agent.SummaryRequests.Should().HaveCount(2);
         h.Agent.SummaryOptions.Should().OnlyContain(o => o!.Temperature == 0.25f, "the host shapes every call");
+        h.Agent.SummaryOptions.Select(o => o!.MaxToken)
+            .Should()
+            .Equal([200, 400], "but not how long the answer may be");
         h.Agent.SummaryRequests[1][^1]
             .Should()
             .BeOfType<TextMessage>()
@@ -1141,6 +1144,73 @@ public class CompactionLoopTests
             .ToList();
         paid.Select(r => r.OutputTokens).Should().BeEquivalentTo([options.SummaryMaxOutputTokens, 10]);
         paid.Should().OnlyContain(r => r.CompactionCheckpointId == checkpoint.CheckpointId);
+    }
+
+    [Fact]
+    public async Task StoppedDuringTheRetryOfACutOffSummary_AfterARestart_KeepsTheFirstCallsCost_AndNoOpenCheckpoint()
+    {
+        await using var stores = new ConversationStoreHarness();
+        var options = Options(CompactionMode.Compact);
+        async Task<List<UsageRecord>> PaidAsync() =>
+            [
+                .. (await ConversationUsageProjection.LoadRecordsAsync(stores.Reopen("sqlite"), Thread)).Where(r =>
+                    r.ExecutionKind == UsageExecutionKind.Compaction
+                ),
+            ];
+        await using (
+            var h = new Harness(
+                EchoThenDone(7),
+                options,
+                _ => Window,
+                store: stores.Open("sqlite"),
+                realSummarizer: true
+            )
+        )
+        {
+            var retrying = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var stopped = new ManualResetEventSlim();
+            h.Agent.SummaryReply = call =>
+            {
+                if (call == 1)
+                {
+                    return
+                    [
+                        new TextMessage { Text = "{\"goals\":[", Role = Role.Assistant },
+                        new UsageMessage
+                        {
+                            Usage = new Usage { PromptTokens = 50, CompletionTokens = options.SummaryMaxOutputTokens },
+                        },
+                    ];
+                }
+
+                _ = retrying.TrySetResult();
+                _ = stopped.Wait(TimeSpan.FromSeconds(10));
+                throw new OperationCanceledException();
+            };
+            var run = h.RunAsync("start");
+            await retrying.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await WaitUntilAsync(async () => (await PaidAsync()).Count == 1, "the first call's cost to be saved");
+            (await h.StateAsync())!.History.Should().Contain(c => c.Status == CheckpointStatus.Prepared);
+
+            await h.CancelAsync();
+            stopped.Set();
+            _ = await Record.ExceptionAsync(() => run);
+        }
+
+        await using var restarted = new Harness(
+            EchoThenDone(0),
+            options,
+            _ => 1_000_000,
+            store: stores.Reopen("sqlite")
+        );
+        (await restarted.RunAsync("continue")).IsError.Should().BeFalse();
+
+        (await restarted.StateAsync())!
+            .History.Should()
+            .ContainSingle()
+            .Which.Should()
+            .BeEquivalentTo(new { Status = CheckpointStatus.Rejected, Reason = CheckpointReasons.Abandoned });
+        (await PaidAsync()).Should().ContainSingle().Which.OutputTokens.Should().Be(options.SummaryMaxOutputTokens);
     }
 
     [Fact]

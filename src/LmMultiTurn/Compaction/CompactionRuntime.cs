@@ -2757,6 +2757,7 @@ internal sealed class CompactionRuntime
             FromAgent = _host.AgentId,
             SummaryMaxOutputTokens = Options.SummaryMaxOutputTokens,
             SummaryRetryOutputTokens = Options.SummaryRetryOutputTokens(summaryWindow),
+            SummaryWindowTokens = summaryWindow,
             RecordUsage = usage => _host.RecordSummaryUsage?.Invoke(usage, checkpointId, summaryModel),
             SummaryRowCharCap = Options.SummaryRowCharCap,
             SummaryPromptCharBudget = Options.SummaryPromptCharBudget(summaryWindow),

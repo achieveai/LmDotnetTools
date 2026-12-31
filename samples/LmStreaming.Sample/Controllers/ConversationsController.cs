@@ -1064,6 +1064,9 @@ public class ConversationsController(
             {
                 TimeProvider = timeProvider,
                 LiveObservation = id => LiveLoop(id)?.LatestContextObservation,
+                InFlightAbandonedAfter = ConversationContextReportOptions.InFlightAbandonedAfterFor(
+                    compactionOptions ?? new CompactionOptions()
+                ),
             },
             ct
         );

@@ -58,7 +58,11 @@ $reviewedRetiredMeasuredIds = @(
     # resends the full history, so chaining billed every earlier reply again as uncached input.
     # Both old names now state a removed behaviour, so they retire.
     "dotnet|tests/GithubCopilotProvider.Tests/AchieveAi.LmDotnetTools.GithubCopilotProvider.Tests.csproj|AchieveAi.LmDotnetTools.GithubCopilotProvider.Tests.Agents.CopilotResponsesWebSocketClientTests.Chains_previous_response_id_across_turns()",
-    "dotnet|tests/GithubCopilotProvider.Tests/AchieveAi.LmDotnetTools.GithubCopilotProvider.Tests.csproj|AchieveAi.LmDotnetTools.GithubCopilotProvider.Tests.Agents.CopilotResponsesWebSocketClientRetryTests.Truncated_turn_does_not_advance_previous_response_id()"
+    "dotnet|tests/GithubCopilotProvider.Tests/AchieveAi.LmDotnetTools.GithubCopilotProvider.Tests.csproj|AchieveAi.LmDotnetTools.GithubCopilotProvider.Tests.Agents.CopilotResponsesWebSocketClientRetryTests.Truncated_turn_does_not_advance_previous_response_id()",
+    # achieveai/LmDotnetTools#1086 moves reading the summary out of ProviderCheckpointSummarizer.ParseSummary, which is
+    # gone. Both rules are now pinned through SummarizeAsync, where an unusable answer throws instead of giving null.
+    "dotnet|tests/LmMultiTurn.Tests/LmMultiTurn.Tests.csproj|LmMultiTurn.Tests.Compaction.ProviderCheckpointSummarizerTests.ParseSummary_ReturnsNull_WhenThereIsNoObject(string)",
+    "dotnet|tests/LmMultiTurn.Tests/LmMultiTurn.Tests.csproj|LmMultiTurn.Tests.Compaction.ProviderCheckpointSummarizerTests.ParseSummary_ToleratesFencesAndProse_AndMapsEveryField()"
 )
 
 function Assert-MeasuredCorpus {
