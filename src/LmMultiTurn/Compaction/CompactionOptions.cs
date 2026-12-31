@@ -460,9 +460,9 @@ public sealed record CompactionOptions
 
     /// <summary>
     ///     The longest the summary calls of one checkpoint can take: every one timing out, all but the first with the
-    ///     longer time a retry after a cut-off answer gets.
+    ///     longer time a retry after a cut-off answer gets, and one more call where the provider refused the larger limit.
     /// </summary>
-    internal TimeSpan LongestSummaryPass => SummaryTimeout * (1 + (2 * (SummaryAttempts - 1)));
+    internal TimeSpan LongestSummaryPass => SummaryTimeout * (2 * SummaryAttempts);
 
     /// <summary>The per-result view cap in characters for a usable window of <paramref name="usableTokens"/>.</summary>
     public int ToolResultViewCapChars(long? usableTokens)

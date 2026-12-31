@@ -158,57 +158,67 @@ internal static class CheckpointSummaryReply
                 .Select(value => Read<string>(field, value))
                 .LastOrDefault(text => !string.IsNullOrWhiteSpace(text));
 
+        /// <summary>The last array of the field with a readable item, or that is empty on purpose.</summary>
         public List<T> List<T>(string field, Func<T, bool> isWhole, JsonSerializerOptions? options = null)
             where T : class
         {
-            var items = new List<T>();
-            if (Find(field, JsonValueKind.Array) is not [.., var array])
+            foreach (var array in Find(field, JsonValueKind.Array).AsEnumerable().Reverse())
             {
-                return items;
+                var items = new List<T>();
+                foreach (var element in array.EnumerateArray())
+                {
+                    if (Read<T>(field, element, options) is not { } item)
+                    {
+                        continue;
+                    }
+
+                    // A required member can still be an explicit null.
+                    if (isWhole(item))
+                    {
+                        items.Add(item);
+                    }
+                    else
+                    {
+                        _ = _dropped.Add(field);
+                    }
+                }
+
+                if (items.Count > 0 || array.GetArrayLength() == 0)
+                {
+                    return items;
+                }
             }
 
-            foreach (var element in array.EnumerateArray())
-            {
-                if (Read<T>(field, element, options) is not { } item)
-                {
-                    continue;
-                }
-
-                // A required member can still be an explicit null.
-                if (isWhole(item))
-                {
-                    items.Add(item);
-                }
-                else
-                {
-                    _ = _dropped.Add(field);
-                }
-            }
-
-            return items;
+            return [];
         }
 
+        /// <summary>The last object of the field with a readable entry, or that is empty on purpose.</summary>
         public Dictionary<string, string> Map(string field)
         {
-            var entries = new Dictionary<string, string>(StringComparer.Ordinal);
-            if (Find(field, JsonValueKind.Object) is not [.., var map])
+            foreach (var map in Find(field, JsonValueKind.Object).AsEnumerable().Reverse())
             {
-                return entries;
+                var entries = new Dictionary<string, string>(StringComparer.Ordinal);
+                var isEmpty = true;
+                foreach (var entry in map.EnumerateObject())
+                {
+                    isEmpty = false;
+                    if (Read<string>(field, entry.Value) is { } value && NameOf(entry) is { } name)
+                    {
+                        entries[name] = value;
+                    }
+                    else
+                    {
+                        _ = _dropped.Add(field);
+                    }
+                }
+
+                if (entries.Count > 0 || isEmpty)
+                {
+                    return entries;
+                }
             }
 
-            foreach (var entry in map.EnumerateObject())
-            {
-                if (Read<string>(field, entry.Value) is { } value && NameOf(entry) is { } name)
-                {
-                    entries[name] = value;
-                }
-                else
-                {
-                    _ = _dropped.Add(field);
-                }
-            }
-
-            return entries;
+            return new Dictionary<string, string>(StringComparer.Ordinal);
         }
 
         /// <summary>

@@ -571,22 +571,22 @@ internal sealed class CheckpointPipeline(
             };
         }
 
-        _ = await CompactionStateProjection
-            .PrepareAsync(
-                store,
-                threadId,
-                checkpointId,
-                request.Cut.Seq,
-                watermark,
-                request.Trigger,
-                _clock.GetUtcNow(),
-                ct
-            )
-            .ConfigureAwait(false);
-
         CheckpointBuildResult build;
+        CompactionState? committed = null;
         try
         {
+            _ = await CompactionStateProjection
+                .PrepareAsync(
+                    store,
+                    threadId,
+                    checkpointId,
+                    request.Cut.Seq,
+                    watermark,
+                    request.Trigger,
+                    _clock.GetUtcNow(),
+                    ct
+                )
+                .ConfigureAwait(false);
             build = await BuildAsync(request, ct).ConfigureAwait(false);
             // A host told what a call used can stop the run there, after the last wait that would have noticed.
             ct.ThrowIfCancellationRequested();
@@ -602,21 +602,39 @@ internal sealed class CheckpointPipeline(
                         ct
                     )
                     .ConfigureAwait(false);
+                committed = await CompactionStateProjection
+                    .TryCommitAsync(store, threadId, checkpointId, _clock.GetUtcNow(), ct)
+                    .ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)
         {
-            // A cancelled pass must not leave an entry that looks in flight to the next one.
-            _ = await CompactionStateProjection
-                .RejectAsync(
-                    store,
-                    threadId,
+            // A cancelled pass must not leave an entry that looks in flight to the next one. No row was appended yet, so
+            // a commit that was saved just before the cancel is given up too.
+            try
+            {
+                _ = await CompactionStateProjection
+                    .RejectAsync(
+                        store,
+                        threadId,
+                        checkpointId,
+                        CheckpointReasons.Abandoned,
+                        _clock.GetUtcNow(),
+                        CancellationToken.None
+                    )
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                // The caller must still see its own cancel: a manual compaction is queued again only then.
+                _options.Logger.LogWarning(
+                    "The cancelled checkpoint {CheckpointId} of thread {ThreadId} could not be abandoned: {ExceptionType}",
                     checkpointId,
-                    CheckpointReasons.Abandoned,
-                    _clock.GetUtcNow(),
-                    CancellationToken.None
-                )
-                .ConfigureAwait(false);
+                    threadId,
+                    ex.GetType().Name
+                );
+            }
+
             throw;
         }
 
@@ -630,42 +648,41 @@ internal sealed class CheckpointPipeline(
         }
 
         var checkpoint = build.Checkpoint!;
-        var committed = await CompactionStateProjection
-            .TryCommitAsync(store, threadId, checkpointId, _clock.GetUtcNow(), ct)
-            .ConfigureAwait(false);
         var entry = committed?.Find(checkpointId);
         if (entry?.Status != CheckpointStatus.Committed)
         {
             return Rejected(build, entry?.Reason ?? CheckpointReasons.StaleWatermark);
         }
 
+        // The rest is a few short writes. A cancel between them would leave the entry looking in flight, so they are finished.
+        var finish = CancellationToken.None;
         var persisted = MessagePersistenceConverter.ToPersistedMessage(checkpoint, threadId, request.RunId);
         try
         {
-            await store.AppendMessagesAsync(threadId, [persisted], ct).ConfigureAwait(false);
+            await store.AppendMessagesAsync(threadId, [persisted], finish).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception)
         {
             _ = await CompactionStateProjection
-                .RejectAsync(store, threadId, checkpointId, CompactionReasons.PersistFailed, _clock.GetUtcNow(), ct)
+                .RejectAsync(store, threadId, checkpointId, CompactionReasons.PersistFailed, _clock.GetUtcNow(), finish)
                 .ConfigureAwait(false);
             return Rejected(build, CompactionReasons.PersistFailed);
         }
 
         var appended = await store
-            .LoadMessageRangeAsync(threadId, watermark + 1, long.MaxValue, limit: 1_000, ct)
+            .LoadMessageRangeAsync(threadId, watermark + 1, long.MaxValue, limit: 1_000, finish)
             .ConfigureAwait(false);
         var rowSeq = appended.FirstOrDefault(r => string.Equals(r.Id, persisted.Id, StringComparison.Ordinal))?.Seq;
         if (rowSeq is null)
         {
             _ = await CompactionStateProjection
-                .RejectAsync(store, threadId, checkpointId, CheckpointReasons.RowMissing, _clock.GetUtcNow(), ct)
+                .RejectAsync(store, threadId, checkpointId, CheckpointReasons.RowMissing, _clock.GetUtcNow(), finish)
                 .ConfigureAwait(false);
             return Rejected(build, CheckpointReasons.RowMissing);
         }
 
         var activated = await CompactionStateProjection
-            .ActivateAsync(store, threadId, checkpointId, rowSeq.Value, _clock.GetUtcNow(), ct)
+            .ActivateAsync(store, threadId, checkpointId, rowSeq.Value, _clock.GetUtcNow(), finish)
             .ConfigureAwait(false);
         var final = activated?.Find(checkpointId);
         if (final?.Status != CheckpointStatus.Active)
@@ -688,7 +705,8 @@ internal sealed class CheckpointPipeline(
     ///     The summary call with its timeout and retries: the first response carrying a summary, its usage stamped, or
     ///     null when every attempt threw, timed out or came back empty. After an answer that was cut off, the next attempt, if
     ///     one is left, has more room and time and a note to be brief; a second cut-off ends the pass, since nothing is
-    ///     left to change. Only the caller's own cancellation propagates.
+    ///     left to change, and so does a window without room for that attempt. A provider that refuses the larger limit
+    ///     gets the first one again. Only the caller's own cancellation propagates.
     /// </summary>
     private async Task<CheckpointSummaryResponse?> SummarizeAsync(
         CheckpointSummaryRequest summaryRequest,
@@ -698,6 +716,7 @@ internal sealed class CheckpointPipeline(
     {
         var attempts = Math.Max(1, _options.SummaryAttempts);
         var timeout = _options.SummaryTimeout;
+        int? accepted = null; // The first limit, while a call asks for a larger one the model may not allow.
         for (var attempt = 1; attempt <= attempts; attempt++)
         {
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -790,6 +809,16 @@ internal sealed class CheckpointPipeline(
                     ex.GetType().Name,
                     ProviderErrorClassifier.HttpStatusOf(ex)
                 );
+
+                // The larger limit can be over the model's own, which is not known here. A provider refuses that before
+                // the model runs, so the call with the first limit takes its place and is not counted as an attempt.
+                if (accepted is not null && paid is null && ProviderErrorClassifier.HttpStatusOf(ex) is 400 or 422)
+                {
+                    summaryRequest = summaryRequest with { MaxOutputTokens = accepted };
+                    timeout = _options.SummaryTimeout;
+                    accepted = null;
+                    attempts++;
+                }
             }
             finally
             {
@@ -807,13 +836,15 @@ internal sealed class CheckpointPipeline(
             }
 
             var room = summaryRequest.MaxOutputTokens;
-            summaryRequest = summaryRequest with
+            if (!TryGetRetryOutputTokens(request, room, paid, out var retryRoom))
             {
-                RetryAfterCutOff = true,
-                MaxOutputTokens = RetryOutputTokens(request, room, paid),
-            };
+                return null;
+            }
+
+            summaryRequest = summaryRequest with { RetryAfterCutOff = true, MaxOutputTokens = retryRoom };
             if (room > 0 && summaryRequest.MaxOutputTokens > room)
             {
+                accepted = room;
                 timeout *= (double)summaryRequest.MaxOutputTokens.Value / room.Value;
             }
         }
@@ -824,22 +855,32 @@ internal sealed class CheckpointPipeline(
     /// <summary>
     ///     The output limit of the call after a cut-off one: the configured larger one, as far as the window has room next
     ///     to that call's input, which the retry sends again. The provider's count of it is exact where an estimate of a
-    ///     cached prefix is not. Without that count, or without room, the limit stays what the provider just accepted.
+    ///     cached prefix is not. Without that count the limit stays what the provider just accepted. False when the
+    ///     window has no room for even that limit next to the longer prompt.
     /// </summary>
-    private static int? RetryOutputTokens(CheckpointBuildRequest request, int? first, UsageMessage? cutOff)
+    private static bool TryGetRetryOutputTokens(
+        CheckpointBuildRequest request,
+        int? first,
+        UsageMessage? cutOff,
+        out int? tokens
+    )
     {
-        if (request.SummaryRetryOutputTokens is not { } larger || first is not { } limit)
+        tokens = request.SummaryRetryOutputTokens ?? first;
+        if (tokens is not { } larger || first is not { } limit || request.SummaryWindowTokens is not { } window)
         {
-            return request.SummaryRetryOutputTokens ?? first;
-        }
-
-        if (request.SummaryWindowTokens is not { } window)
-        {
-            return larger;
+            return true;
         }
 
         var input = cutOff is null ? 0 : MultiTurnAgentLoop.MeasuredInputTokens(cutOff.Usage);
-        return input <= 0 ? limit : (int)Math.Clamp(window - input - RetryPromptMargin, limit, Math.Max(limit, larger));
+        if (input <= 0)
+        {
+            tokens = limit;
+            return true;
+        }
+
+        var free = window - input - RetryPromptMargin;
+        tokens = (int)Math.Clamp(free, limit, Math.Max(limit, larger));
+        return free >= limit;
     }
 
     /// <summary>Tokens kept free for what the retry's prompt adds: <see cref="ProviderCheckpointSummarizer.CutOffNote" />.</summary>
@@ -899,32 +940,17 @@ internal sealed class CheckpointPipeline(
     ///     Gives a summary call's usage the ids the usage projection keys on: the thread, the run, and the generation id
     ///     <c>{checkpointId}:summary</c>, with the attempt's number from the second one on, so the attempt id
     ///     <c>{threadId}:{generationId}</c> is what <c>UsageRecordMapper</c> derives for the same message. The provider's
-    ///     own id is only logged: one that repeats across calls would merge two paid calls into one record.
+    ///     own id is not used: one that repeats across calls would merge two paid calls into one record. Nor is it logged:
+    ///     a host's own summarizer could put reply text there.
     /// </summary>
-    private UsageMessage? Stamp(UsageMessage? usage, CheckpointBuildRequest request, int attempt)
-    {
-        if (usage is null)
-        {
-            return null;
-        }
-
-        var id = request.CheckpointId + ":summary" + (attempt == 1 ? "" : $":{attempt}");
-        if (!string.IsNullOrEmpty(usage.GenerationId))
-        {
-            _options.Logger.LogDebug(
-                "Checkpoint summary call {SummaryCallId} for thread {ThreadId} is the provider's {ProviderGenerationId}",
-                id,
-                request.ThreadId,
-                usage.GenerationId
-            );
-        }
-
-        return usage with
-        {
-            ThreadId = usage.ThreadId ?? request.ThreadId,
-            RunId = usage.RunId ?? request.RunId,
-            GenerationId = id,
-            FromAgent = usage.FromAgent ?? request.FromAgent,
-        };
-    }
+    private static UsageMessage? Stamp(UsageMessage? usage, CheckpointBuildRequest request, int attempt) =>
+        usage is null
+            ? null
+            : usage with
+            {
+                ThreadId = usage.ThreadId ?? request.ThreadId,
+                RunId = usage.RunId ?? request.RunId,
+                GenerationId = request.CheckpointId + ":summary" + (attempt == 1 ? "" : $":{attempt}"),
+                FromAgent = usage.FromAgent ?? request.FromAgent,
+            };
 }

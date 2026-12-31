@@ -1150,7 +1150,11 @@ public class CompactionLoopTests
     public async Task StoppedDuringTheRetryOfACutOffSummary_AfterARestart_KeepsTheFirstCallsCost_AndNoOpenCheckpoint()
     {
         await using var stores = new ConversationStoreHarness();
-        var options = Options(CompactionMode.Compact);
+        // Small enough that the test's window has room for a second call.
+        var options = Options(CompactionMode.Compact) with
+        {
+            SummaryMaxOutputTokens = 200,
+        };
         async Task<List<UsageRecord>> PaidAsync() =>
             [
                 .. (await ConversationUsageProjection.LoadRecordsAsync(stores.Reopen("sqlite"), Thread)).Where(r =>
@@ -1211,6 +1215,35 @@ public class CompactionLoopTests
             .Which.Should()
             .BeEquivalentTo(new { Status = CheckpointStatus.Rejected, Reason = CheckpointReasons.Abandoned });
         (await PaidAsync()).Should().ContainSingle().Which.OutputTokens.Should().Be(options.SummaryMaxOutputTokens);
+    }
+
+    [Fact]
+    public async Task StoppedAsTheCheckpointActivates_StillStartsTheCooldown_AndCallsTheHook()
+    {
+        var inner = new InMemoryConversationStore();
+        var hooked = new List<string>();
+        Harness h = null!;
+        h = new Harness(
+            EchoThenDone(7),
+            Options(CompactionMode.Compact),
+            _ => Window,
+            store: new CheckpointPipelineTests.CancellingStore(inner, CheckpointStatus.Active, () => h.CancelAsync()),
+            onCheckpointActivated: (activation, ct) =>
+            {
+                ct.ThrowIfCancellationRequested();
+                hooked.Add(activation.CheckpointId);
+                return ValueTask.FromResult(false);
+            }
+        );
+        await using (h)
+        {
+            _ = await Record.ExceptionAsync(() => h.RunAsync("start"));
+        }
+
+        var state = (await CompactionStateProjection.LoadAsync(inner, Thread))!;
+        hooked.Should().Equal(state.ActiveCheckpointId);
+        state.LastCheckpointGenerationOrdinal.Should().BePositive();
+        state.CooldownUntilGenerationOrdinal.Should().BeGreaterThan(state.LastCheckpointGenerationOrdinal);
     }
 
     [Fact]

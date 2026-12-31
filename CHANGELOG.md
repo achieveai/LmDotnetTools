@@ -11,17 +11,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   paid for in the ledger.**
   - *Less thinking.* New `CompactionSetup.ShapeSummaryOptions` lets a host change the options of the summary call, for
     example to ask for low effort. Thinking counts toward `SummaryMaxOutputTokens`, so a thinking model could use up the
-    whole answer before it wrote the summary. The hook cannot change the model, the output limit or the tools.
+    whole answer before it wrote the summary. The hook cannot change the model, the output limit or the tools, and is not
+    given the tools.
   - *A cut-off answer.* The next call gets up to twice `SummaryMaxOutputTokens`, proportionally more time and a note to be
     brief, instead of the same request again. In a known window it gets no more than the first call's measured input
-    left free. A second cut-off ends the pass. Other failures are retried unchanged.
-    `ConversationContextReportOptions.DefaultInFlightAbandonedAfter` grows with it, from 5 to 7 minutes.
+    left free, and no retry at all without room for the first limit. A provider that refuses the larger limit (400 or
+    422) gets the first one again. A second cut-off ends the pass. Other failures are retried unchanged.
+    `ConversationContextReportOptions.DefaultInFlightAbandonedAfter` grows with it, from 5 to 9 minutes.
   - *A badly shaped answer.* A section or list item of the wrong shape is left out alone
     (`CheckpointSummaryResponse.DroppedFields`, and a log line that names it). It used to fail the whole summary. An
     answer without a narrative is now a failed call; it used to make a checkpoint that lost it silently.
   - *Cost.* Usage is recorded when a call ends, so failed calls, rejected checkpoints, shadow builds and stopped passes
     now count too, each under an id of its own (`{checkpointId}:summary`, then `:summary:2`) instead of the provider's.
     Expect a higher `Compaction` cost than before for the same work: it was missing.
+  - *A stopped pass.* A cancel at any point of a pass leaves no checkpoint that looks in flight, which would block a manual
+    compaction. Once the checkpoint is committed the pass is finished, with its cooldown and the call of
+    `CompactionSetup.OnCheckpointActivated`, which then gets a token that is never cancelled.
   - *Reason.* New `CheckpointSummaryException` (an `InvalidOperationException`) says why an answer was unusable
     (`CheckpointSummaryFailures`) and carries its usage. The log has the reason, token counts and sizes, never the text. A
     host's own `ICheckpointSummarizer` should throw it to get the same retry and accounting.

@@ -88,11 +88,16 @@ public sealed class CachedPrefixCheckpointSummarizerTests
     [Fact]
     public async Task SummarizeAsync_TheHostShapesTheOptions_ButNotTheModelTheLimitOrTheTools()
     {
+        GenerateReplyOptions? shown = null;
         var agent = new FakeAgent((_, _) => [new TextMessage { Text = Json, Role = Role.Assistant }]);
         var summarizer = new CachedPrefixCheckpointSummarizer(agent, _ => Prefix, () => [Tool])
         {
             // A host that builds its own options keeps none of ours.
-            ShapeOptions = _ => new GenerateReplyOptions { ModelId = "other", Temperature = 0.5f },
+            ShapeOptions = o =>
+            {
+                shown = o;
+                return new GenerateReplyOptions { ModelId = "other", Temperature = 0.5f };
+            },
         };
 
         _ = await summarizer.SummarizeAsync(
@@ -107,6 +112,9 @@ public sealed class CachedPrefixCheckpointSummarizerTests
             .Should()
             .Be(("summary-model", 0.5f, 500, "none"));
         sent.Functions.Should().Equal(Tool);
+        (shown!.Functions, shown.BuiltInTools, shown.ToolChoice)
+            .Should()
+            .Be((null, null, null), "the loop's own tools could be changed in place");
     }
 
     [Fact]

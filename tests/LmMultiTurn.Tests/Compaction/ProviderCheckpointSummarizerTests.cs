@@ -513,6 +513,29 @@ public sealed class ProviderCheckpointSummarizerTests
         response.DroppedFields.Should().Equal("goals", "narrative");
     }
 
+    [Theory]
+    [InlineData("[7]", "{\"h\":7}", 1)] // Nothing readable in the later one: the earlier one stays.
+    [InlineData("[]", "{}", 0)] // Emptied on purpose.
+    public async Task SummarizeAsync_ALaterDuplicate_ReplacesTheEarlierOnlyWhenItCanBeRead(
+        string goals,
+        string headlines,
+        int kept
+    )
+    {
+        var response = await SummarizeAsync(
+            null,
+            Reply(
+                $$"""
+                {"goals":["green"],"goals":{{goals}},"headlines":{"h":"x"},"headlines":{{headlines}},"narrative":"Did it."}
+                """
+            )
+        );
+
+        response.Summary.Goals.Should().HaveCount(kept);
+        response.Summary.Headlines.Should().HaveCount(kept);
+        response.DroppedFields.Should().Equal(kept == 0 ? [] : ["goals", "headlines"]);
+    }
+
     [Fact]
     public async Task SummarizeAsync_HalfASurrogatePair_CostsOnlyItsItem()
     {

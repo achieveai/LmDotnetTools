@@ -2829,6 +2829,9 @@ internal sealed class CompactionRuntime
         _host.AppendInMemory(checkpoint);
         Active = checkpoint;
         report.ActivatedCheckpointId = checkpoint.CheckpointId;
+        // The checkpoint is in use from here. A stop must not lose what belongs to it: the cooldown, the end of a failure
+        // backoff and the call of the hook. All of it is short.
+        ct = CancellationToken.None;
         if (_host.PublishLive is { } publish)
         {
             await publish(checkpoint, ct).ConfigureAwait(false);
