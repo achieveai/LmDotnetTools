@@ -681,6 +681,10 @@ internal sealed class CheckpointPipeline(
         };
     }
 
+    // A store that fails for a moment must not leave the entry looking in flight: it would refuse the next manual pass.
+    private const int GiveUpAttempts = 3;
+    private static readonly TimeSpan GiveUpPause = TimeSpan.FromMilliseconds(100);
+
     /// <summary>
     ///     After a cancel: the saved state when it holds the checkpoint as committed. Otherwise null, and the entry no
     ///     longer looks in flight to the next pass.
@@ -691,39 +695,40 @@ internal sealed class CheckpointPipeline(
         string checkpointId
     )
     {
-        try
+        for (var attempt = 1; ; attempt++)
         {
-            var state = await CompactionStateProjection
-                .LoadAsync(store, threadId, CancellationToken.None)
-                .ConfigureAwait(false);
-            if (state?.Find(checkpointId)?.Status == CheckpointStatus.Committed)
+            try
             {
-                return state;
+                // One update decides on what is saved now, so nothing needs to be read first.
+                var state = await CompactionStateProjection
+                    .AbandonUnlessCommittedAsync(
+                        store,
+                        threadId,
+                        checkpointId,
+                        _clock.GetUtcNow(),
+                        CancellationToken.None
+                    )
+                    .ConfigureAwait(false);
+                return state?.Find(checkpointId)?.Status == CheckpointStatus.Committed ? state : null;
             }
+            catch (Exception ex)
+            {
+                if (attempt < GiveUpAttempts)
+                {
+                    await Task.Delay(GiveUpPause, CancellationToken.None).ConfigureAwait(false);
+                    continue;
+                }
 
-            _ = await CompactionStateProjection
-                .RejectAsync(
-                    store,
-                    threadId,
+                // The caller must still see its own cancel: a manual compaction is queued again only then.
+                _options.Logger.LogWarning(
+                    "The cancelled checkpoint {CheckpointId} of thread {ThreadId} could not be abandoned: {ExceptionType}",
                     checkpointId,
-                    CheckpointReasons.Abandoned,
-                    _clock.GetUtcNow(),
-                    CancellationToken.None
-                )
-                .ConfigureAwait(false);
+                    threadId,
+                    ex.GetType().Name
+                );
+                return null;
+            }
         }
-        catch (Exception ex)
-        {
-            // The caller must still see its own cancel: a manual compaction is queued again only then.
-            _options.Logger.LogWarning(
-                "The cancelled checkpoint {CheckpointId} of thread {ThreadId} could not be abandoned: {ExceptionType}",
-                checkpointId,
-                threadId,
-                ex.GetType().Name
-            );
-        }
-
-        return null;
     }
 
     /// <summary>

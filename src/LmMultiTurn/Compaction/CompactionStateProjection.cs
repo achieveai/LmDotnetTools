@@ -291,6 +291,33 @@ public static class CompactionStateProjection
     }
 
     /// <summary>
+    ///     Gives up a cancelled pass: an entry before its commit becomes Rejected/Abandoned, a committed or terminal one is left
+    ///     alone. Returns the state as saved, which says which of the two it was.
+    /// </summary>
+    public static Task<CompactionState?> AbandonUnlessCommittedAsync(
+        IConversationStore store,
+        string threadId,
+        string checkpointId,
+        DateTimeOffset at,
+        CancellationToken ct = default
+    ) =>
+        Transition(
+            store,
+            threadId,
+            checkpointId,
+            entry =>
+                entry.IsInFlight && entry.Status != CheckpointStatus.Committed
+                    ? entry with
+                    {
+                        Status = CheckpointStatus.Rejected,
+                        Reason = CheckpointReasons.Abandoned,
+                        At = at,
+                    }
+                    : entry,
+            ct
+        );
+
+    /// <summary>
     ///     Deactivates the active checkpoint (RolledBack, with <paramref name="reason" />) and falls back
     ///     to the newest Superseded one as the last known good, or to raw history when there is none. The
     ///     rows stay. Nothing active is a no-op.

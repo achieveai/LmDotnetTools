@@ -1798,7 +1798,7 @@ public sealed class CheckpointPipelineTests : IAsyncLifetime
             CheckpointStatus.Validated,
             stop.CancelAsync,
             throws: true,
-            breaks: true
+            failures: int.MaxValue
         );
         var pipeline = new CheckpointPipeline(
             new ScriptedSummarizer(_ => Task.FromResult(GoodSummary())),
@@ -1812,13 +1812,17 @@ public sealed class CheckpointPipelineTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData(CheckpointStatus.Prepared, true, CheckpointStatus.Rejected)]
-    [InlineData(CheckpointStatus.Validated, false, CheckpointStatus.Rejected)]
-    [InlineData(CheckpointStatus.Committed, true, CheckpointStatus.Active)] // Committed: the pass is finished.
-    [InlineData(CheckpointStatus.Committed, false, CheckpointStatus.Active)]
+    [InlineData(CheckpointStatus.Prepared, true, 0, CheckpointStatus.Rejected)]
+    [InlineData(CheckpointStatus.Validated, false, 0, CheckpointStatus.Rejected)]
+    [InlineData(CheckpointStatus.Prepared, true, 2, CheckpointStatus.Rejected)] // The store fails for a moment, too.
+    [InlineData(CheckpointStatus.Validated, true, 1, CheckpointStatus.Rejected)]
+    [InlineData(CheckpointStatus.Committed, true, 1, CheckpointStatus.Active)]
+    [InlineData(CheckpointStatus.Committed, true, 0, CheckpointStatus.Active)] // Committed: the pass is finished.
+    [InlineData(CheckpointStatus.Committed, false, 0, CheckpointStatus.Active)]
     public async Task Run_CancelledAfterItsStatusWasSaved_LeavesNoCheckpointInFlight(
         CheckpointStatus saved,
         bool storeThrows,
+        int failures,
         CheckpointStatus expected
     )
     {
@@ -1826,7 +1830,7 @@ public sealed class CheckpointPipelineTests : IAsyncLifetime
         var inner = _harness.Open("memory");
         await SeedAsync(inner);
         var rows = await RowsAsync(inner);
-        var store = new CancellingStore(inner, saved, stop.CancelAsync, storeThrows);
+        var store = new CancellingStore(inner, saved, stop.CancelAsync, storeThrows, failures);
         var pipeline = new CheckpointPipeline(
             new ScriptedSummarizer(_ => Task.FromResult(GoodSummary())),
             new CheckpointPipelineOptions { Estimator = ThreadFixture.RowTokens },
@@ -1852,17 +1856,18 @@ public sealed class CheckpointPipelineTests : IAsyncLifetime
 
     /// <summary>
     ///     Calls <paramref name="stop" /> once an entry with the status <paramref name="saved" /> is stored, and then notices
-    ///     the cancel (<paramref name="throws" />) and takes no more metadata (<paramref name="breaks" />).
+    ///     the cancel (<paramref name="throws" />) and fails its next metadata calls (<paramref name="failures" />).
     /// </summary>
     internal sealed class CancellingStore(
         IConversationStore inner,
         CheckpointStatus saved,
         Func<Task> stop,
         bool throws = false,
-        bool breaks = false
+        int failures = 0
     ) : IConversationStore
     {
         private bool _stopped;
+        private int _failuresLeft = failures;
 
         public async Task UpdateMetadataAsync(
             string threadId,
@@ -1871,11 +1876,7 @@ public sealed class CheckpointPipelineTests : IAsyncLifetime
         )
         {
             ct.ThrowIfCancellationRequested();
-            if (_stopped && breaks)
-            {
-                throw new IOException("the store is gone");
-            }
-
+            FailIfDue();
             await inner.UpdateMetadataAsync(threadId, update, ct);
             var state = await CompactionStateProjection.LoadAsync(inner, threadId, CancellationToken.None);
             if (!_stopped && state?.History.Any(e => e.Status == saved) == true)
@@ -1902,8 +1903,20 @@ public sealed class CheckpointPipelineTests : IAsyncLifetime
         public Task SaveMetadataAsync(string threadId, ThreadMetadata metadata, CancellationToken ct = default) =>
             inner.SaveMetadataAsync(threadId, metadata, ct);
 
-        public Task<ThreadMetadata?> LoadMetadataAsync(string threadId, CancellationToken ct = default) =>
-            inner.LoadMetadataAsync(threadId, ct);
+        public Task<ThreadMetadata?> LoadMetadataAsync(string threadId, CancellationToken ct = default)
+        {
+            FailIfDue();
+            return inner.LoadMetadataAsync(threadId, ct);
+        }
+
+        private void FailIfDue()
+        {
+            if (_stopped && _failuresLeft > 0)
+            {
+                _failuresLeft--;
+                throw new IOException("the store does not answer");
+            }
+        }
 
         public Task<IReadOnlyList<PersistedMessage>> LoadMessagesAsync(
             string threadId,
