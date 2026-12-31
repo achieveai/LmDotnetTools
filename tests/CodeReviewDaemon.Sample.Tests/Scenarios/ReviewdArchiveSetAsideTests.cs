@@ -1,6 +1,7 @@
 extern alias Reviewd;
 
 using System.Diagnostics;
+using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -1326,6 +1327,192 @@ public sealed class ReviewdArchiveSetAsideTests
             if (Directory.Exists(quarantine))
                 RealGitFixture.ForceDelete(quarantine);
         }
+    }
+
+    [SkippableFact]
+    [SupportedOSPlatform("linux")] // The Linux skip below is what enforces this; CA1416 cannot read it.
+    public async Task The_commit_sets_aside_exact_copies_of_the_source_and_keeps_what_the_review_wrote()
+    {
+        // A reviewer's copy of the source tree made the archive push too big for the gateway's egress proxy, which
+        // refuses a request body over 10 MiB: every push of VGui #6087531 (34 MB, 202 of its 204 MiB copies) failed. A
+        // file is a copy only when the source repository holds its exact bytes, so an edited copy, or one a checkout
+        // gave other line endings, is the review's own. The real commit phase runs against a real source repository.
+        Skip.IfNot(OperatingSystem.IsLinux(), "the sandbox script scans /proc, so it runs only on Linux");
+        var python = await ReviewdSummaryReplyTests.FindPythonAsync();
+        Skip.If(python is null, "no Python interpreter on PATH, so the sandbox script cannot be run");
+        var pr = Random.Shared.Next(1_000_000, int.MaxValue);
+        var (root, folder) = await PreparedSlotAsync(pr);
+        var quarantine = $"/tmp/review-quarantine/nova-{pr}-hhhhhhhh";
+        try
+        {
+            var source = Directory.CreateDirectory(Path.Combine(root, "slots", "2", "src", "Nova")).FullName;
+            byte[] program = "class A\n{\n}\n"u8.ToArray();
+            byte[] logo = [0x89, 0x50, 0x4E, 0x47, 0x00, 0x01];
+            WriteBytes(source, "src/Program.cs", program);
+            WriteBytes(source, "assets/logo.png", logo);
+            WriteBytes(source, "src/Empty.cs", []);
+            await GitAsync(source, "init", "-q");
+            await GitAsync(source, "add", "-A");
+            await GitAsync(source, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "source");
+            var programBlob = await GitAsync(source, "rev-parse", "HEAD:src/Program.cs");
+            var logoBlob = await GitAsync(source, "rev-parse", "HEAD:assets/logo.png");
+            await File.WriteAllTextAsync(Path.Combine(folder, "findings.md"), "# findings\n");
+            WriteBytes(folder, "scratch/head/src/Program.cs", program);
+            WriteBytes(folder, "scratch/head/assets/logo.png", logo);
+            WriteBytes(folder, "scratch/head/src/Empty.cs", []);
+            WriteBytes(folder, "scratch/edited/Program.cs", "class A\n{\n    int x;\n}\n"u8.ToArray());
+            WriteBytes(folder, "scratch/crlf/Program.cs", "class A\r\n{\r\n}\r\n"u8.ToArray());
+            WriteBytes(folder, "scratch/locked/Program.cs", program);
+            File.SetUnixFileMode(Path.Combine(folder, "scratch/locked"), Locked);
+            // An earlier try that stopped after it moved one copy left the list naming that copy.
+            var moved = new string('b', 40);
+            await File.WriteAllTextAsync(
+                Path.Combine(folder, "source-copies.omitted.json"),
+                new JsonObject
+                {
+                    ["kind"] = "source-copies",
+                    ["files"] = new JsonObject { ["scratch/moved/Program.cs"] = moved },
+                }.ToJsonString()
+            );
+
+            var (exitCode, stdout, stderr) = await ReviewdAutoSlotTests.NativePhaseAsync(
+                python!,
+                root,
+                "commit",
+                pr,
+                "A"
+            );
+
+            exitCode.Should().Be(0, stderr);
+            JsonNode
+                .Parse(stdout)!
+                .AsArray()
+                .Select(node => node!.GetValue<string>())
+                .Should()
+                .Equal(
+                    [
+                        "findings.md",
+                        "scratch/crlf/Program.cs",
+                        "scratch/edited/Program.cs",
+                        "scratch/head/src/Empty.cs",
+                        "scratch/locked/Program.cs",
+                        "source-copies.omitted.json",
+                    ],
+                    "the commit keeps what the review wrote, an empty file and a copy it cannot move, and one list of "
+                        + "the exact copies it moved"
+                );
+            var list = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(folder, "source-copies.omitted.json")))!;
+            list["kind"]!.GetValue<string>().Should().Be("source-copies");
+            JsonNode
+                .DeepEquals(
+                    list["files"],
+                    new JsonObject
+                    {
+                        ["scratch/head/assets/logo.png"] = logoBlob,
+                        ["scratch/head/src/Program.cs"] = programBlob,
+                        ["scratch/moved/Program.cs"] = moved,
+                    }
+                )
+                .Should()
+                .BeTrue(
+                    "the list names the blob that gives each copy back, a binary copy too, and keeps the copy an "
+                        + $"earlier try moved: {list["files"]}"
+                );
+            File.ReadAllBytes(Path.Combine(quarantine, "scratch__head__src__Program.cs"))
+                .Should()
+                .Equal(program, "the copy is moved out, not deleted");
+            stderr
+                .Should()
+                .Contain(
+                    $"Set aside 2 copies of source files ({program.Length + logo.Length} bytes)",
+                    "one line, not one a file"
+                )
+                .And.Contain("listed in source-copies.omitted.json");
+        }
+        finally
+        {
+            var locked = Path.Combine(folder, "scratch/locked");
+            if (Directory.Exists(locked))
+                File.SetUnixFileMode(locked, Locked | UnixFileMode.UserWrite);
+            RealGitFixture.ForceDelete(root);
+            if (Directory.Exists(quarantine))
+                RealGitFixture.ForceDelete(quarantine);
+        }
+    }
+
+    // A test's read-only tree, as a reviewer's pytest run leaves one.
+    private const UnixFileMode Locked = UnixFileMode.UserRead | UnixFileMode.UserExecute;
+
+    [SkippableFact]
+    public async Task A_source_that_is_no_repository_sets_nothing_aside_though_the_review_repository_holds_the_bytes()
+    {
+        // With no repository of its own at the source path, git would look up into the review repository, which holds
+        // what earlier rounds archived, and take the review's own file for a copy of the source. The look fails
+        // instead, and the commit goes on with every file, as before.
+        Skip.IfNot(OperatingSystem.IsLinux(), "the sandbox script scans /proc, so it runs only on Linux");
+        var python = await ReviewdSummaryReplyTests.FindPythonAsync();
+        Skip.If(python is null, "no Python interpreter on PATH, so the sandbox script cannot be run");
+        var pr = Random.Shared.Next(1_000_000, int.MaxValue);
+        var (root, folder) = await PreparedSlotAsync(pr);
+        var quarantine = $"/tmp/review-quarantine/nova-{pr}-hhhhhhhh";
+        try
+        {
+            var outer = Path.Combine(root, "slots", "2");
+            Directory.CreateDirectory(Path.Combine(outer, "src", "Nova"));
+            WriteBytes(outer, "PRs/nova-1/findings.md", "# findings\n"u8.ToArray());
+            await GitAsync(outer, "init", "-q");
+            await GitAsync(outer, "add", "PRs/nova-1");
+            await GitAsync(outer, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "round 1");
+            await File.WriteAllTextAsync(Path.Combine(folder, "findings.md"), "# findings\n");
+
+            var (exitCode, stdout, stderr) = await ReviewdAutoSlotTests.NativePhaseAsync(
+                python!,
+                root,
+                "commit",
+                pr,
+                "A"
+            );
+
+            exitCode.Should().Be(0, stderr);
+            JsonNode
+                .Parse(stdout)!
+                .AsArray()
+                .Select(node => node!.GetValue<string>())
+                .Should()
+                .Equal(["findings.md"], "the review's own file is never taken for a copy of the source");
+            stderr.Should().Contain("Could not look for copies of the source");
+        }
+        finally
+        {
+            RealGitFixture.ForceDelete(root);
+            if (Directory.Exists(quarantine))
+                RealGitFixture.ForceDelete(quarantine);
+        }
+    }
+
+    private static void WriteBytes(string directory, string relative, byte[] bytes)
+    {
+        var path = Path.Combine(directory, relative);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllBytes(path, bytes);
+    }
+
+    private static async Task<string> GitAsync(string directory, params string[] arguments)
+    {
+        var start = new ProcessStartInfo("git")
+        {
+            WorkingDirectory = directory,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        foreach (var argument in arguments)
+            start.ArgumentList.Add(argument);
+        using var process = Process.Start(start)!;
+        var output = process.StandardOutput.ReadToEndAsync();
+        var error = await process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        process.ExitCode.Should().Be(0, error);
+        return (await output).Trim();
     }
 
     private static string Hex(ReadOnlySpan<byte> bytes) => Convert.ToHexString(bytes).ToLowerInvariant();
