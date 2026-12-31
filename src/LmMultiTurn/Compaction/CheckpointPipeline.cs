@@ -571,7 +571,7 @@ internal sealed class CheckpointPipeline(
             };
         }
 
-        CheckpointBuildResult build;
+        CheckpointBuildResult? build = null;
         CompactionState? committed = null;
         try
         {
@@ -609,33 +609,13 @@ internal sealed class CheckpointPipeline(
         }
         catch (OperationCanceledException)
         {
-            // A cancelled pass must not leave an entry that looks in flight to the next one. No row was appended yet, so
-            // a commit that was saved just before the cancel is given up too.
-            try
+            // The store can save the commit and then report the cancel. A saved commit is finished; anything before it is
+            // given up.
+            committed = await GiveUpUnlessCommittedAsync(store, threadId, checkpointId).ConfigureAwait(false);
+            if (committed is null || build is null)
             {
-                _ = await CompactionStateProjection
-                    .RejectAsync(
-                        store,
-                        threadId,
-                        checkpointId,
-                        CheckpointReasons.Abandoned,
-                        _clock.GetUtcNow(),
-                        CancellationToken.None
-                    )
-                    .ConfigureAwait(false);
+                throw;
             }
-            catch (Exception ex)
-            {
-                // The caller must still see its own cancel: a manual compaction is queued again only then.
-                _options.Logger.LogWarning(
-                    "The cancelled checkpoint {CheckpointId} of thread {ThreadId} could not be abandoned: {ExceptionType}",
-                    checkpointId,
-                    threadId,
-                    ex.GetType().Name
-                );
-            }
-
-            throw;
         }
 
         if (!build.IsValid)
@@ -702,6 +682,51 @@ internal sealed class CheckpointPipeline(
     }
 
     /// <summary>
+    ///     After a cancel: the saved state when it holds the checkpoint as committed. Otherwise null, and the entry no
+    ///     longer looks in flight to the next pass.
+    /// </summary>
+    private async Task<CompactionState?> GiveUpUnlessCommittedAsync(
+        IConversationStore store,
+        string threadId,
+        string checkpointId
+    )
+    {
+        try
+        {
+            var state = await CompactionStateProjection
+                .LoadAsync(store, threadId, CancellationToken.None)
+                .ConfigureAwait(false);
+            if (state?.Find(checkpointId)?.Status == CheckpointStatus.Committed)
+            {
+                return state;
+            }
+
+            _ = await CompactionStateProjection
+                .RejectAsync(
+                    store,
+                    threadId,
+                    checkpointId,
+                    CheckpointReasons.Abandoned,
+                    _clock.GetUtcNow(),
+                    CancellationToken.None
+                )
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            // The caller must still see its own cancel: a manual compaction is queued again only then.
+            _options.Logger.LogWarning(
+                "The cancelled checkpoint {CheckpointId} of thread {ThreadId} could not be abandoned: {ExceptionType}",
+                checkpointId,
+                threadId,
+                ex.GetType().Name
+            );
+        }
+
+        return null;
+    }
+
+    /// <summary>
     ///     The summary call with its timeout and retries: the first response carrying a summary, its usage stamped, or
     ///     null when every attempt threw, timed out or came back empty. After an answer that was cut off, the next attempt, if
     ///     one is left, has more room and time and a note to be brief; a second cut-off ends the pass, since nothing is
@@ -719,6 +744,8 @@ internal sealed class CheckpointPipeline(
         int? accepted = null; // The first limit, while a call asks for a larger one the model may not allow.
         for (var attempt = 1; attempt <= attempts; attempt++)
         {
+            // A provider's refusal can arrive after the caller cancelled: no further call then.
+            ct.ThrowIfCancellationRequested();
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
             if (timeout is { } limit)
             {

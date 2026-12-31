@@ -1749,6 +1749,43 @@ public sealed class CheckpointPipelineTests : IAsyncLifetime
         result.Checkpoint!.Stats.SummaryFallback.Should().Be(summarised ? null : CompactionReasons.SummaryCallFailed);
     }
 
+    [Theory]
+    [InlineData(HttpStatusCode.BadRequest)]
+    [InlineData(HttpStatusCode.UnprocessableEntity)]
+    public async Task Run_CancelledWhileTheProviderRefusesTheLargerLimit_CallsNoMore(HttpStatusCode answer)
+    {
+        using var stop = new CancellationTokenSource();
+        var store = _harness.Open("memory");
+        await SeedAsync(store);
+        var rows = await RowsAsync(store);
+        var calls = 0;
+        var summarizer = new ScriptedSummarizer(async _ =>
+        {
+            if (calls++ == 0)
+            {
+                throw new CheckpointSummaryException(CheckpointSummaryFailures.CutOff, null);
+            }
+
+            await stop.CancelAsync();
+            throw new HttpRequestException("refused", null, answer);
+        });
+        var pipeline = new CheckpointPipeline(
+            summarizer,
+            new CheckpointPipelineOptions { Estimator = ThreadFixture.RowTokens, SummaryAttempts = 2 },
+            new FixedClock(T0)
+        );
+        var request = Request(rows, CutAt(rows, ThreadFixture.TurnEnd(3))) with
+        {
+            SummaryMaxOutputTokens = 1_000,
+            SummaryRetryOutputTokens = 2_000,
+        };
+
+        var act = () => pipeline.RunAsync(store, request, stop.Token);
+
+        _ = await act.Should().ThrowAsync<OperationCanceledException>();
+        summarizer.Requests.Select(r => r.MaxOutputTokens).Should().Equal(1_000, 2_000);
+    }
+
     [Fact]
     public async Task Run_CancelledAndTheEntryCannotBeAbandoned_StillReportsTheCancel()
     {
@@ -1777,8 +1814,8 @@ public sealed class CheckpointPipelineTests : IAsyncLifetime
     [Theory]
     [InlineData(CheckpointStatus.Prepared, true, CheckpointStatus.Rejected)]
     [InlineData(CheckpointStatus.Validated, false, CheckpointStatus.Rejected)]
-    [InlineData(CheckpointStatus.Committed, true, CheckpointStatus.Rejected)]
-    [InlineData(CheckpointStatus.Committed, false, CheckpointStatus.Active)] // Committed: the pass is finished.
+    [InlineData(CheckpointStatus.Committed, true, CheckpointStatus.Active)] // Committed: the pass is finished.
+    [InlineData(CheckpointStatus.Committed, false, CheckpointStatus.Active)]
     public async Task Run_CancelledAfterItsStatusWasSaved_LeavesNoCheckpointInFlight(
         CheckpointStatus saved,
         bool storeThrows,
