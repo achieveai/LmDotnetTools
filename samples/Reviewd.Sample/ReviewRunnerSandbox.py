@@ -1201,9 +1201,10 @@ def list_source_copies(folder, copies, commits):
     # or over the limit), which would otherwise leave with it. Each addition goes in a new file and a list file is
     # never rewritten, so a commit stopped at any point keeps every entry an earlier try wrote. One path can be named
     # twice, with different blobs (a copy written where an earlier round's was), so no file names a path twice, and an
-    # earlier list's entries stay under its own commits. A list name something else holds (a file or folder of the
-    # review's) stays as it is; the list takes the next free one. Returns the names written.
-    listed, groups, taken = set(), {tuple(commits): set(copies.items())}, set()
+    # earlier list's entries stay under its own commits: an entry counts as listed only under the same commits, as
+    # those are what locate its blob. A list name something else holds (a file or folder of the review's) stays as it
+    # is; the list takes the next free one. Returns the names written.
+    listed, groups, taken = {}, {tuple(commits): set(copies.items())}, set()
     for path in sorted(folder.iterdir()):
         if not SOURCE_COPIES.fullmatch(path.name):
             continue
@@ -1213,18 +1214,20 @@ def list_source_copies(folder, copies, commits):
             data = (path.read_bytes() if path.is_file() and not path.is_symlink()
                     and path.stat().st_size <= LIST_READ_LIMIT else b'')
             note = json.loads(data) if data else None
-        except (OSError, ValueError):
+        except ValueError:
+            # Not a list. A list that cannot be read stops the commit instead (OSError): skipped, it would leave with
+            # its entries.
             continue
         if not (isinstance(note, dict) and note.get('kind') == 'source-copies' and isinstance(note.get('files'), dict)):
             continue
         entries = {(name, blob) for name, blob in note['files'].items() if isinstance(blob, str)}
+        earlier = note.get('commits')
+        key = tuple(earlier) if isinstance(earlier, list) and all(isinstance(c, str) for c in earlier) else ()
         # The same test set_aside_unarchivable applies: what it keeps lists its entries; what it sets aside, a new
         # file lists again.
         if b'\0' not in data[:8000] and len(data) <= ARCHIVE_FILE_LIMIT:
-            listed |= entries
+            listed.setdefault(key, set()).update(entries)
         else:
-            earlier = note.get('commits')
-            key = tuple(earlier) if isinstance(earlier, list) and all(isinstance(c, str) for c in earlier) else ()
             groups.setdefault(key, set()).update(entries)
     pieces = []
     for key, entries in groups.items():
@@ -1232,7 +1235,7 @@ def list_source_copies(folder, copies, commits):
                 'reason': 'Exact copies of files these source commits keep, by path in this folder; git cat-file -p '
                           '<blob> in a clone holding them gives one back.'}
         room, piece, used = ARCHIVE_FILE_LIMIT - 1024 - len(json.dumps(head)), {}, 0
-        for path, blob in sorted(entries - listed):
+        for path, blob in sorted(entries - listed.get(key, set())):
             size = len(json.dumps({path: blob})) + 4
             if piece and (used + size > room or path in piece):
                 pieces.append((head, piece))
@@ -1241,7 +1244,6 @@ def list_source_copies(folder, copies, commits):
             used += size
         if piece:
             pieces.append((head, piece))
-        listed |= entries
     written, number = [], 1
     for head, piece in pieces:
         while (name := 'source-copies.omitted.json' if number == 1 else f'source-copies-{number}.omitted.json') in taken:
@@ -1636,10 +1638,10 @@ elif phase == 'commit':
             # Runs with no copies too: an earlier list the archive sets aside still has its entries listed again.
             list_source_copies(folder, copies, commits)
         except OSError as error:
-            # A list file that did not get written stops the commit before anything moves: every copy it would name,
-            # and an earlier list whose entries it would carry, stays in the folder for the retry.
-            raise ReviewError(f'Could not write the list of source copies ({short_error(error)}); nothing was '
-                              'moved.') from error
+            # A list file that did not get read or written stops the commit before anything moves: every copy it would
+            # name, and an earlier list whose entries it would carry, stays in the folder for the retry.
+            raise ReviewError(f'Could not read or write the list of source copies ({short_error(error)}); nothing '
+                              'was moved.') from error
         notes = set_aside_unarchivable(folder, quarantine, copies)
         for note in notes:
             if note['kind'] != 'source-copy':
