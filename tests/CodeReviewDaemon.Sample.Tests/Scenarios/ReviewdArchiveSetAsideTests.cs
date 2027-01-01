@@ -1475,7 +1475,8 @@ public sealed class ReviewdArchiveSetAsideTests
         // itself holds stays the review's, and the list is never taken for a copy, even when the source keeps its
         // bytes. Two commits of one slot at once, with the kit's own locks, change nothing before they hold the slot:
         // each copy is moved and listed once, one commit completes, and the other completes too or gives up on the
-        // slot. A later replay finds the copies gone and adds nothing.
+        // slot. Each looks up its review branch while it holds the slot, where no other commit can be taking one. A
+        // later replay finds the copies gone and adds nothing.
         Skip.IfNot(OperatingSystem.IsLinux(), "the sandbox script scans /proc, so it runs only on Linux");
         var python = await ReviewdSummaryReplyTests.FindPythonAsync();
         Skip.If(python is null, "no Python interpreter on PATH, so the sandbox script cannot be run");
@@ -1556,6 +1557,9 @@ public sealed class ReviewdArchiveSetAsideTests
             File.ReadAllBytes(Path.Combine(folder, "source-copies.omitted.json"))
                 .Should()
                 .Equal(earlier, "the earlier list is neither rewritten nor taken for a copy of the source");
+            File.ReadAllText(Path.Combine(folder, "source-copies-2.omitted.json", "findings.md"))
+                .Should()
+                .Be("# a folder of the review's\n");
             File.ReadAllText(Path.Combine(folder, "source-copies-3.omitted.json"))
                 .Should()
                 .Be("a file of the review's\n");
@@ -1573,6 +1577,9 @@ public sealed class ReviewdArchiveSetAsideTests
                 .Select(node => node!.GetValue<string>())
                 .Should()
                 .Equal(kept, "a replay finds the copies gone and lists nothing again");
+            File.ReadAllLines(Path.Combine(root, "state", "branch-lookups.txt"))
+                .Should()
+                .Equal(["held", "held", "held"], "each commit looks up its branch while it holds the slot");
         }
         finally
         {
@@ -1589,8 +1596,9 @@ public sealed class ReviewdArchiveSetAsideTests
     public async Task An_earlier_list_the_archive_sets_aside_as_binary_has_its_entries_listed_again_in_a_readable_one()
     {
         // A list rewritten in UTF-16 still reads as JSON, but the archive sets it aside as binary, so every copy it
-        // names would drop out of the archive with it. Its entries go in a new list beside the new copies, and a retry
-        // adds nothing.
+        // names would drop out of the archive with it. Its entries go in new lists beside the new copies, kept as
+        // path and blob pairs: a new copy where a listed one was, or two lists naming one path, keep both blobs, and
+        // no file names a path twice. A retry adds nothing.
         Skip.IfNot(OperatingSystem.IsLinux(), "the sandbox script scans /proc, so it runs only on Linux");
         var python = await ReviewdSummaryReplyTests.FindPythonAsync();
         Skip.If(python is null, "no Python interpreter on PATH, so the sandbox script cannot be run");
@@ -1611,8 +1619,11 @@ public sealed class ReviewdArchiveSetAsideTests
             await File.WriteAllTextAsync(Path.Combine(folder, "findings.md"), "# findings\n");
             WriteBytes(folder, "scratch/head/src/Program.cs", program);
             WriteBytes(folder, "scratch/head/assets/logo.png", logo);
-            // An earlier try listed the first copy, and one it already moved, then the list was rewritten in UTF-16.
-            var moved = new string('b', 40);
+            // Earlier tries listed the first copy, an earlier blob at its path, and two blobs of a moved path, then
+            // both lists were rewritten in UTF-16.
+            string earlierProgram = new('c', 40),
+                moved = new('b', 40),
+                movedAgain = new('d', 40);
             WriteBytes(
                 folder,
                 "source-copies.omitted.json",
@@ -1628,33 +1639,272 @@ public sealed class ReviewdArchiveSetAsideTests
                     }.ToJsonString()
                 )
             );
+            WriteBytes(
+                folder,
+                "source-copies-2.omitted.json",
+                Encoding.Unicode.GetBytes(
+                    new JsonObject
+                    {
+                        ["kind"] = "source-copies",
+                        ["files"] = new JsonObject
+                        {
+                            ["scratch/head/src/Program.cs"] = earlierProgram,
+                            ["scratch/moved/Old.cs"] = movedAgain,
+                        },
+                    }.ToJsonString()
+                )
+            );
             var extra = new JsonObject { ["head"] = head };
 
             var first = await ReviewdAutoSlotTests.NativePhaseAsync(python!, root, "commit", pr, "A", extra: extra);
             var retry = await ReviewdAutoSlotTests.NativePhaseAsync(python!, root, "commit", pr, "A", extra: extra);
 
-            string[] kept = ["findings.md", "source-copies-2.omitted.json", "source-copies.omitted.json.omitted.json"];
+            string[] kept =
+            [
+                "findings.md",
+                "source-copies-2.omitted.json.omitted.json",
+                "source-copies-3.omitted.json",
+                "source-copies-4.omitted.json",
+                "source-copies-5.omitted.json",
+                "source-copies.omitted.json.omitted.json",
+            ];
             first.ExitCode.Should().Be(0, first.Stderr);
             JsonNode
                 .Parse(first.Stdout)!
                 .AsArray()
                 .Select(node => node!.GetValue<string>())
                 .Should()
-                .Equal(kept, "the UTF-16 list is set aside as binary with a note, and a readable list takes its place");
+                .Equal(
+                    kept,
+                    "both UTF-16 lists are set aside as binary with a note, and readable lists take their place"
+                );
+            JsonNode List(int number) =>
+                JsonNode.Parse(File.ReadAllText(Path.Combine(folder, $"source-copies-{number}.omitted.json")))!;
             JsonNode
                 .DeepEquals(
-                    JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(folder, "source-copies-2.omitted.json")))![
-                        "files"
-                    ],
+                    List(3)["files"],
                     new JsonObject
                     {
                         ["scratch/head/assets/logo.png"] = BlobId(logo),
                         ["scratch/head/src/Program.cs"] = BlobId(program),
+                    }
+                )
+                .Should()
+                .BeTrue("the new copies are listed under the commits that keep them");
+            List(3)["commits"]!.AsArray().Select(node => node!.GetValue<string>()).Should().Contain(head);
+            JsonNode
+                .DeepEquals(
+                    List(4)["files"],
+                    new JsonObject
+                    {
+                        ["scratch/head/src/Program.cs"] = earlierProgram,
                         ["scratch/moved/Old.cs"] = moved,
                     }
                 )
                 .Should()
-                .BeTrue("the new list names the new copy and every entry of the list the archive cannot keep");
+                .BeTrue("an earlier blob at a path a new copy took is kept, and the pair listed already is not again");
+            JsonNode
+                .DeepEquals(List(5)["files"], new JsonObject { ["scratch/moved/Old.cs"] = movedAgain })
+                .Should()
+                .BeTrue("the second blob of one path goes in another file");
+            List(4)["commits"]!.AsArray().Should().BeEmpty("the UTF-16 lists named no commits");
+            List(5)["commits"]!.AsArray().Should().BeEmpty("the UTF-16 lists named no commits");
+            retry.ExitCode.Should().Be(0, retry.Stderr);
+            JsonNode
+                .Parse(retry.Stdout)!
+                .AsArray()
+                .Select(node => node!.GetValue<string>())
+                .Should()
+                .Equal(kept, "a retry finds every entry listed and adds nothing");
+        }
+        finally
+        {
+            RealGitFixture.ForceDelete(root);
+            if (Directory.Exists(quarantine))
+                RealGitFixture.ForceDelete(quarantine);
+        }
+    }
+
+    [SkippableFact]
+    public async Task A_list_file_that_fails_to_write_stops_the_commit_before_anything_moves()
+    {
+        // The new copies and an earlier binary list's entries go in two new list files. When the second cannot be
+        // written (a full disk), the commit stops before anything moves: the copies and the earlier list stay, and the
+        // retry writes the rest.
+        Skip.IfNot(OperatingSystem.IsLinux(), "the sandbox script scans /proc, so it runs only on Linux");
+        var python = await ReviewdSummaryReplyTests.FindPythonAsync();
+        Skip.If(python is null, "no Python interpreter on PATH, so the sandbox script cannot be run");
+        var pr = Random.Shared.Next(1_000_000, int.MaxValue);
+        var (root, folder) = await PreparedSlotAsync(pr);
+        var quarantine = "";
+        try
+        {
+            byte[] program = "class A\n{\n}\n"u8.ToArray();
+            byte[] logo = [0x89, 0x50, 0x4E, 0x47, 0x00, 0x01];
+            var (_, head) = await SourceRepositoryAsync(
+                root,
+                new() { ["src/Program.cs"] = program, ["assets/logo.png"] = logo },
+                new() { ["src/Feature.cs"] = "class F\n{\n}\n"u8.ToArray() },
+                new() { ["src/Temp.cs"] = "class T\n{\n}\n"u8.ToArray() }
+            );
+            quarantine = $"/tmp/review-quarantine/nova-{pr}-{head[..8]}";
+            await File.WriteAllTextAsync(Path.Combine(folder, "findings.md"), "# findings\n");
+            WriteBytes(folder, "scratch/head/src/Program.cs", program);
+            WriteBytes(folder, "scratch/head/assets/logo.png", logo);
+            var earlier = Encoding.Unicode.GetBytes(
+                new JsonObject
+                {
+                    ["kind"] = "source-copies",
+                    ["files"] = new JsonObject { ["scratch/moved/Old.cs"] = new string('b', 40) },
+                }.ToJsonString()
+            );
+            WriteBytes(folder, "source-copies.omitted.json", earlier);
+            var before = Listing(folder);
+            var extra = new JsonObject { ["head"] = head };
+            var failWrite = Path.Combine(root, "state", "fail-write");
+            await File.WriteAllTextAsync(failWrite, "source-copies-3.omitted.json");
+
+            var failed = await ReviewdAutoSlotTests.NativePhaseAsync(python!, root, "commit", pr, "A", extra: extra);
+
+            failed.ExitCode.Should().NotBe(0);
+            failed
+                .Stderr.Should()
+                .Contain("Could not write the list of source copies")
+                .And.Contain("nothing was moved");
+            Listing(folder)
+                .Should()
+                .Equal(
+                    before.Append("source-copies-2.omitted.json").Order(StringComparer.Ordinal),
+                    "the first new list is written; no copy and not the earlier list moves"
+                );
+            File.ReadAllBytes(Path.Combine(folder, "source-copies.omitted.json")).Should().Equal(earlier);
+            Directory.Exists(quarantine).Should().BeFalse("nothing was set aside");
+            var firstList = File.ReadAllBytes(Path.Combine(folder, "source-copies-2.omitted.json"));
+
+            File.Delete(failWrite);
+            var retry = await ReviewdAutoSlotTests.NativePhaseAsync(python!, root, "commit", pr, "A", extra: extra);
+
+            retry.ExitCode.Should().Be(0, retry.Stderr);
+            JsonNode
+                .Parse(retry.Stdout)!
+                .AsArray()
+                .Select(node => node!.GetValue<string>())
+                .Should()
+                .Equal(
+                    [
+                        "findings.md",
+                        "source-copies-2.omitted.json",
+                        "source-copies-3.omitted.json",
+                        "source-copies.omitted.json.omitted.json",
+                    ],
+                    "the retry lists the earlier list's entry, then sets that list aside"
+                );
+            File.ReadAllBytes(Path.Combine(folder, "source-copies-2.omitted.json")).Should().Equal(firstList);
+            JsonNode
+                .DeepEquals(
+                    JsonNode.Parse(File.ReadAllText(Path.Combine(folder, "source-copies-3.omitted.json")))!["files"],
+                    new JsonObject { ["scratch/moved/Old.cs"] = new string('b', 40) }
+                )
+                .Should()
+                .BeTrue();
+            File.ReadAllBytes(Path.Combine(quarantine, "scratch__head__src__Program.cs")).Should().Equal(program);
+        }
+        finally
+        {
+            RealGitFixture.ForceDelete(root);
+            if (Directory.Exists(quarantine))
+                RealGitFixture.ForceDelete(quarantine);
+        }
+    }
+
+    [SkippableFact]
+    public async Task An_earlier_list_over_the_limit_or_binary_is_listed_again_when_no_copy_is_left_to_list()
+    {
+        // A retry can find every copy already moved. An earlier list the archive sets aside, as binary or as over the
+        // file limit, still has its entries listed again, each under the limit and under that list's own commits.
+        Skip.IfNot(OperatingSystem.IsLinux(), "the sandbox script scans /proc, so it runs only on Linux");
+        var python = await ReviewdSummaryReplyTests.FindPythonAsync();
+        Skip.If(python is null, "no Python interpreter on PATH, so the sandbox script cannot be run");
+        var pr = Random.Shared.Next(1_000_000, int.MaxValue);
+        var (root, folder) = await PreparedSlotAsync(pr);
+        var quarantine = "";
+        try
+        {
+            var (_, head) = await SourceRepositoryAsync(
+                root,
+                new() { ["src/Program.cs"] = "class A\n{\n}\n"u8.ToArray() },
+                new() { ["src/Feature.cs"] = "class F\n{\n}\n"u8.ToArray() },
+                new() { ["src/Temp.cs"] = "class T\n{\n}\n"u8.ToArray() }
+            );
+            quarantine = $"/tmp/review-quarantine/nova-{pr}-{head[..8]}";
+            await File.WriteAllTextAsync(Path.Combine(folder, "findings.md"), "# findings\n");
+            var binary = new JsonObject { ["scratch/moved/Old.cs"] = new string('b', 40) };
+            WriteBytes(
+                folder,
+                "source-copies.omitted.json",
+                Encoding.Unicode.GetBytes(
+                    new JsonObject { ["kind"] = "source-copies", ["files"] = binary.DeepClone() }.ToJsonString()
+                )
+            );
+            var large = new JsonObject();
+            for (var n = 0; n < 16_000; n++)
+                large[$"scratch/moved/many/{n:00000}.cs"] = n.ToString("x40");
+            var earlierCommit = new string('e', 40);
+            await File.WriteAllTextAsync(
+                Path.Combine(folder, "source-copies-2.omitted.json"),
+                new JsonObject
+                {
+                    ["kind"] = "source-copies",
+                    ["commits"] = new JsonArray(earlierCommit),
+                    ["files"] = large.DeepClone(),
+                }.ToJsonString()
+            );
+            new FileInfo(Path.Combine(folder, "source-copies-2.omitted.json"))
+                .Length.Should()
+                .BeGreaterThan(1024 * 1024, "the earlier list is over the archive's file limit");
+            var extra = new JsonObject { ["head"] = head };
+
+            var first = await ReviewdAutoSlotTests.NativePhaseAsync(python!, root, "commit", pr, "A", extra: extra);
+            var retry = await ReviewdAutoSlotTests.NativePhaseAsync(python!, root, "commit", pr, "A", extra: extra);
+
+            string[] kept =
+            [
+                "findings.md",
+                "source-copies-2.omitted.json.omitted.json",
+                "source-copies-3.omitted.json",
+                "source-copies-4.omitted.json",
+                "source-copies-5.omitted.json",
+                "source-copies.omitted.json.omitted.json",
+            ];
+            first.ExitCode.Should().Be(0, first.Stderr);
+            JsonNode
+                .Parse(first.Stdout)!
+                .AsArray()
+                .Select(node => node!.GetValue<string>())
+                .Should()
+                .Equal(kept, "both earlier lists are set aside with a note, and readable lists take their place");
+            JsonNode List(int number) =>
+                JsonNode.Parse(File.ReadAllText(Path.Combine(folder, $"source-copies-{number}.omitted.json")))!;
+            var relisted = new JsonObject();
+            foreach (var number in new[] { 3, 4 })
+            {
+                new FileInfo(Path.Combine(folder, $"source-copies-{number}.omitted.json"))
+                    .Length.Should()
+                    .BeLessThanOrEqualTo(1024 * 1024, "each new list stays under the limit");
+                List(number)["commits"]!
+                    .AsArray()
+                    .Select(node => node!.GetValue<string>())
+                    .Should()
+                    .Equal(earlierCommit);
+                foreach (var (path, blob) in List(number)["files"]!.AsObject())
+                    relisted.Add(path, blob!.DeepClone());
+            }
+            JsonNode
+                .DeepEquals(relisted, large)
+                .Should()
+                .BeTrue("every entry of the list over the limit is listed again");
+            JsonNode.DeepEquals(List(5)["files"], binary).Should().BeTrue("the binary list's entry is listed again");
+            List(5)["commits"]!.AsArray().Should().BeEmpty("the binary list named no commits");
             retry.ExitCode.Should().Be(0, retry.Stderr);
             JsonNode
                 .Parse(retry.Stdout)!
@@ -1692,7 +1942,7 @@ public sealed class ReviewdArchiveSetAsideTests
                 import ast, json, os, re, sys, tempfile
                 from pathlib import Path
                 script, folder = sys.argv[2], Path(sys.argv[3])
-                names = {'list_source_copies', 'read_note', 'replace_file', 'SOURCE_COPIES', 'STAGING_PREFIX'}
+                names = {'list_source_copies', 'replace_file', 'SOURCE_COPIES', 'STAGING_PREFIX', 'LIST_READ_LIMIT'}
                 body = [n for n in ast.parse(Path(script).read_text(encoding='utf-8')).body
                         if (isinstance(n, ast.FunctionDef) and n.name in names)
                         or (isinstance(n, ast.Assign) and any(getattr(t, 'id', None) in names for t in n.targets))]
@@ -1998,10 +2248,30 @@ public sealed class ReviewdArchiveSetAsideTests
 
 
             def run_git_read(path, args, check=True):
+                if args[:1] == ['symbolic-ref']:
+                    # The commit looks up the slot's branch: note whether it holds the slot then.
+                    held = any(e['kind'] == 'slot' and e['scope'] == 'slot 2' for e in _kit._HELD_LOCKS.get())
+                    with open(_state / 'branch-lookups.txt', 'a') as log:
+                        log.write('held\n' if held else 'free\n')
                 return SimpleNamespace(stdout='m' * 40 + '\n', returncode=0)
 
 
             read_parent_remote_ref = None
+
+
+            # A test names a file in state/fail-write to make its write fail, as a full disk would.
+            import os as _os
+            from pathlib import Path as _Path
+            _state = _Path(__file__).resolve().parents[4] / 'state'
+            if (_state / 'fail-write').exists():
+                _replace, _failing = _os.replace, (_state / 'fail-write').read_text().strip()
+
+                def _replace_unless_failing(source, target, *args, **kwargs):
+                    if _os.path.basename(target) == _failing:
+                        raise OSError(28, 'No space left on device', str(target))
+                    return _replace(source, target, *args, **kwargs)
+
+                _os.replace = _replace_unless_failing
 
 
             # The installed kit's own locks: real flocks under state/, one wait budget, and its lock order.

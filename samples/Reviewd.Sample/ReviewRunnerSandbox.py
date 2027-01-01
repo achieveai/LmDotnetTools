@@ -1136,8 +1136,9 @@ def source_copies(folder, source, head):
     # over 10 MiB, so VGui #6087531 (202 of its 204 MiB were copies) and four ideas-exp reviews failed every push. The
     # bytes on disk are hashed as they are, so a copy a checkout changed (line endings) is no exact copy and stays.
     # Only a blob in the tree of the reviewed head, or of the target tip the prepared merge took (its first parent),
-    # counts: the PR's and the target's history keep those. The merge itself, a save ref or a loose object may be
-    # pruned, and the copy would then be gone for good.
+    # counts: the target's history keeps the tip, and the provider keeps the PR's pushed heads, though nothing here
+    # pins one (a head force-pushed away lasts only as long as the provider keeps it). The merge itself, a save ref or
+    # a loose object may be pruned, and the copy would then be gone for good.
     names = []
     for current, dirs, files in os.walk(folder):
         dirs[:] = [d for d in dirs if not (Path(current) / d).is_symlink()]
@@ -1195,39 +1196,65 @@ SOURCE_COPIES = re.compile(r'source-copies(-\d+)?\.omitted\.json')
 
 
 def list_source_copies(folder, copies, commits):
-    # Adds to the list the copies ({relative path: blob}) it does not name yet, before any of them moves. Each addition
-    # goes in a new file and a list file is never rewritten, so a commit stopped at any point keeps every entry an
-    # earlier try wrote. A list name something else holds (a file or folder of the review's) stays as it is; the list
-    # takes the next free one. Returns the names written.
-    listed, carried, taken = {}, {}, set()
-    for path in folder.iterdir():
-        if SOURCE_COPIES.fullmatch(path.name):
-            taken.add(path.name)
-            note = read_note(path)
-            if note and note.get('kind') == 'source-copies' and isinstance(note.get('files'), dict):
-                # A list the archive would set aside as binary (UTF-16, say) keeps nothing: its entries go in a new one.
-                binary = b'\0' in path.read_bytes()[:8000]
-                (carried if binary else listed).update(note['files'])
-    added = {path: blob for path, blob in sorted({**carried, **copies}.items()) if listed.get(path) != blob}
-    head = {'kind': 'source-copies', 'commits': commits,
-            'reason': 'Exact copies of files these source commits keep, by path in this folder; git cat-file -p <blob> '
-                      'in a clone holding them gives one back.'}
-    pieces, used = [{}], 0
-    for path, blob in added.items():
-        size = len(json.dumps({path: blob})) + 4
-        if pieces[-1] and used + size > ARCHIVE_FILE_LIMIT - 1024 - len(json.dumps(head)):
-            pieces.append({})
-            used = 0
-        pieces[-1][path] = blob
-        used += size
+    # Adds to the list each (path, blob) entry it does not name yet, before any copy moves: the copies ({relative path:
+    # blob}) the source commits keep, and the entries of an earlier list the archive sets aside (binary, UTF-16 say,
+    # or over the limit), which would otherwise leave with it. Each addition goes in a new file and a list file is
+    # never rewritten, so a commit stopped at any point keeps every entry an earlier try wrote. One path can be named
+    # twice, with different blobs (a copy written where an earlier round's was), so no file names a path twice, and an
+    # earlier list's entries stay under its own commits. A list name something else holds (a file or folder of the
+    # review's) stays as it is; the list takes the next free one. Returns the names written.
+    listed, groups, taken = set(), {tuple(commits): set(copies.items())}, set()
+    for path in sorted(folder.iterdir()):
+        if not SOURCE_COPIES.fullmatch(path.name):
+            continue
+        taken.add(path.name)
+        try:
+            # Read whole at any size up to LIST_READ_LIMIT: an earlier list over ARCHIVE_FILE_LIMIT leaves too.
+            data = (path.read_bytes() if path.is_file() and not path.is_symlink()
+                    and path.stat().st_size <= LIST_READ_LIMIT else b'')
+            note = json.loads(data) if data else None
+        except (OSError, ValueError):
+            continue
+        if not (isinstance(note, dict) and note.get('kind') == 'source-copies' and isinstance(note.get('files'), dict)):
+            continue
+        entries = {(name, blob) for name, blob in note['files'].items() if isinstance(blob, str)}
+        # The same test set_aside_unarchivable applies: what it keeps lists its entries; what it sets aside, a new
+        # file lists again.
+        if b'\0' not in data[:8000] and len(data) <= ARCHIVE_FILE_LIMIT:
+            listed |= entries
+        else:
+            earlier = note.get('commits')
+            key = tuple(earlier) if isinstance(earlier, list) and all(isinstance(c, str) for c in earlier) else ()
+            groups.setdefault(key, set()).update(entries)
+    pieces = []
+    for key, entries in groups.items():
+        head = {'kind': 'source-copies', 'commits': list(key),
+                'reason': 'Exact copies of files these source commits keep, by path in this folder; git cat-file -p '
+                          '<blob> in a clone holding them gives one back.'}
+        room, piece, used = ARCHIVE_FILE_LIMIT - 1024 - len(json.dumps(head)), {}, 0
+        for path, blob in sorted(entries - listed):
+            size = len(json.dumps({path: blob})) + 4
+            if piece and (used + size > room or path in piece):
+                pieces.append((head, piece))
+                piece, used = {}, 0
+            piece[path] = blob
+            used += size
+        if piece:
+            pieces.append((head, piece))
+        listed |= entries
     written, number = [], 1
-    for piece in pieces if added else []:
+    for head, piece in pieces:
         while (name := 'source-copies.omitted.json' if number == 1 else f'source-copies-{number}.omitted.json') in taken:
             number += 1
         replace_file(folder, name, json.dumps({**head, 'files': piece}, indent=1) + '\n')
         taken.add(name)
         written.append(name)
     return written
+
+
+# The most list_source_copies reads of one list. It writes each under ARCHIVE_FILE_LIMIT; 64 MiB holds some 700,000
+# entries, six times the most copies one review has held (VGagent #6072279, 114k).
+LIST_READ_LIMIT = 64 * 1024 * 1024
 
 
 def set_aside_unarchivable(folder, quarantine, copies=None):
@@ -1600,13 +1627,19 @@ elif phase == 'commit':
             print(f'Kept {directory}/{name} as {count} receipts under the archive limit', file=sys.stderr)
         try:
             copies, commits = source_copies(folder, source, args['head'])
-            if copies:
-                list_source_copies(folder, copies, commits)
         except (OSError, subprocess.CalledProcessError, ValueError) as error:
             # A failed look never stops the commit: the archive then keeps the copies, as it did before.
             print(f'Could not look for copies of the source ({short_error(error)}); the archive keeps them',
                   file=sys.stderr)
-            copies = {}
+            copies, commits = {}, []
+        try:
+            # Runs with no copies too: an earlier list the archive sets aside still has its entries listed again.
+            list_source_copies(folder, copies, commits)
+        except OSError as error:
+            # A list file that did not get written stops the commit before anything moves: every copy it would name,
+            # and an earlier list whose entries it would carry, stays in the folder for the retry.
+            raise ReviewError(f'Could not write the list of source copies ({short_error(error)}); nothing was '
+                              'moved.') from error
         notes = set_aside_unarchivable(folder, quarantine, copies)
         for note in notes:
             if note['kind'] != 'source-copy':
@@ -1615,12 +1648,15 @@ elif phase == 'commit':
         if copied:
             print(f"Set aside {len(copied)} copies of source files ({sum(note['bytes'] for note in copied)} "
                   f'bytes) from {directory}; listed in source-copies*.omitted.json', file=sys.stderr)
+        # Looked up while this commit holds the slot: another commit's commit_review may be taking the branch, and a
+        # look between its steps would name another.
+        branch = expected_review_branch()
     # commit_review takes the same locks itself, and cannot run inside them: the kit refuses its compatibility lock
     # under a held slot lock, even one this process holds already. A commit that takes the slot in between finds the
     # folder as this one left it, and commit_review does not wait for the slot (lock_timeout 0).
     # A shadow review commits to the local review branch only: its store is an experiment clone whose origin may be the
     # live store, and a push would land beside (or on) the live review's branch.
-    print(json.dumps(commit_review(root, repo, pr, slot, source_sha=args['head'],
-                                   expected_branch=expected_review_branch(), push=not args.get('shadow'))))
+    print(json.dumps(commit_review(root, repo, pr, slot, source_sha=args['head'], expected_branch=branch,
+                                   push=not args.get('shadow'))))
 else:
     raise ReviewError('Unknown review-runner sandbox phase.')
