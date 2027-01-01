@@ -1199,14 +1199,16 @@ def list_source_copies(folder, copies, commits):
     # goes in a new file and a list file is never rewritten, so a commit stopped at any point keeps every entry an
     # earlier try wrote. A list name something else holds (a file or folder of the review's) stays as it is; the list
     # takes the next free one. Returns the names written.
-    listed, taken = {}, set()
+    listed, carried, taken = {}, {}, set()
     for path in folder.iterdir():
         if SOURCE_COPIES.fullmatch(path.name):
             taken.add(path.name)
             note = read_note(path)
             if note and note.get('kind') == 'source-copies' and isinstance(note.get('files'), dict):
-                listed.update(note['files'])
-    added = {path: blob for path, blob in sorted(copies.items()) if listed.get(path) != blob}
+                # A list the archive would set aside as binary (UTF-16, say) keeps nothing: its entries go in a new one.
+                binary = b'\0' in path.read_bytes()[:8000]
+                (carried if binary else listed).update(note['files'])
+    added = {path: blob for path, blob in sorted({**carried, **copies}.items()) if listed.get(path) != blob}
     head = {'kind': 'source-copies', 'commits': commits,
             'reason': 'Exact copies of files these source commits keep, by path in this folder; git cat-file -p <blob> '
                       'in a clone holding them gives one back.'}
@@ -1576,8 +1578,8 @@ elif phase == 'commit':
     # its working tree may be a clone of the source, and commit_review adds everything left in the folder.
     folder = safe_path(outer, directory)
     quarantine = Path('/tmp/review-quarantine') / f"{repo_slug(repo)}-{pr}-{args['head'][:8]}"
-    # Everything below changes the folder, so it runs under the slot lock commit_review takes (the kit's locks are
-    # reentrant): a replayed commit on the same slot waits for this one, and then finds what it moved already gone.
+    # Everything below changes the folder, so it runs under the locks commit_review takes, in the kit's order: a
+    # replayed commit on the same slot waits for this one, and then finds what it moved already gone.
     from review_common import lock_session
     writable = ReviewState(root)
     with lock_session(120), writable.lock(shared=True, phase='reviewd-commit'), writable.slot_lock(pool.repo_key, slot, phase='reviewd-commit'):
@@ -1613,9 +1615,12 @@ elif phase == 'commit':
         if copied:
             print(f"Set aside {len(copied)} copies of source files ({sum(note['bytes'] for note in copied)} "
                   f'bytes) from {directory}; listed in source-copies*.omitted.json', file=sys.stderr)
-        # A shadow review commits to the local review branch only: its store is an experiment clone whose origin may be
-        # the live store, and a push would land beside (or on) the live review's branch.
-        print(json.dumps(commit_review(root, repo, pr, slot, source_sha=args['head'],
-                                       expected_branch=expected_review_branch(), push=not args.get('shadow'))))
+    # commit_review takes the same locks itself, and cannot run inside them: the kit refuses its compatibility lock
+    # under a held slot lock, even one this process holds already. A commit that takes the slot in between finds the
+    # folder as this one left it, and commit_review does not wait for the slot (lock_timeout 0).
+    # A shadow review commits to the local review branch only: its store is an experiment clone whose origin may be the
+    # live store, and a push would land beside (or on) the live review's branch.
+    print(json.dumps(commit_review(root, repo, pr, slot, source_sha=args['head'],
+                                   expected_branch=expected_review_branch(), push=not args.get('shadow'))))
 else:
     raise ReviewError('Unknown review-runner sandbox phase.')
