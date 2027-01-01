@@ -1129,80 +1129,103 @@ def set_aside(path, folder, quarantine):
     return target
 
 
-def source_copies(folder, source):
-    # The files in folder that are exact copies of a file the source repository holds, as {relative path: blob id}. A
-    # reviewer copies the base or head tree to build or test it, and that copy is not what the review wrote. It also
-    # made the archive push too big: the gateway's egress proxy refuses a request body over 10 MiB, so VGui #6087531
-    # (202 of its 204 MiB were copies) and four ideas-exp reviews failed every push. The bytes on disk are hashed as they
-    # are, so a copy a checkout changed (line endings) is no exact copy and stays.
+def source_copies(folder, source, head):
+    # The files in folder that are exact copies of a file the source repository keeps, as ({relative path: blob id},
+    # [the commits that keep them]). A reviewer copies the base or head tree to build or test it, and that copy is not
+    # what the review wrote. It also made the archive push too big: the gateway's egress proxy refuses a request body
+    # over 10 MiB, so VGui #6087531 (202 of its 204 MiB were copies) and four ideas-exp reviews failed every push. The
+    # bytes on disk are hashed as they are, so a copy a checkout changed (line endings) is no exact copy and stays.
+    # Only a blob in the tree of the reviewed head, or of the target tip the prepared merge took (its first parent),
+    # counts: the PR's and the target's history keep those. The merge itself, a save ref or a loose object may be
+    # pruned, and the copy would then be gone for good.
     names = []
     for current, dirs, files in os.walk(folder):
         dirs[:] = [d for d in dirs if not (Path(current) / d).is_symlink()]
-        # A copy in a folder the commit cannot write stays, as it did before: neither its note nor its move would get
-        # through (Blackstone #6080174, a test's read-only tree).
+        # A copy in a folder the commit cannot write stays, as it did before: its move would not get through
+        # (Blackstone #6080174, a test's read-only tree).
         if not os.access(current, os.W_OK | os.X_OK):
             continue
         for name in files:
             path = Path(current) / name
             relative = path.relative_to(folder).as_posix()
-            # Git reads one path a line, and set_aside_unarchivable notes a name the kit refuses by itself. An empty
-            # file costs the push nothing.
-            if any(c == '\\' or ord(c) < 32 for c in relative) or path.is_symlink() or not path.is_file():
+            # Git reads one path a line, and set_aside_unarchivable notes a name the kit refuses by itself, and
+            # .gitattributes by its own rule. The commit's own notes and lists are never copies. An empty file costs
+            # the push nothing.
+            if (any(c == '\\' or ord(c) < 32 for c in relative) or name == '.gitattributes'
+                    or name.endswith('.omitted.json') or path.is_symlink() or not path.is_file()):
                 continue
             if path.stat().st_size:
                 names.append(relative)
     if not names:
-        return {}
+        return {}, []
     # Only the source repository itself is asked. When the source is not one, git would otherwise look up into the
     # review repository, and take a file an earlier round archived for a copy of the source.
     env = {**os.environ, 'GIT_CEILING_DIRECTORIES': str(Path(source).resolve().parent)}
 
-    def git(*args, lines):
+    def git(*args, lines=(), check=True):
         stdin = b''.join(os.fsencode(line) + b'\n' for line in lines)
-        result = subprocess.run(['git', '-C', str(source), *args], input=stdin, capture_output=True, check=True, env=env)
-        return result.stdout.decode().splitlines()
+        return subprocess.run(['git', '-C', str(source), *args], input=stdin, capture_output=True, check=check, env=env)
 
-    blobs = git('hash-object', '--no-filters', '--stdin-paths', lines=[os.path.abspath(folder / n) for n in names])
-    found = git('cat-file', '--batch-check=%(objectname) %(objecttype)', lines=blobs)
-    if not len(names) == len(blobs) == len(found):
+    git('rev-parse', '--verify', 'HEAD')  # fails when the source is no repository
+    commits = []
+    for revision in ('HEAD^1', head):
+        found = git('rev-parse', '--verify', '--quiet', f'{revision}^{{commit}}', check=False)
+        if found.returncode == 0 and found.stdout.decode().strip() not in commits:
+            commits.append(found.stdout.decode().strip())
+    kept = set()
+    for commit in commits:
+        for entry in git('ls-tree', '-r', '-z', commit).stdout.split(b'\0'):
+            mode_type_id = entry.split(b'\t', 1)[0].split()
+            if len(mode_type_id) == 3 and mode_type_id[1] == b'blob':
+                kept.add(mode_type_id[2].decode())
+    if not kept:
+        return {}, commits
+    blobs = git('hash-object', '--no-filters', '--stdin-paths',
+                lines=[os.path.abspath(folder / n) for n in names]).stdout.decode().splitlines()
+    if len(names) != len(blobs):
         raise ValueError('git answered for a different number of files')
-    return {name: blob for name, blob, line in zip(names, blobs, found) if line == f'{blob} blob'}
+    return {name: blob for name, blob in zip(names, blobs) if blob in kept}, commits
 
 
-# The exact copies of the source a commit sets aside, named in one list at the top of the review folder rather than a
-# note each: VGagent #6072279 held 114k copies, and a note each made a 16 MB pack, past the same 10 MiB limit (the list
-# packs to 4 MB). Like every archived file it stays under ARCHIVE_FILE_LIMIT, so a long list goes on in
+# The exact copies of the source a commit sets aside, named in a list at the top of the review folder rather than a note
+# each: VGagent #6072279 held 114k copies, and a note each made a 16 MB pack, past the same 10 MiB limit (the list packs
+# to 4 MB). Like every archived file each list file stays under ARCHIVE_FILE_LIMIT: source-copies.omitted.json, then
 # source-copies-2.omitted.json and on.
-SOURCE_COPIES = 'source-copies'
+SOURCE_COPIES = re.compile(r'source-copies(-\d+)?\.omitted\.json')
 
 
-def list_source_copies(folder, copies):
-    # Adds copies ({relative path: blob}) to the list an earlier commit try left, before any of them moves, so a commit
-    # stopped between the two never drops a copy the list does not name. Each file is replaced whole, the first last.
-    listed = {}
-    for path in sorted(folder.glob(f'{SOURCE_COPIES}*.omitted.json')):
-        if not re.fullmatch(rf'{SOURCE_COPIES}(-\d+)?\.omitted\.json', path.name):
-            continue
-        note = read_note(path)
-        if not note or note.get('kind') != 'source-copies' or not isinstance(note.get('files'), dict):
-            raise ValueError(f'{path.name} is no list of source copies')
-        listed.update(note['files'])
-    listed.update(copies)
-    head = {'kind': 'source-copies',
-            'reason': 'Exact copies of files the source repository holds, by path in this folder; git cat-file -p '
-                      '<blob> in the source gives one back.'}
+def list_source_copies(folder, copies, commits):
+    # Adds to the list the copies ({relative path: blob}) it does not name yet, before any of them moves. Each addition
+    # goes in a new file and a list file is never rewritten, so a commit stopped at any point keeps every entry an
+    # earlier try wrote. A list name something else holds (a file or folder of the review's) stays as it is; the list
+    # takes the next free one. Returns the names written.
+    listed, taken = {}, set()
+    for path in folder.iterdir():
+        if SOURCE_COPIES.fullmatch(path.name):
+            taken.add(path.name)
+            note = read_note(path)
+            if note and note.get('kind') == 'source-copies' and isinstance(note.get('files'), dict):
+                listed.update(note['files'])
+    added = {path: blob for path, blob in sorted(copies.items()) if listed.get(path) != blob}
+    head = {'kind': 'source-copies', 'commits': commits,
+            'reason': 'Exact copies of files these source commits keep, by path in this folder; git cat-file -p <blob> '
+                      'in a clone holding them gives one back.'}
     pieces, used = [{}], 0
-    for path, blob in sorted(listed.items()):
+    for path, blob in added.items():
         size = len(json.dumps({path: blob})) + 4
-        if pieces[-1] and used + size > ARCHIVE_FILE_LIMIT - 1024:
+        if pieces[-1] and used + size > ARCHIVE_FILE_LIMIT - 1024 - len(json.dumps(head)):
             pieces.append({})
             used = 0
         pieces[-1][path] = blob
         used += size
-    names = [f'{SOURCE_COPIES}.omitted.json'] + [f'{SOURCE_COPIES}-{n}.omitted.json' for n in range(2, len(pieces) + 1)]
-    for name, piece in sorted(zip(names, pieces), key=lambda item: item[0] == names[0]):
+    written, number = [], 1
+    for piece in pieces if added else []:
+        while (name := 'source-copies.omitted.json' if number == 1 else f'source-copies-{number}.omitted.json') in taken:
+            number += 1
         replace_file(folder, name, json.dumps({**head, 'files': piece}, indent=1) + '\n')
-    return listed
+        taken.add(name)
+        written.append(name)
+    return written
 
 
 def set_aside_unarchivable(folder, quarantine, copies=None):
@@ -1552,42 +1575,47 @@ elif phase == 'commit':
     # part, so the finished review could never commit. Move the whole nested repository out, not just its .git:
     # its working tree may be a clone of the source, and commit_review adds everything left in the folder.
     folder = safe_path(outer, directory)
-    if not args.get('shadow') and safe_path(folder, 'publication-summary-correction.json').exists():
-        publication_comments(folder, args['head'], args['merge'], materialize=True)
     quarantine = Path('/tmp/review-quarantine') / f"{repo_slug(repo)}-{pr}-{args['head'][:8]}"
-    for current, dirs, files in os.walk(folder):
-        if '.git' not in dirs + files:
-            continue
-        nested = Path(current) if Path(current) != folder else Path(current) / '.git'
-        target = set_aside(nested, folder, quarantine)
-        print(f'Quarantined {directory}/{nested.relative_to(folder).as_posix()} to {target}', file=sys.stderr)
-        dirs[:] = [] if nested == Path(current) else [d for d in dirs if d != '.git']
-    for path in sorted(folder.glob('setup-history*.json')):
-        target = set_aside(path, folder, quarantine)
-        print(f'Left out {directory}/{path.name}, prepared history the archive does not keep; moved to {target}',
-              file=sys.stderr)
-    for name, count in keep_receipts_under_limit(folder):
-        print(f'Kept {directory}/{name} as {count} receipts under the archive limit', file=sys.stderr)
-    try:
-        copies = source_copies(folder, source)
-        if copies:
-            list_source_copies(folder, copies)
-    except (OSError, subprocess.CalledProcessError, ValueError) as error:
-        # A failed look never stops the commit: the archive then keeps the copies, as it did before.
-        print(f'Could not look for copies of the source ({short_error(error)}); the archive keeps them',
-              file=sys.stderr)
-        copies = {}
-    notes = set_aside_unarchivable(folder, quarantine, copies)
-    for note in notes:
-        if note['kind'] != 'source-copy':
-            print(f"Set aside {directory}/{note['omitted']} ({note['kind']}); kept a note", file=sys.stderr)
-    copied = [note for note in notes if note['kind'] == 'source-copy']
-    if copied:
-        print(f"Set aside {len(copied)} copies of source files ({sum(note['bytes'] for note in copied)} bytes) from "
-              f'{directory}; listed in {SOURCE_COPIES}.omitted.json', file=sys.stderr)
-    # A shadow review commits to the local review branch only: its store is an experiment clone whose origin may be the
-    # live store, and a push would land beside (or on) the live review's branch.
-    print(json.dumps(commit_review(root, repo, pr, slot, source_sha=args['head'],
-                                   expected_branch=expected_review_branch(), push=not args.get('shadow'))))
+    # Everything below changes the folder, so it runs under the slot lock commit_review takes (the kit's locks are
+    # reentrant): a replayed commit on the same slot waits for this one, and then finds what it moved already gone.
+    from review_common import lock_session
+    writable = ReviewState(root)
+    with lock_session(120), writable.lock(shared=True, phase='reviewd-commit'), writable.slot_lock(pool.repo_key, slot, phase='reviewd-commit'):
+        if not args.get('shadow') and safe_path(folder, 'publication-summary-correction.json').exists():
+            publication_comments(folder, args['head'], args['merge'], materialize=True)
+        for current, dirs, files in os.walk(folder):
+            if '.git' not in dirs + files:
+                continue
+            nested = Path(current) if Path(current) != folder else Path(current) / '.git'
+            target = set_aside(nested, folder, quarantine)
+            print(f'Quarantined {directory}/{nested.relative_to(folder).as_posix()} to {target}', file=sys.stderr)
+            dirs[:] = [] if nested == Path(current) else [d for d in dirs if d != '.git']
+        for path in sorted(folder.glob('setup-history*.json')):
+            target = set_aside(path, folder, quarantine)
+            print(f'Left out {directory}/{path.name}, prepared history the archive does not keep; moved to {target}',
+                  file=sys.stderr)
+        for name, count in keep_receipts_under_limit(folder):
+            print(f'Kept {directory}/{name} as {count} receipts under the archive limit', file=sys.stderr)
+        try:
+            copies, commits = source_copies(folder, source, args['head'])
+            if copies:
+                list_source_copies(folder, copies, commits)
+        except (OSError, subprocess.CalledProcessError, ValueError) as error:
+            # A failed look never stops the commit: the archive then keeps the copies, as it did before.
+            print(f'Could not look for copies of the source ({short_error(error)}); the archive keeps them',
+                  file=sys.stderr)
+            copies = {}
+        notes = set_aside_unarchivable(folder, quarantine, copies)
+        for note in notes:
+            if note['kind'] != 'source-copy':
+                print(f"Set aside {directory}/{note['omitted']} ({note['kind']}); kept a note", file=sys.stderr)
+        copied = [note for note in notes if note['kind'] == 'source-copy']
+        if copied:
+            print(f"Set aside {len(copied)} copies of source files ({sum(note['bytes'] for note in copied)} "
+                  f'bytes) from {directory}; listed in source-copies*.omitted.json', file=sys.stderr)
+        # A shadow review commits to the local review branch only: its store is an experiment clone whose origin may be
+        # the live store, and a push would land beside (or on) the live review's branch.
+        print(json.dumps(commit_review(root, repo, pr, slot, source_sha=args['head'],
+                                       expected_branch=expected_review_branch(), push=not args.get('shadow'))))
 else:
     raise ReviewError('Unknown review-runner sandbox phase.')

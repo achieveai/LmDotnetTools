@@ -1335,52 +1335,62 @@ public sealed class ReviewdArchiveSetAsideTests
     {
         // A reviewer's copy of the source tree made the archive push too big for the gateway's egress proxy, which
         // refuses a request body over 10 MiB: every push of VGui #6087531 (34 MB, 202 of its 204 MiB copies) failed. A
-        // file is a copy only when the source repository holds its exact bytes, so an edited copy, or one a checkout
-        // gave other line endings, is the review's own. The real commit phase runs against a real source repository.
+        // file is a copy only when the reviewed head or the target keeps its exact bytes, so an edited copy, or one a
+        // checkout gave other line endings, is the review's own, and so is one only a save ref keeps: that ref can go,
+        // and the bytes with it. The real commit phase runs against a real source repository.
         Skip.IfNot(OperatingSystem.IsLinux(), "the sandbox script scans /proc, so it runs only on Linux");
         var python = await ReviewdSummaryReplyTests.FindPythonAsync();
         Skip.If(python is null, "no Python interpreter on PATH, so the sandbox script cannot be run");
         var pr = Random.Shared.Next(1_000_000, int.MaxValue);
         var (root, folder) = await PreparedSlotAsync(pr);
-        var quarantine = $"/tmp/review-quarantine/nova-{pr}-hhhhhhhh";
+        var quarantine = "";
         try
         {
-            var source = Directory.CreateDirectory(Path.Combine(root, "slots", "2", "src", "Nova")).FullName;
             byte[] program = "class A\n{\n}\n"u8.ToArray();
             byte[] logo = [0x89, 0x50, 0x4E, 0x47, 0x00, 0x01];
-            WriteBytes(source, "src/Program.cs", program);
-            WriteBytes(source, "assets/logo.png", logo);
-            WriteBytes(source, "src/Empty.cs", []);
-            await GitAsync(source, "init", "-q");
-            await GitAsync(source, "add", "-A");
-            await GitAsync(source, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "source");
-            var programBlob = await GitAsync(source, "rev-parse", "HEAD:src/Program.cs");
-            var logoBlob = await GitAsync(source, "rev-parse", "HEAD:assets/logo.png");
+            byte[] attributes = "*.png binary\n"u8.ToArray();
+            byte[] feature = "class F\n{\n}\n"u8.ToArray();
+            var (source, head) = await SourceRepositoryAsync(
+                root,
+                new()
+                {
+                    ["src/Program.cs"] = program,
+                    ["assets/logo.png"] = logo,
+                    ["src/Empty.cs"] = [],
+                    [".gitattributes"] = attributes,
+                },
+                new() { ["src/Feature.cs"] = feature },
+                new() { ["src/Temp.cs"] = "class T\n{\n}\n"u8.ToArray() }
+            );
+            quarantine = $"/tmp/review-quarantine/nova-{pr}-{head[..8]}";
             await File.WriteAllTextAsync(Path.Combine(folder, "findings.md"), "# findings\n");
             WriteBytes(folder, "scratch/head/src/Program.cs", program);
             WriteBytes(folder, "scratch/head/assets/logo.png", logo);
             WriteBytes(folder, "scratch/head/src/Empty.cs", []);
+            WriteBytes(folder, "scratch/head/src/Feature.cs", feature);
+            WriteBytes(folder, "scratch/head/.gitattributes", attributes);
+            WriteBytes(folder, "scratch/preserved/Temp.cs", "class T\n{\n}\n"u8.ToArray());
             WriteBytes(folder, "scratch/edited/Program.cs", "class A\n{\n    int x;\n}\n"u8.ToArray());
             WriteBytes(folder, "scratch/crlf/Program.cs", "class A\r\n{\r\n}\r\n"u8.ToArray());
             WriteBytes(folder, "scratch/locked/Program.cs", program);
             File.SetUnixFileMode(Path.Combine(folder, "scratch/locked"), Locked);
             // An earlier try that stopped after it moved one copy left the list naming that copy.
-            var moved = new string('b', 40);
-            await File.WriteAllTextAsync(
-                Path.Combine(folder, "source-copies.omitted.json"),
+            var earlier = Encoding.UTF8.GetBytes(
                 new JsonObject
                 {
                     ["kind"] = "source-copies",
-                    ["files"] = new JsonObject { ["scratch/moved/Program.cs"] = moved },
+                    ["files"] = new JsonObject { ["scratch/moved/Program.cs"] = new string('b', 40) },
                 }.ToJsonString()
             );
+            WriteBytes(folder, "source-copies.omitted.json", earlier);
 
             var (exitCode, stdout, stderr) = await ReviewdAutoSlotTests.NativePhaseAsync(
                 python!,
                 root,
                 "commit",
                 pr,
-                "A"
+                "A",
+                extra: new JsonObject { ["head"] = head }
             );
 
             exitCode.Should().Be(0, stderr);
@@ -1394,46 +1404,200 @@ public sealed class ReviewdArchiveSetAsideTests
                         "findings.md",
                         "scratch/crlf/Program.cs",
                         "scratch/edited/Program.cs",
+                        "scratch/head/.gitattributes.omitted.json",
                         "scratch/head/src/Empty.cs",
                         "scratch/locked/Program.cs",
+                        "scratch/preserved/Temp.cs",
+                        "source-copies-2.omitted.json",
                         "source-copies.omitted.json",
                     ],
-                    "the commit keeps what the review wrote, an empty file and a copy it cannot move, and one list of "
-                        + "the exact copies it moved"
+                    "the commit keeps what the review wrote, an empty file, a copy it cannot move and one only a save "
+                        + "ref keeps, notes the attributes, and adds the copies it moved to the list"
                 );
-            var list = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(folder, "source-copies.omitted.json")))!;
+            File.ReadAllBytes(Path.Combine(folder, "source-copies.omitted.json"))
+                .Should()
+                .Equal(earlier, "a list file is never rewritten, so a commit stopped anywhere keeps what it named");
+            JsonNode.Parse(
+                await File.ReadAllTextAsync(Path.Combine(folder, "scratch/head/.gitattributes.omitted.json"))
+            )!["kind"]!
+                .GetValue<string>()
+                .Should()
+                .Be("git-attributes", "a copied .gitattributes is set aside by its own rule, not as a copy");
+            var list = JsonNode.Parse(
+                await File.ReadAllTextAsync(Path.Combine(folder, "source-copies-2.omitted.json"))
+            )!;
             list["kind"]!.GetValue<string>().Should().Be("source-copies");
+            list["commits"]!
+                .AsArray()
+                .Select(node => node!.GetValue<string>())
+                .Should()
+                .Equal([await GitAsync(source, "rev-parse", "HEAD^1"), head], "the target tip and the reviewed head");
             JsonNode
                 .DeepEquals(
                     list["files"],
                     new JsonObject
                     {
-                        ["scratch/head/assets/logo.png"] = logoBlob,
-                        ["scratch/head/src/Program.cs"] = programBlob,
-                        ["scratch/moved/Program.cs"] = moved,
+                        ["scratch/head/assets/logo.png"] = await GitAsync(source, "rev-parse", "HEAD:assets/logo.png"),
+                        ["scratch/head/src/Feature.cs"] = await GitAsync(source, "rev-parse", "HEAD:src/Feature.cs"),
+                        ["scratch/head/src/Program.cs"] = await GitAsync(source, "rev-parse", "HEAD:src/Program.cs"),
                     }
                 )
                 .Should()
-                .BeTrue(
-                    "the list names the blob that gives each copy back, a binary copy too, and keeps the copy an "
-                        + $"earlier try moved: {list["files"]}"
-                );
+                .BeTrue($"the list names the blob that gives each copy back, a binary copy too: {list["files"]}");
             File.ReadAllBytes(Path.Combine(quarantine, "scratch__head__src__Program.cs"))
                 .Should()
                 .Equal(program, "the copy is moved out, not deleted");
             stderr
                 .Should()
                 .Contain(
-                    $"Set aside 2 copies of source files ({program.Length + logo.Length} bytes)",
+                    $"Set aside 3 copies of source files ({program.Length + logo.Length + feature.Length} bytes)",
                     "one line, not one a file"
                 )
-                .And.Contain("listed in source-copies.omitted.json");
+                .And.Contain("listed in source-copies*.omitted.json");
         }
         finally
         {
             var locked = Path.Combine(folder, "scratch/locked");
             if (Directory.Exists(locked))
                 File.SetUnixFileMode(locked, Locked | UnixFileMode.UserWrite);
+            RealGitFixture.ForceDelete(root);
+            if (Directory.Exists(quarantine))
+                RealGitFixture.ForceDelete(quarantine);
+        }
+    }
+
+    [SkippableFact]
+    public async Task A_replayed_commit_adds_to_the_list_of_copies_and_never_rewrites_a_list_or_a_name_the_review_holds()
+    {
+        // A commit can stop anywhere, and the gateway can replay it. An earlier try that stopped after it listed a copy
+        // left both; the retry moves the copy and adds only what the list lacks, in a new file. A list name the review
+        // itself holds stays the review's, and the list is never taken for a copy, even when the source keeps its
+        // bytes. Nothing in the folder changes before the commit holds the slot lock, so a replay waits, then finds the
+        // copies gone and adds nothing.
+        Skip.IfNot(OperatingSystem.IsLinux(), "the sandbox script scans /proc, so it runs only on Linux");
+        var python = await ReviewdSummaryReplyTests.FindPythonAsync();
+        Skip.If(python is null, "no Python interpreter on PATH, so the sandbox script cannot be run");
+        var pr = Random.Shared.Next(1_000_000, int.MaxValue);
+        var (root, folder) = await PreparedSlotAsync(pr);
+        var quarantine = "";
+        try
+        {
+            byte[] program = "class A\n{\n}\n"u8.ToArray();
+            byte[] logo = [0x89, 0x50, 0x4E, 0x47, 0x00, 0x01];
+            var programBlob = Hex(SHA1.HashData([.. Encoding.ASCII.GetBytes($"blob {program.Length}\0"), .. program]));
+            var earlier = Encoding.UTF8.GetBytes(
+                new JsonObject
+                {
+                    ["kind"] = "source-copies",
+                    ["files"] = new JsonObject { ["scratch/head/src/Program.cs"] = programBlob },
+                }.ToJsonString()
+            );
+            var (_, head) = await SourceRepositoryAsync(
+                root,
+                new() { ["src/Program.cs"] = program, ["assets/logo.png"] = logo },
+                new() { ["docs/copies.json"] = earlier },
+                new() { ["src/Temp.cs"] = "class T\n{\n}\n"u8.ToArray() }
+            );
+            quarantine = $"/tmp/review-quarantine/nova-{pr}-{head[..8]}";
+            await File.WriteAllTextAsync(Path.Combine(folder, "findings.md"), "# findings\n");
+            WriteBytes(folder, "scratch/head/src/Program.cs", program);
+            WriteBytes(folder, "scratch/head/assets/logo.png", logo);
+            WriteBytes(folder, "source-copies.omitted.json", earlier);
+            WriteBytes(folder, "source-copies-2.omitted.json/findings.md", "# a folder of the review's\n"u8.ToArray());
+            WriteBytes(folder, "source-copies-3.omitted.json", "a file of the review's\n"u8.ToArray());
+            // The slot lock records what the folder held when the commit took it.
+            await File.AppendAllTextAsync(
+                Path.Combine(root, ".claude/skills/review-setup/scripts/review_common.py"),
+                $$"""
+
+
+                _slot_lock = ReviewState.slot_lock
+
+
+                @contextlib.contextmanager
+                def _recorded_slot_lock(self, repo_key, slot, phase=None):
+                    folder = self.directory.parent / f'slots/{slot}/PRs/nova-{{pr}}'
+                    with open(self.directory / 'slot-locks.log', 'a') as log:
+                        held = sorted(p.relative_to(folder).as_posix() for p in folder.rglob('*') if p.is_file())
+                        log.write(json.dumps([phase, held]) + '\n')
+                    with _slot_lock(self, repo_key, slot, phase):
+                        yield
+
+
+                ReviewState.slot_lock = _recorded_slot_lock
+                """
+            );
+            var before = Directory
+                .EnumerateFiles(folder, "*", SearchOption.AllDirectories)
+                .Select(path => Path.GetRelativePath(folder, path))
+                .Order(StringComparer.Ordinal)
+                .ToArray();
+            string[] kept =
+            [
+                "findings.md",
+                "source-copies-2.omitted.json/findings.md",
+                "source-copies-3.omitted.json",
+                "source-copies-4.omitted.json",
+                "source-copies.omitted.json",
+            ];
+
+            var first = await ReviewdAutoSlotTests.NativePhaseAsync(
+                python!,
+                root,
+                "commit",
+                pr,
+                "A",
+                extra: new JsonObject { ["head"] = head }
+            );
+            var replay = await ReviewdAutoSlotTests.NativePhaseAsync(
+                python!,
+                root,
+                "commit",
+                pr,
+                "A",
+                extra: new JsonObject { ["head"] = head }
+            );
+
+            first.ExitCode.Should().Be(0, first.Stderr);
+            JsonNode
+                .Parse(first.Stdout)!
+                .AsArray()
+                .Select(node => node!.GetValue<string>())
+                .Should()
+                .Equal(kept, "the copies move out; the review's own names stay and the list takes the next free one");
+            File.ReadAllBytes(Path.Combine(folder, "source-copies.omitted.json"))
+                .Should()
+                .Equal(earlier, "the earlier list is neither rewritten nor taken for a copy of the source");
+            File.ReadAllText(Path.Combine(folder, "source-copies-3.omitted.json"))
+                .Should()
+                .Be("a file of the review's\n");
+            JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(folder, "source-copies-4.omitted.json")))!["files"]!
+                .AsObject()
+                .Select(entry => entry.Key)
+                .Should()
+                .Equal(["scratch/head/assets/logo.png"], "the copy the earlier list names is not listed again");
+            File.ReadAllBytes(Path.Combine(quarantine, "scratch__head__src__Program.cs")).Should().Equal(program);
+            File.ReadAllBytes(Path.Combine(quarantine, "scratch__head__assets__logo.png")).Should().Equal(logo);
+            replay.ExitCode.Should().Be(0, replay.Stderr);
+            JsonNode
+                .Parse(replay.Stdout)!
+                .AsArray()
+                .Select(node => node!.GetValue<string>())
+                .Should()
+                .Equal(kept, "a replay finds the copies gone and lists nothing again");
+            var locks = File.ReadAllLines(Path.Combine(root, "state", "slot-locks.log"))
+                .Select(line => JsonNode.Parse(line)!.AsArray())
+                .ToArray();
+            locks.Should().HaveCount(2);
+            locks[0][0]!.GetValue<string>().Should().Be("reviewd-commit");
+            locks[0][1]!
+                .AsArray()
+                .Select(node => node!.GetValue<string>())
+                .Should()
+                .Equal(before, "nothing in the folder moves before the commit holds the slot lock");
+        }
+        finally
+        {
             RealGitFixture.ForceDelete(root);
             if (Directory.Exists(quarantine))
                 RealGitFixture.ForceDelete(quarantine);
@@ -1516,6 +1680,58 @@ public sealed class ReviewdArchiveSetAsideTests
     }
 
     private static string Hex(ReadOnlySpan<byte> bytes) => Convert.ToHexString(bytes).ToLowerInvariant();
+
+    // A source checkout as a slot prepares it: HEAD is the merge of the reviewed head into the target, and a save ref
+    // keeps a commit neither of them has. The sandbox reads the returned head as the PR's live head.
+    private static async Task<(string Source, string Head)> SourceRepositoryAsync(
+        string root,
+        Dictionary<string, byte[]> target,
+        Dictionary<string, byte[]> head,
+        Dictionary<string, byte[]> saved
+    )
+    {
+        var source = Directory.CreateDirectory(Path.Combine(root, "slots", "2", "src", "Nova")).FullName;
+        await GitAsync(source, "init", "-q");
+        var tip = await CommitAsync(source, "target", target);
+        var reviewed = await CommitAsync(source, "head", head);
+        await GitAsync(source, "checkout", "-q", "--detach", tip);
+        await CommitAsync(source, "saved", saved);
+        await GitAsync(source, "update-ref", "refs/reviewd/preserved/nova/2", "HEAD");
+        await GitAsync(source, "checkout", "-q", "--detach", tip);
+        await GitAsync(
+            source,
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            "m",
+            reviewed
+        );
+        await File.AppendAllTextAsync(
+            Path.Combine(root, ".claude/skills/review-setup/scripts/review_github.py"),
+            $$"""
+
+
+            def live_state(payload):
+                return {'prId': '8', 'status': 'active', 'isDraft': False, 'createdAt': None, 'headSha': '{{reviewed}}',
+                        'mergeSha': 'm' * 40}
+            """
+        );
+        return (source, reviewed);
+    }
+
+    private static async Task<string> CommitAsync(string source, string message, Dictionary<string, byte[]> files)
+    {
+        foreach (var (relative, bytes) in files)
+            WriteBytes(source, relative, bytes);
+        await GitAsync(source, "add", "-A");
+        await GitAsync(source, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", message);
+        return await GitAsync(source, "rev-parse", "HEAD");
+    }
 
     // A native slot prepared for Nova PR <pr> in slot 2, with an empty review folder. The source checkout reads as
     // the prepared merge, and commit_review reports what it would commit instead of committing.
