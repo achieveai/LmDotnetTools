@@ -2084,8 +2084,10 @@ try
                                         await Task.Delay(delayMs, ct).ConfigureAwait(false);
                                     }
 
+                                    // Keeps a denial another caller set on this agent: activation and every
+                                    // rotation send a full reset, which alone would clear it.
                                     await sandboxRegistry
-                                        .PatchSkillTiersAsync(tierSessionId!, agentId, set, reset: true, ct)
+                                        .ReplaceSkillTiersKeepingDenialsAsync(tierSessionId!, agentId, set, ct)
                                         .ConfigureAwait(false);
                                 },
                                 ct => ListSandboxToolAsync(tierSkillClient, CapabilityTiers.SkillToolName, ct)

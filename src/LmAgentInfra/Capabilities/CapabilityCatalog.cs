@@ -461,17 +461,23 @@ public sealed partial class CapabilityCatalog : IDisposable
     /// template key, or the trailing <c>:</c>-segments of only one) and <c>tool:&lt;name&gt;</c> (a tool's exact
     /// name) name one item. A selector of another of these three kinds is skipped: it belongs to that kind's
     /// call.</item>
+    /// <item><c>&lt;kind&gt;:*</c> of those three kinds loads every item of that kind, in catalog order: no name
+    /// holds <c>*</c>, and a plugin selector cannot reach a workspace skill.</item>
     /// <item><c>plugin:&lt;marketplace&gt;/&lt;plugin&gt;</c> loads every item of <paramref name="kind"/> in that
     /// plugin. An item with no marketplace (a built-in or workspace agent) matches on the plugin name alone. The
     /// selector is Unknown only when no item of any kind carries exactly that marketplace and plugin (such an
     /// agent's plugin name alone does not count); a real plugin with nothing of this kind loads nothing and is not
     /// an issue.</item>
     /// </list>
-    /// A selector that resolves to nothing goes to <paramref name="issues"/> and loads nothing. Any other
-    /// kind is <see cref="SelectorProblem.Malformed"/>.
+    /// A named selector that matches no item or more than one, or a plugin selector naming no plugin, goes to
+    /// <paramref name="issues"/> and loads nothing. A <c>&lt;kind&gt;:*</c> is never an issue: it loads every item
+    /// of its kind, which may be none. Any other kind is <see cref="SelectorProblem.Malformed"/>.
     /// </summary>
     /// <param name="selectors">The selectors, in config order.</param>
-    /// <param name="issues">Receives one issue per selector that loads nothing.</param>
+    /// <param name="issues">
+    /// Receives one issue per malformed selector, named selector that matches no item or more than one, and plugin
+    /// selector naming no plugin. Never one for a <c>&lt;kind&gt;:*</c>.
+    /// </param>
     /// <param name="kind">The kind to resolve for.</param>
     public IReadOnlyList<string> ResolveSelectors(
         IEnumerable<string> selectors,
@@ -500,6 +506,9 @@ public sealed partial class CapabilityCatalog : IDisposable
             {
                 case SkillKind or AgentKind or ToolKind when selectorKind != kind:
                     continue;
+                case SkillKind or AgentKind or ToolKind when reference == "*":
+                    resolved = [.. _items.Where(i => i.Kind == kind)];
+                    break;
                 case SkillKind or AgentKind or ToolKind:
                     var matches = MatchItem(kind, reference);
                     if (matches.Count != 1)

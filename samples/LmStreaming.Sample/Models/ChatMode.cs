@@ -411,8 +411,9 @@ public record ChatModeCreateUpdate
 /// <c>agent:&lt;template key&gt;</c> (for example <c>agent:debugging:logging-review</c>; root lists only, and only
 /// with <see cref="ModeTierCaps.Agent"/> set), <c>tool:&lt;tool name&gt;</c> (for example <c>tool:Read</c>; only with
 /// <see cref="ModeTierCaps.Tool"/> set) or <c>plugin:&lt;marketplace&gt;/&lt;plugin&gt;</c> (all of that
-/// plugin's skills, and its sub-agents when agents are tiered). A selector that matches nothing or more than one
-/// item is logged and ignored.
+/// plugin's skills, and its sub-agents when agents are tiered). <c>skill:*</c> (or <c>agent:*</c>, <c>tool:*</c>)
+/// selects every item of that kind, workspace skills included, and is never warned about, even when it selects
+/// none. A named selector that matches no item or more than one is logged and ignored.
 /// </summary>
 public sealed record ModeTiers
 {

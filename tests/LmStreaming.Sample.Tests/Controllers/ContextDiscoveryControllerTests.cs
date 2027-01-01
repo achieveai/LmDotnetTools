@@ -399,13 +399,29 @@ public class ContextDiscoveryControllerTests
             {
                 Kind = "skill",
                 Name = "review-skill",
-                Path = ".claude/skills/review.md",
+                Directory = "/workspace/.claude/skills/review-skill/",
             }
         );
 
         var result = await controller.NotifyAsync(body, CancellationToken.None);
 
         result.Should().BeOfType<OkResult>();
+    }
+
+    [Fact]
+    public void SkillItem_GatewayWireShape_BindsItsDirectory()
+    {
+        // As the gateway posts a skill (discovery/webhook.rs): named by its directory, with a trailing slash, and no
+        // path. The skill notice keys on that directory, so it must bind.
+        const string json = """
+            {"session_id":"s","agent_id":"agent-1","discoveries":[{"kind":"skill","name":"review-skill","description":"Reviews.","directory":"/workspace/.claude/skills/review-skill/"}]}
+            """;
+
+        var envelope = JsonSerializer.Deserialize<ContextDiscoveryEnvelope>(json);
+
+        var item = envelope!.Discoveries.Should().ContainSingle().Subject;
+        item.Directory.Should().Be("/workspace/.claude/skills/review-skill/");
+        item.Path.Should().BeNull();
     }
 
     [Fact]
