@@ -915,7 +915,7 @@ public sealed class ReviewdCommittedCleanupTests
     // The shared native root, with the kit's source checks reading state/source.json, and its preservation helpers and
     // the prepared-slot reset writing each call to state/calls.log. A state/verify-fails file fails the archive check.
     // The installed review-setup kit's review_common.py, whose decoders the fixture uses unchanged.
-    private static string KitReviewCommon()
+    internal static string KitReviewCommon()
     {
         var file = Path.Combine(
             "samples",
