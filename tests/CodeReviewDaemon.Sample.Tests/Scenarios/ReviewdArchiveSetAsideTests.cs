@@ -1851,7 +1851,8 @@ public sealed class ReviewdArchiveSetAsideTests
     public async Task An_earlier_list_over_the_limit_or_binary_is_listed_again_when_no_copy_is_left_to_list()
     {
         // A retry can find every copy already moved. An earlier list the archive sets aside, as binary or as over the
-        // file limit, still has its entries listed again, each under the limit and under that list's own commits.
+        // file limit, still has its entries listed again, each under the limit and under that list's own commits. When
+        // such a list cannot be read, the commit stops with it as it is, and the retry lists its entries once.
         Skip.IfNot(OperatingSystem.IsLinux(), "the sandbox script scans /proc, so it runs only on Linux");
         var python = await ReviewdSummaryReplyTests.FindPythonAsync();
         Skip.If(python is null, "no Python interpreter on PATH, so the sandbox script cannot be run");
@@ -1869,13 +1870,10 @@ public sealed class ReviewdArchiveSetAsideTests
             quarantine = $"/tmp/review-quarantine/nova-{pr}-{head[..8]}";
             await File.WriteAllTextAsync(Path.Combine(folder, "findings.md"), "# findings\n");
             var binary = new JsonObject { ["scratch/moved/Old.cs"] = new string('b', 40) };
-            WriteBytes(
-                folder,
-                "source-copies.omitted.json",
-                Encoding.Unicode.GetBytes(
-                    new JsonObject { ["kind"] = "source-copies", ["files"] = binary.DeepClone() }.ToJsonString()
-                )
+            var utf16 = Encoding.Unicode.GetBytes(
+                new JsonObject { ["kind"] = "source-copies", ["files"] = binary.DeepClone() }.ToJsonString()
             );
+            WriteBytes(folder, "source-copies.omitted.json", utf16);
             var large = new JsonObject();
             for (var n = 0; n < 16_000; n++)
                 large[$"scratch/moved/many/{n:00000}.cs"] = n.ToString("x40");
@@ -1893,7 +1891,22 @@ public sealed class ReviewdArchiveSetAsideTests
                 .Length.Should()
                 .BeGreaterThan(1024 * 1024, "the earlier list is over the archive's file limit");
             var extra = new JsonObject { ["head"] = head };
+            var before = Listing(folder);
+            var failRead = Path.Combine(root, "state", "fail-read");
+            await File.WriteAllTextAsync(failRead, "source-copies.omitted.json");
 
+            var unread = await ReviewdAutoSlotTests.NativePhaseAsync(python!, root, "commit", pr, "A", extra: extra);
+
+            unread.ExitCode.Should().NotBe(0);
+            unread
+                .Stderr.Should()
+                .Contain("Could not read or write the list of source copies")
+                .And.Contain("nothing was moved");
+            Listing(folder).Should().Equal(before, "a list that cannot be read stops the commit with no copy to list");
+            File.ReadAllBytes(Path.Combine(folder, "source-copies.omitted.json")).Should().Equal(utf16);
+            Directory.Exists(quarantine).Should().BeFalse("nothing was set aside");
+
+            File.Delete(failRead);
             var first = await ReviewdAutoSlotTests.NativePhaseAsync(python!, root, "commit", pr, "A", extra: extra);
             var retry = await ReviewdAutoSlotTests.NativePhaseAsync(python!, root, "commit", pr, "A", extra: extra);
 
